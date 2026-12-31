@@ -2,12 +2,14 @@ use std::cell::RefCell;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr::{null, null_mut};
+use std::time::Instant;
 
 use windows::Win32::Foundation::HWND as AccessibleHwnd;
 use windows::Win32::System::Com::CoCreateInstance;
 use windows::Win32::UI::Accessibility::{CLSID_AccPropServices, IAccPropServices, PROPID_ACC_NAME};
 use windows::core::PCWSTR as AccessibleText;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -22,6 +24,11 @@ use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{PCWSTR, w};
 
+use crate::display_map::{
+    ACCENT, BACKGROUND, BORDER, CARD, DisplayMap, MAP_CHANGED, MUTED, TEXT, fill, rgb, rounded,
+    text,
+};
+use crate::icon::AppIcon;
 use crate::model::{Command, Event, Monitor, Setting};
 use crate::worker::Worker;
 
@@ -33,8 +40,9 @@ const TRAY_CALLBACK: u32 = WM_APP + 1;
 const WORKER_READY: u32 = WM_APP + 2;
 const REVEAL_FOCUS: u32 = WM_APP + 4;
 const DISPLAY_REFRESH_TIMER: usize = 1;
-const WINDOW_STYLE: u32 = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_CLIPCHILDREN;
-const WINDOW_EX_STYLE: u32 = WS_EX_TOOLWINDOW | WS_EX_CONTROLPARENT;
+const PREVIEW_TIMER: usize = 2;
+const WINDOW_STYLE: u32 = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
+const WINDOW_EX_STYLE: u32 = WS_EX_APPWINDOW | WS_EX_CONTROLPARENT;
 const REFRESH: u16 = 100;
 const FIRST: u16 = 101;
 const SECOND: u16 = 102;
@@ -42,6 +50,8 @@ const SWAP: u16 = 103;
 const SETTINGS: u16 = 104;
 const KEEP: u16 = 105;
 const REVERT: u16 = 106;
+const PREVIEW: u16 = 107;
+const RESET_MAP: u16 = 108;
 const TRAY_OPEN: i32 = 1;
 const TRAY_QUIT: i32 = 2;
 // The Windows bindings omit the trackbar's first message from commctrl.h.
@@ -105,10 +115,20 @@ struct Dashboard {
     hwnd: HWND,
     view: HWND,
     title: HWND,
+    subtitle: HWND,
     refresh: HWND,
     status: HWND,
     empty: HWND,
+    section: HWND,
     arrangement: HWND,
+    map: DisplayMap,
+    map_hint: HWND,
+    preview: HWND,
+    reset_map: HWND,
+    map_hint_text: String,
+    map_fresh: bool,
+    map_error: Option<String>,
+    preview_started: Option<Instant>,
     first: HWND,
     second: HWND,
     swap: HWND,
@@ -124,6 +144,7 @@ struct Dashboard {
     font: HFONT,
     heading_font: HFONT,
     status_visible: bool,
+    status_message: String,
     refreshing: bool,
     display_dirty: bool,
     initial_resize: bool,
@@ -152,12 +173,13 @@ pub fn run() -> Result<(), String> {
         }
 
         let instance = GetModuleHandleW(null());
-        let icon = LoadIconW(instance, 1usize as PCWSTR);
-        let icon = if icon.is_null() {
-            LoadIconW(null_mut(), IDI_APPLICATION)
-        } else {
-            icon
-        };
+        // Give Windows a stable taskbar identity even for a portable executable.
+        let _ = SetCurrentProcessExplicitAppUserModelID(w!("KaijuCake.KaijusDashboard"));
+        let large_icon = AppIcon::new(instance, false);
+        let small_icon = AppIcon::new(instance, true);
+        if !DisplayMap::register() {
+            return Err(last_error("Could not register the display map"));
+        }
         let classes: [(PCWSTR, WNDPROC); 2] = [
             (WINDOW_CLASS, Some(window_proc)),
             (VIEW_CLASS, Some(view_proc)),
@@ -166,9 +188,13 @@ pub fn run() -> Result<(), String> {
             let class = WNDCLASSW {
                 lpfnWndProc: procedure,
                 hInstance: instance,
-                hIcon: icon,
+                hIcon: large_icon.handle(),
                 hCursor: LoadCursorW(null_mut(), IDC_ARROW),
-                hbrBackground: GetSysColorBrush(COLOR_WINDOW),
+                hbrBackground: CreateSolidBrush(if name == WINDOW_CLASS {
+                    BACKGROUND
+                } else {
+                    CARD
+                }),
                 lpszClassName: name,
                 ..Default::default()
             };
@@ -184,8 +210,8 @@ pub fn run() -> Result<(), String> {
             WINDOW_STYLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            500,
-            420,
+            720,
+            800,
             null_mut(),
             null_mut(),
             instance,
@@ -194,6 +220,26 @@ pub fn run() -> Result<(), String> {
         if hwnd.is_null() {
             return Err(last_error("Could not open the dashboard window"));
         }
+        SendMessageW(
+            hwnd,
+            WM_SETICON,
+            ICON_BIG as usize,
+            large_icon.handle() as isize,
+        );
+        SendMessageW(
+            hwnd,
+            WM_SETICON,
+            ICON_SMALL as usize,
+            small_icon.handle() as isize,
+        );
+        let dark = 1i32;
+        // Optional on early Windows 10 releases; the native frame remains functional.
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+            (&dark as *const i32).cast(),
+            size_of::<i32>() as u32,
+        );
         let state = match Dashboard::new(hwnd, accessible) {
             Ok(state) => RefCell::new(state),
             Err(error) => {
@@ -240,7 +286,8 @@ pub fn run() -> Result<(), String> {
 
 impl Dashboard {
     fn new(hwnd: HWND, accessible: Option<IAccPropServices>) -> Result<Self, String> {
-        let title = label(hwnd, "Displays");
+        let title = label(hwnd, "KAIJU  /  DASHBOARD");
+        let subtitle = label(hwnd, "YOUR DISPLAY CONTROL DECK");
         let refresh = button(hwnd, "&Refresh", REFRESH);
         let status = label(hwnd, "");
         let view = child(
@@ -251,21 +298,32 @@ impl Dashboard {
             WS_EX_CONTROLPARENT,
             0,
         );
-        let empty = label(view, "");
-        let arrangement = group(view, "Display arrangement");
+        let arrangement = group(view, "01  /  Display map");
+        let map = DisplayMap::create(view);
+        let map_hint = label(view, "");
+        let preview = button(view, "&Preview layout", PREVIEW);
+        let reset_map = button(view, "Rese&t", RESET_MAP);
         let first = combo(view, FIRST);
         let second = combo(view, SECOND);
         let swap = button(view, "&Swap", SWAP);
         let settings = button(view, "Display sett&ings", SETTINGS);
         let keep = button(view, "&Keep", KEEP);
         let revert = button(view, "Re&vert", REVERT);
+        let section = label(view, "02  /  Monitor controls");
+        let empty = label(view, "");
         if [
             view,
             title,
+            subtitle,
             refresh,
             status,
             empty,
+            section,
             arrangement,
+            map.hwnd,
+            map_hint,
+            preview,
+            reset_map,
             first,
             second,
             swap,
@@ -279,6 +337,18 @@ impl Dashboard {
             return Err(last_error("Could not create dashboard controls"));
         }
 
+        // Decorative frames must sit below their sibling interactive controls.
+        unsafe {
+            SetWindowPos(
+                arrangement,
+                HWND_BOTTOM,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
         let target = hwnd as usize;
         let worker = Worker::new(move || unsafe {
             PostMessageW(target as HWND, WORKER_READY, 0, 0);
@@ -287,10 +357,20 @@ impl Dashboard {
             hwnd,
             view,
             title,
+            subtitle,
             refresh,
             status,
             empty,
+            section,
             arrangement,
+            map,
+            map_hint,
+            preview,
+            reset_map,
+            map_hint_text: String::new(),
+            map_fresh: false,
+            map_error: None,
+            preview_started: None,
             first,
             second,
             swap,
@@ -306,6 +386,7 @@ impl Dashboard {
             font: null_mut(),
             heading_font: null_mut(),
             status_visible: false,
+            status_message: String::new(),
             refreshing: false,
             display_dirty: false,
             initial_resize: true,
@@ -314,8 +395,12 @@ impl Dashboard {
             tray_ready: false,
             tray_v4: false,
         };
+        dashboard.annotate(dashboard.map.hwnd, "Display arrangement map. Space selects the next display. Arrow keys move the selected display. Preview layout applies staged changes temporarily.");
         dashboard.annotate(first, "First display");
         dashboard.annotate(second, "Second display");
+        unsafe {
+            SetWindowSubclass(dashboard.map.hwnd, Some(focus_subclass), 1, hwnd as usize);
+        }
         dashboard.update_fonts();
         dashboard.update_arrangement();
         Ok(dashboard)
@@ -374,7 +459,13 @@ impl Dashboard {
             metrics.lfMessageFont.lfWeight = FW_SEMIBOLD as i32;
             let heading_font = CreateFontIndirectW(&metrics.lfMessageFont);
             SendMessageW(self.title, WM_SETFONT, heading_font as usize, 1);
+            self.map.set_font(font);
             for handle in [
+                self.subtitle,
+                self.section,
+                self.map_hint,
+                self.preview,
+                self.reset_map,
                 self.refresh,
                 self.status,
                 self.empty,
@@ -418,7 +509,14 @@ impl Dashboard {
         let mut data = self.tray_data();
         data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
         data.uCallbackMessage = TRAY_CALLBACK;
-        data.hIcon = unsafe { GetClassLongPtrW(self.hwnd, GCLP_HICON) as HICON };
+        data.hIcon = unsafe {
+            let small = SendMessageW(self.hwnd, WM_GETICON, ICON_SMALL as usize, 0) as HICON;
+            if small.is_null() {
+                GetClassLongPtrW(self.hwnd, GCLP_HICON) as HICON
+            } else {
+                small
+            }
+        };
         let tip = wide("Kaiju's Dashboard");
         data.szTip[..tip.len()].copy_from_slice(&tip);
         self.tray_ready = unsafe { Shell_NotifyIconW(NIM_ADD, &data) != 0 };
@@ -452,7 +550,14 @@ impl Dashboard {
 
     fn show(&mut self) {
         unsafe {
-            ShowWindow(self.hwnd, SW_SHOW);
+            ShowWindow(
+                self.hwnd,
+                if IsIconic(self.hwnd) != 0 {
+                    SW_RESTORE
+                } else {
+                    SW_SHOW
+                },
+            );
             SetForegroundWindow(self.hwnd);
             let focused = GetFocus();
             if focused.is_null() || focused == self.hwnd {
@@ -463,6 +568,11 @@ impl Dashboard {
     }
 
     fn set_status(&mut self, text: &str) {
+        if self.status_message == text {
+            return;
+        }
+        self.status_message.clear();
+        self.status_message.push_str(text);
         set_text(self.status, text);
         let visible = !text.is_empty();
         if self.status_visible != visible {
@@ -486,12 +596,14 @@ impl Dashboard {
             return;
         }
         self.refreshing = true;
+        self.map_fresh = false;
+        self.map_error = None;
         self.display_dirty = false;
         unsafe { KillTimer(self.hwnd, DISPLAY_REFRESH_TIMER) };
         if self.cards.is_empty() {
             set_text(self.empty, "Finding displays…");
         }
-        unsafe { EnableWindow(self.refresh, 0) };
+        self.update_arrangement();
         self.set_status("Refreshing…");
         self.worker.submit(Command::Refresh);
     }
@@ -507,6 +619,62 @@ impl Dashboard {
     }
 
     fn update_monitors(&mut self, monitors: Vec<Monitor>) {
+        set_text(
+            self.subtitle,
+            &format!("{} CONNECTED  ·  YOUR DISPLAY CONTROL DECK", monitors.len()),
+        );
+        self.map.set_names(
+            monitors
+                .iter()
+                .map(|m| (m.device_name.clone(), m.name.clone()))
+                .collect(),
+        );
+        // Stable device lists reuse HWNDs and focus, avoiding a full control
+        // rebuild on every poll. Pending user writes retain their optimistic value.
+        let same_controls = self.cards.len() == monitors.len()
+            && self.cards.iter().zip(&monitors).all(|(card, monitor)| {
+                let previous = &card.monitor;
+                previous.id == monitor.id
+                    && previous.device_name == monitor.device_name
+                    && previous.name == monitor.name
+                    && previous.connection == monitor.connection
+                    && previous.primary == monitor.primary
+                    && previous.brightness.is_some() == monitor.brightness.is_some()
+                    && previous.volume.is_some() == monitor.volume.is_some()
+                    && previous.contrast.is_some() == monitor.contrast.is_some()
+            });
+        if same_controls && !self.cards.is_empty() {
+            for (card, monitor) in self.cards.iter_mut().zip(monitors) {
+                for slider in &mut card.sliders {
+                    let value = match slider.setting {
+                        Setting::Brightness => monitor.brightness,
+                        Setting::Volume => monitor.volume,
+                        Setting::Contrast => monitor.contrast,
+                    };
+                    if let Some(value) = value {
+                        slider.confirmed = value;
+                        if slider.pending.is_none() {
+                            let current =
+                                unsafe { SendMessageW(slider.track, TBM_GETPOS, 0, 0) } as u8;
+                            if current != value {
+                                unsafe {
+                                    SendMessageW(slider.track, TBM_SETPOS, 1, value as isize);
+                                }
+                                slider.show_value(value);
+                            }
+                        }
+                    }
+                }
+                card.monitor = monitor;
+            }
+            self.refreshing = false;
+            self.update_arrangement();
+            if self.layout_state == LayoutState::Idle {
+                self.set_status("");
+            }
+            self.schedule_display_refresh();
+            return;
+        }
         let selected = self
             .selected_displays()
             .map(|(first, second)| (first.to_owned(), second.to_owned()));
@@ -585,8 +753,10 @@ impl Dashboard {
             let details =
                 (!descriptions.is_empty()).then(|| label(self.view, &descriptions.join(" · ")));
             unsafe {
-                // Rebuilt cards belong before the permanent arrangement controls in tab order.
-                for handle in std::iter::once(frame).chain(details) {
+                // A decorative frame is behind controls, not part of tab order.
+                SendMessageW(frame, WM_SETFONT, self.font as usize, 1);
+                // Rebuilt monitor controls follow the permanent display map in tab order.
+                if let Some(handle) = details {
                     SendMessageW(handle, WM_SETFONT, self.font as usize, 1);
                     SetWindowPos(
                         handle,
@@ -657,6 +827,28 @@ impl Dashboard {
                 sliders,
             });
         }
+        unsafe {
+            for card in &self.cards {
+                SetWindowPos(
+                    card.frame,
+                    HWND_BOTTOM,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+            SetWindowPos(
+                self.arrangement,
+                HWND_BOTTOM,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
         if self.cards.len() >= 2 {
             let first = selected
                 .as_ref()
@@ -701,8 +893,8 @@ impl Dashboard {
         }
     }
 
-    fn update_arrangement(&self) {
-        let can_swap = self.cards.len() >= 2;
+    fn update_arrangement(&mut self) {
+        let can_swap = self.cards.len() >= 2 && self.map_fresh;
         let idle = self.layout_state == LayoutState::Idle;
         let confirm = matches!(
             self.layout_state,
@@ -714,20 +906,80 @@ impl Dashboard {
                 EnableWindow(slider.track, idle as i32);
             }
             for control in [self.first, self.second, self.swap] {
-                ShowWindow(control, if can_swap { SW_SHOW } else { SW_HIDE });
-                EnableWindow(control, (can_swap && idle) as i32);
+                ShowWindow(
+                    control,
+                    if self.cards.len() >= 2 {
+                        SW_SHOW
+                    } else {
+                        SW_HIDE
+                    },
+                );
+                EnableWindow(
+                    control,
+                    (can_swap && idle && !self.refreshing && !self.map.dirty()) as i32,
+                );
             }
             EnableWindow(
                 self.swap,
-                (idle && self.selected_displays().is_some()) as i32,
+                (idle
+                    && can_swap
+                    && !self.refreshing
+                    && !self.map.dirty()
+                    && self.selected_displays().is_some()) as i32,
             );
+            for control in [self.preview, self.reset_map] {
+                ShowWindow(control, if confirm { SW_HIDE } else { SW_SHOW });
+            }
             for control in [self.keep, self.revert] {
                 ShowWindow(control, if confirm { SW_SHOW } else { SW_HIDE });
                 EnableWindow(
                     control,
-                    (self.layout_state == LayoutState::Previewing) as i32,
+                    (self.layout_state == LayoutState::Previewing
+                        && (control != self.keep || self.map_fresh)) as i32,
                 );
             }
+        }
+        let editable = idle && !self.refreshing && !self.display_dirty && self.map_fresh;
+        let reason = if let Some(error) = self.map_error.as_deref() {
+            Some(error)
+        } else if self.refreshing || self.display_dirty && idle {
+            Some("Refreshing the display arrangement…")
+        } else if !idle {
+            Some("Windows layout preview is in progress.")
+        } else {
+            None
+        };
+        self.map.set_editable(editable, reason);
+        self.update_map_controls();
+    }
+
+    fn update_map_controls(&mut self) {
+        let idle = self.layout_state == LayoutState::Idle;
+        let dirty = self.map.dirty();
+        let preview = self.map.proposal().is_some() && idle;
+        unsafe {
+            EnableWindow(self.preview, preview as i32);
+            EnableWindow(self.reset_map, (dirty && idle && !self.refreshing) as i32);
+            EnableWindow(
+                self.swap,
+                (idle
+                    && self.map_fresh
+                    && !self.refreshing
+                    && !dirty
+                    && self.selected_displays().is_some()) as i32,
+            );
+            for control in [self.first, self.second] {
+                EnableWindow(
+                    control,
+                    (idle && self.map_fresh && !self.refreshing && !dirty && self.cards.len() >= 2)
+                        as i32,
+                );
+            }
+        }
+        let note = self.map.note();
+        if self.map_hint_text != note {
+            self.map_hint_text = note;
+            set_text(self.map_hint, &self.map_hint_text);
         }
     }
 
@@ -775,6 +1027,21 @@ impl Dashboard {
         while let Some(event) = self.worker.try_recv() {
             match event {
                 Event::Monitors(monitors) => self.update_monitors(monitors),
+                Event::DisplayMap(result) => {
+                    match result {
+                        Ok(tiles) => {
+                            self.map_fresh = true;
+                            self.map_error = None;
+                            self.map.set_tiles(tiles);
+                        }
+                        Err(error) => {
+                            // Keep the last useful visual snapshot, but do not allow writes.
+                            self.map_fresh = false;
+                            self.map_error = Some(error);
+                        }
+                    }
+                    self.update_arrangement();
+                }
                 Event::SetResult {
                     id,
                     setting,
@@ -813,23 +1080,38 @@ impl Dashboard {
                 }
                 Event::LayoutPending => {
                     self.layout_state = LayoutState::Previewing;
+                    self.map_fresh = false;
+                    self.preview_started = Some(Instant::now());
+                    unsafe {
+                        SetTimer(self.hwnd, PREVIEW_TIMER, 250, None);
+                    }
                     self.update_arrangement();
-                    self.set_status("Keep this arrangement? Reverts after 15 seconds.");
+                    self.set_status("Keep this arrangement? Auto-revert in 15 seconds.");
                     self.reflow();
-                    if unsafe { IsWindowVisible(self.hwnd) } != 0 {
+                    if unsafe { IsWindowVisible(self.hwnd) != 0 && IsIconic(self.hwnd) == 0 } {
                         unsafe { SetFocus(self.revert) };
                         self.reveal_focus(self.revert);
+                    } else {
+                        self.revert_hidden_preview();
                     }
                 }
                 Event::LayoutFinished(result) => {
                     let restore_focus =
                         [self.keep, self.revert, self.hwnd].contains(&unsafe { GetFocus() });
+                    unsafe {
+                        KillTimer(self.hwnd, PREVIEW_TIMER);
+                    }
+                    self.preview_started = None;
                     self.layout_state = LayoutState::Idle;
+                    self.map_fresh = false;
+                    self.map.reset();
                     self.update_arrangement();
                     self.set_status(result.as_ref().err().map(String::as_str).unwrap_or(""));
                     self.reflow();
-                    if restore_focus && unsafe { IsWindowEnabled(self.swap) } != 0 {
-                        unsafe { SetFocus(self.swap) };
+                    if restore_focus {
+                        unsafe {
+                            SetFocus(self.map.hwnd);
+                        }
                     }
                     self.schedule_display_refresh();
                 }
@@ -857,7 +1139,29 @@ impl Dashboard {
         }
         match id {
             REFRESH => self.refresh_devices(),
-            SWAP if self.layout_state == LayoutState::Idle => {
+            RESET_MAP if self.layout_state == LayoutState::Idle => {
+                self.map.reset();
+                self.update_map_controls();
+            }
+            PREVIEW
+                if self.layout_state == LayoutState::Idle && self.map_fresh && !self.refreshing =>
+            {
+                let Some((expected, positions)) = self.map.proposal() else {
+                    return;
+                };
+                self.layout_state = LayoutState::Applying;
+                self.update_arrangement();
+                self.set_status("Applying layout preview…");
+                self.worker.submit(Command::Arrange {
+                    expected,
+                    positions,
+                });
+            }
+            SWAP if self.layout_state == LayoutState::Idle
+                && self.map_fresh
+                && !self.refreshing
+                && !self.map.dirty() =>
+            {
                 let Some((first, second)) = self.selected_displays() else {
                     return;
                 };
@@ -869,13 +1173,20 @@ impl Dashboard {
                 self.update_arrangement();
                 self.set_status("Swapping displays…");
             }
-            KEEP | REVERT if self.layout_state == LayoutState::Previewing => {
+            KEEP | REVERT
+                if self.layout_state == LayoutState::Previewing
+                    && (id == REVERT || self.map_fresh) =>
+            {
                 self.worker.submit(if id == KEEP {
                     Command::KeepLayout
                 } else {
                     Command::RevertLayout
                 });
                 self.layout_state = LayoutState::Finishing;
+                self.preview_started = None;
+                unsafe {
+                    KillTimer(self.hwnd, PREVIEW_TIMER);
+                }
                 self.update_arrangement();
                 self.set_status(if id == KEEP {
                     "Keeping arrangement…"
@@ -902,6 +1213,36 @@ impl Dashboard {
         }
     }
 
+    fn revert_hidden_preview(&mut self) {
+        if self.layout_state == LayoutState::Previewing {
+            self.worker.submit(Command::RevertLayout);
+            self.layout_state = LayoutState::Finishing;
+            self.preview_started = None;
+            unsafe {
+                KillTimer(self.hwnd, PREVIEW_TIMER);
+            }
+            self.update_arrangement();
+            self.set_status("Reverting hidden preview…");
+        }
+    }
+
+    fn update_preview_countdown(&mut self) {
+        if self.layout_state == LayoutState::Previewing {
+            if let Some(started) = self.preview_started {
+                let remaining = 15u64.saturating_sub(started.elapsed().as_secs());
+                if self.map_fresh {
+                    self.set_status(&format!(
+                        "Keep this arrangement? Auto-revert in {remaining} seconds."
+                    ));
+                } else {
+                    self.set_status(&format!(
+                        "Layout not yet verified. Auto-revert in {remaining} seconds."
+                    ));
+                }
+            }
+        }
+    }
+
     fn cards_height(&self) -> i32 {
         if self.cards.is_empty() {
             44
@@ -911,11 +1252,11 @@ impl Dashboard {
     }
 
     fn arrangement_height(&self) -> i32 {
-        if self.cards.len() >= 2 { 100 } else { 60 }
+        if self.cards.len() >= 2 { 358 } else { 318 }
     }
 
     fn view_height(&self) -> i32 {
-        self.px(8 + self.cards_height() + self.arrangement_height() + 16)
+        self.px(8 + self.cards_height() + self.arrangement_height() + 46)
     }
 
     fn resize_initial(&mut self, first: bool) {
@@ -931,8 +1272,8 @@ impl Dashboard {
             }
             let area = info.rcWork;
             let mut desired = RECT {
-                right: self.px(472),
-                bottom: (self.px(52) + self.view_height()).clamp(self.px(252), self.px(680)),
+                right: self.px(700),
+                bottom: (self.px(78) + self.view_height()).clamp(self.px(420), self.px(800)),
                 ..Default::default()
             };
             AdjustWindowRectExForDpi(&mut desired, WINDOW_STYLE, 0, WINDOW_EX_STYLE, self.dpi);
@@ -967,21 +1308,28 @@ impl Dashboard {
         let mut window = RECT::default();
         unsafe { GetClientRect(self.hwnd, &mut window) };
         let padding = self.px(16);
-        let header = self.px(52);
-        let footer = if self.status_visible { self.px(44) } else { 0 };
+        let header = self.px(76);
+        let footer = if self.status_visible { self.px(48) } else { 0 };
         place(
             self.title,
             padding,
-            self.px(16),
+            self.px(13),
+            window.right - self.px(150),
+            self.px(30),
+        );
+        place(
+            self.subtitle,
+            padding,
+            self.px(45),
             window.right - self.px(130),
-            self.px(28),
+            self.px(22),
         );
         place(
             self.refresh,
-            window.right - padding - self.px(84),
-            self.px(12),
-            self.px(84),
-            self.px(30),
+            window.right - padding - self.px(102),
+            self.px(19),
+            self.px(102),
+            self.px(34),
         );
         place(
             self.view,
@@ -1033,10 +1381,78 @@ impl Dashboard {
         let inside = x + self.px(16);
         let inner_width = width - self.px(32);
         let mut y = self.px(8) - self.scroll;
+        place(
+            self.arrangement,
+            x,
+            y,
+            width,
+            self.px(self.arrangement_height()),
+        );
+        place(
+            self.map.hwnd,
+            inside,
+            y + self.px(32),
+            inner_width,
+            self.px(200),
+        );
+        place(
+            self.map_hint,
+            inside,
+            y + self.px(238),
+            inner_width,
+            self.px(36),
+        );
+        let actions = y + self.px(278);
+        place(self.preview, inside, actions, self.px(122), self.px(30));
+        place(
+            self.reset_map,
+            inside + self.px(130),
+            actions,
+            self.px(72),
+            self.px(30),
+        );
+        place(self.keep, inside, actions, self.px(122), self.px(30));
+        place(
+            self.revert,
+            inside + self.px(130),
+            actions,
+            self.px(88),
+            self.px(30),
+        );
+        place(
+            self.settings,
+            inside + inner_width - self.px(136),
+            actions,
+            self.px(136),
+            self.px(30),
+        );
+        if self.cards.len() >= 2 {
+            let gap = self.px(8);
+            let swap_width = self.px(74);
+            let choice_width = (inner_width - swap_width - 2 * gap) / 2;
+            let row = y + self.px(318);
+            place(self.first, inside, row, choice_width, self.px(188));
+            place(
+                self.second,
+                inside + choice_width + gap,
+                row,
+                choice_width,
+                self.px(188),
+            );
+            place(
+                self.swap,
+                inside + inner_width - swap_width,
+                row,
+                swap_width,
+                self.px(28),
+            );
+        }
+        y += self.px(self.arrangement_height() + 12);
+        place(self.section, x, y, width, self.px(24));
+        y += self.px(26);
         if self.cards.is_empty() {
             place(self.empty, x, y + self.px(8), width, self.px(28));
             unsafe { ShowWindow(self.empty, SW_SHOW) };
-            y += self.px(44);
         } else {
             unsafe { ShowWindow(self.empty, SW_HIDE) };
             for card in &self.cards {
@@ -1073,54 +1489,12 @@ impl Dashboard {
                 y += self.px(card.height() + 12);
             }
         }
-        place(
-            self.arrangement,
-            x,
-            y,
-            width,
-            self.px(self.arrangement_height()),
-        );
-        let mut actions = y + self.px(23);
-        if self.cards.len() >= 2 {
-            let space = self.px(8);
-            let swap_width = self.px(62);
-            let choice_width = (inner_width - swap_width - 2 * space) / 2;
-            place(self.first, inside, actions, choice_width, self.px(188));
-            place(
-                self.second,
-                inside + choice_width + space,
-                actions,
-                choice_width,
-                self.px(188),
-            );
-            place(
-                self.swap,
-                inside + inner_width - swap_width,
-                actions,
-                swap_width,
-                self.px(26),
-            );
-            actions += self.px(36);
-        }
-        place(self.settings, inside, actions, self.px(128), self.px(27));
-        let confirm_width = self.px(62);
-        place(
-            self.keep,
-            inside + inner_width - 2 * confirm_width - self.px(8),
-            actions,
-            confirm_width,
-            self.px(27),
-        );
-        place(
-            self.revert,
-            inside + inner_width - confirm_width,
-            actions,
-            confirm_width,
-            self.px(27),
-        );
     }
 
     fn scroll_message(&mut self, wparam: WPARAM) {
+        if self.map.dragging() {
+            return;
+        }
         let mut info = SCROLLINFO {
             cbSize: size_of::<SCROLLINFO>() as u32,
             fMask: SIF_TRACKPOS | SIF_PAGE,
@@ -1141,6 +1515,9 @@ impl Dashboard {
     }
 
     fn reveal_focus(&mut self, focus: HWND) {
+        if focus == self.map.hwnd && self.map.dragging() {
+            return;
+        }
         unsafe {
             if focus.is_null() || IsChild(self.view, focus) == 0 {
                 return;
@@ -1162,6 +1539,7 @@ impl Dashboard {
     }
 
     fn clear_accessibility(&self) {
+        self.clear_annotation(self.map.hwnd);
         self.clear_annotation(self.first);
         self.clear_annotation(self.second);
         for card in &self.cards {
@@ -1192,7 +1570,9 @@ unsafe extern "system" fn view_proc(
             WM_COMMAND | WM_HSCROLL | WM_VSCROLL | WM_MOUSEWHEEL => {
                 SendMessageW(GetParent(hwnd), msg, wparam, lparam)
             }
-            WM_CTLCOLORSTATIC => static_colors(wparam as HDC),
+            WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => static_colors(wparam as HDC, hwnd, CARD),
+            WM_DRAWITEM => draw_item(lparam),
+            WM_NOTIFY => draw_notification(lparam),
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
     }
@@ -1227,8 +1607,11 @@ unsafe extern "system" fn window_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     unsafe {
-        if msg == WM_CTLCOLORSTATIC {
-            return static_colors(wparam as HDC);
+        if msg == WM_CTLCOLORSTATIC || msg == WM_CTLCOLORBTN {
+            return static_colors(wparam as HDC, hwnd, BACKGROUND);
+        }
+        if msg == WM_DRAWITEM {
+            return draw_item(lparam);
         }
         if msg == WM_COMMAND && wparam == TRAY_QUIT as usize && lparam == 0 {
             DestroyWindow(hwnd);
@@ -1251,9 +1634,12 @@ unsafe extern "system" fn window_proc(
                 }
             }
             WORKER_READY => dashboard.process_events(),
+            MAP_CHANGED => dashboard.update_map_controls(),
             REVEAL_FOCUS => dashboard.reveal_focus(GetFocus()),
             WM_CLOSE => {
+                dashboard.map.cancel_drag();
                 ShowWindow(hwnd, SW_HIDE);
+                dashboard.revert_hidden_preview();
             }
             WM_DESTROY => {
                 dashboard.clear_accessibility();
@@ -1261,11 +1647,23 @@ unsafe extern "system" fn window_proc(
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 PostQuitMessage(0);
             }
-            WM_SIZE => dashboard.reflow(),
+            WM_SIZE => {
+                dashboard.map.cancel_drag();
+                if wparam as u32 == SIZE_MINIMIZED {
+                    dashboard.revert_hidden_preview();
+                } else {
+                    dashboard.reflow();
+                }
+            }
             WM_DISPLAYCHANGE => {
                 dashboard.display_dirty = true;
+                if dashboard.layout_state == LayoutState::Idle {
+                    dashboard.map_fresh = false;
+                    dashboard.update_arrangement();
+                }
                 dashboard.schedule_display_refresh();
             }
+            WM_TIMER if wparam == PREVIEW_TIMER => dashboard.update_preview_countdown(),
             WM_TIMER if wparam == DISPLAY_REFRESH_TIMER => {
                 KillTimer(hwnd, DISPLAY_REFRESH_TIMER);
                 if dashboard.display_dirty && IsWindowVisible(hwnd) != 0 {
@@ -1273,6 +1671,7 @@ unsafe extern "system" fn window_proc(
                 }
             }
             WM_DPICHANGED => {
+                dashboard.map.cancel_drag();
                 dashboard.scroll = dashboard.scroll * (wparam as u16 as i32) / dashboard.dpi as i32;
                 dashboard.dpi = wparam as u16 as u32;
                 let rect = &*(lparam as *const RECT);
@@ -1295,8 +1694,8 @@ unsafe extern "system" fn window_proc(
             WM_GETMINMAXINFO => {
                 let info = &mut *(lparam as *mut MINMAXINFO);
                 let mut frame = RECT {
-                    right: dashboard.px(386),
-                    bottom: dashboard.px(220),
+                    right: dashboard.px(480),
+                    bottom: dashboard.px(440),
                     ..Default::default()
                 };
                 AdjustWindowRectExForDpi(
@@ -1310,12 +1709,17 @@ unsafe extern "system" fn window_proc(
                 info.ptMinTrackSize.y = frame.bottom - frame.top;
             }
             WM_COMMAND if wparam as u16 == IDCANCEL as u16 => {
+                dashboard.map.cancel_drag();
                 ShowWindow(hwnd, SW_HIDE);
+                dashboard.revert_hidden_preview();
             }
             WM_COMMAND => dashboard.command(wparam),
             WM_HSCROLL if lparam != 0 => dashboard.slider_changed(lparam as HWND),
             WM_VSCROLL => dashboard.scroll_message(wparam),
             WM_MOUSEWHEEL => {
+                if dashboard.map.dragging() {
+                    return 0;
+                }
                 dashboard.wheel_delta += (wparam >> 16) as i16 as i32;
                 let steps = dashboard.wheel_delta / WHEEL_DELTA as i32;
                 if steps != 0 {
@@ -1325,7 +1729,9 @@ unsafe extern "system" fn window_proc(
                 }
             }
             WM_KEYDOWN if wparam == VK_ESCAPE as usize => {
+                dashboard.map.cancel_drag();
                 ShowWindow(hwnd, SW_HIDE);
+                dashboard.revert_hidden_preview();
             }
             _ if msg == dashboard.taskbar_created && dashboard.taskbar_created != 0 => {
                 dashboard.add_tray_icon()
@@ -1336,11 +1742,179 @@ unsafe extern "system" fn window_proc(
     0
 }
 
-fn static_colors(hdc: HDC) -> LRESULT {
+fn static_colors(hdc: HDC, owner: HWND, color: u32) -> LRESULT {
     unsafe {
-        SetTextColor(hdc, GetSysColor(COLOR_WINDOWTEXT));
-        SetBkColor(hdc, GetSysColor(COLOR_WINDOW));
-        GetSysColorBrush(COLOR_WINDOW) as LRESULT
+        SetTextColor(hdc, TEXT);
+        SetBkColor(hdc, color);
+        GetClassLongPtrW(owner, GCLP_HBRBACKGROUND) as LRESULT
+    }
+}
+
+fn draw_item(lparam: LPARAM) -> LRESULT {
+    let Some(item) = (unsafe { (lparam as *const DRAWITEMSTRUCT).as_ref() }) else {
+        return 0;
+    };
+    if item.CtlType != ODT_BUTTON {
+        return 0;
+    }
+    unsafe {
+        let mut chars = vec![0u16; GetWindowTextLengthW(item.hwndItem).max(0) as usize + 1];
+        let n =
+            GetWindowTextW(item.hwndItem, chars.as_mut_ptr(), chars.len() as i32).max(0) as usize;
+        let caption = String::from_utf16_lossy(&chars[..n]);
+        let dpi = GetDpiForWindow(item.hwndItem).max(96) as i32;
+        let px = |v: i32| (v * dpi + 48) / 96;
+        let rect = item.rcItem;
+        let font = SendMessageW(item.hwndItem, WM_GETFONT, 0, 0) as HFONT;
+        let saved = SaveDC(item.hDC);
+        if !font.is_null() {
+            SelectObject(item.hDC, font);
+        }
+        if item.CtlID == 0 {
+            // Frame controls are non-interactive and sit behind native children.
+            let mut frame = rect;
+            frame.right -= 1;
+            frame.bottom -= 1;
+            rounded(item.hDC, frame, px(12), CARD, BORDER, 1);
+            let header = RECT {
+                left: rect.left + px(14),
+                top: rect.top + px(5),
+                right: rect.right - px(12),
+                bottom: rect.top + px(27),
+            };
+            text(
+                item.hDC,
+                header,
+                &caption,
+                ACCENT,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+        } else {
+            fill(
+                item.hDC,
+                rect,
+                if item.CtlID == REFRESH as u32 {
+                    BACKGROUND
+                } else {
+                    CARD
+                },
+            );
+            let disabled = item.itemState & ODS_DISABLED != 0;
+            let selected = item.itemState & ODS_SELECTED != 0;
+            let emphasis = [PREVIEW, KEEP].contains(&(item.CtlID as u16));
+            let border = if disabled {
+                BORDER
+            } else if emphasis {
+                ACCENT
+            } else {
+                rgb(69, 100, 127)
+            };
+            let bg = if disabled {
+                rgb(31, 44, 58)
+            } else if selected {
+                rgb(26, 93, 105)
+            } else if emphasis {
+                rgb(26, 70, 83)
+            } else {
+                rgb(38, 54, 73)
+            };
+            let mut box_rect = rect;
+            box_rect.right -= 1;
+            box_rect.bottom -= 1;
+            rounded(item.hDC, box_rect, px(9), bg, border, 1);
+            text(
+                item.hDC,
+                rect,
+                &caption,
+                if disabled { MUTED } else { TEXT },
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+            if item.itemState & ODS_FOCUS != 0 {
+                let mut focus = rect;
+                InflateRect(&mut focus, -px(3), -px(3));
+                DrawFocusRect(item.hDC, &focus);
+            }
+        }
+        RestoreDC(item.hDC, saved);
+    }
+    1
+}
+
+fn draw_notification(lparam: LPARAM) -> LRESULT {
+    let Some(header) = (unsafe { (lparam as *const NMHDR).as_ref() }) else {
+        return 0;
+    };
+    if header.code != NM_CUSTOMDRAW {
+        return 0;
+    }
+    unsafe {
+        let mut class = [0u16; 64];
+        let n =
+            GetClassNameW(header.hwndFrom, class.as_mut_ptr(), class.len() as i32).max(0) as usize;
+        if String::from_utf16_lossy(&class[..n]) != "msctls_trackbar32" {
+            return CDRF_DODEFAULT as LRESULT;
+        }
+        let item = &*(lparam as *const NMCUSTOMDRAW);
+        if item.dwDrawStage != CDDS_PREPAINT {
+            return CDRF_DODEFAULT as LRESULT;
+        }
+        let mut bounds = RECT::default();
+        GetClientRect(header.hwndFrom, &mut bounds);
+        let mut channel = RECT::default();
+        let mut thumb = RECT::default();
+        SendMessageW(
+            header.hwndFrom,
+            TBM_GETCHANNELRECT,
+            0,
+            (&mut channel as *mut RECT) as isize,
+        );
+        SendMessageW(
+            header.hwndFrom,
+            TBM_GETTHUMBRECT,
+            0,
+            (&mut thumb as *mut RECT) as isize,
+        );
+        let dpi = GetDpiForWindow(header.hwndFrom).max(96) as i32;
+        let px = |v: i32| (v * dpi + 48) / 96;
+        let y = bounds.bottom / 2;
+        fill(item.hdc, bounds, CARD);
+        channel.top = y - px(3);
+        channel.bottom = y + px(3);
+        rounded(item.hdc, channel, px(6), BORDER, BORDER, 1);
+        let enabled = IsWindowEnabled(header.hwndFrom) != 0;
+        let center = (thumb.right + thumb.left) / 2;
+        let filled = RECT {
+            right: center.clamp(channel.left, channel.right),
+            ..channel
+        };
+        rounded(
+            item.hdc,
+            filled,
+            px(6),
+            if enabled { ACCENT } else { MUTED },
+            if enabled { ACCENT } else { MUTED },
+            1,
+        );
+        let knob_radius = px(7).max(3);
+        let knob = RECT {
+            left: center - knob_radius,
+            top: y - knob_radius,
+            right: center + knob_radius + 1,
+            bottom: y + knob_radius + 1,
+        };
+        rounded(
+            item.hdc,
+            knob,
+            2 * knob_radius,
+            if enabled { TEXT } else { MUTED },
+            if enabled { ACCENT } else { BORDER },
+            1,
+        );
+        if GetFocus() == header.hwndFrom {
+            InflateRect(&mut bounds, -1, -1);
+            DrawFocusRect(item.hdc, &bounds);
+        }
+        CDRF_SKIPDEFAULT as LRESULT
     }
 }
 
@@ -1380,7 +1954,29 @@ fn show_tray_menu(hwnd: HWND, point: POINT, data: NOTIFYICONDATAW) {
 }
 
 fn place(hwnd: HWND, x: i32, y: i32, width: i32, height: i32) {
-    unsafe { MoveWindow(hwnd, x, y, width.max(0), height.max(0), 1) };
+    unsafe {
+        let w = width.max(0);
+        let h = height.max(0);
+        let mut current = RECT::default();
+        if GetWindowRect(hwnd, &mut current) != 0 {
+            MapWindowPoints(
+                null_mut(),
+                GetParent(hwnd),
+                (&mut current as *mut RECT).cast(),
+                2,
+            );
+            if (
+                current.left,
+                current.top,
+                current.right - current.left,
+                current.bottom - current.top,
+            ) == (x, y, w, h)
+            {
+                return;
+            }
+        }
+        MoveWindow(hwnd, x, y, w, h, 1);
+    }
 }
 
 fn child(parent: HWND, class: PCWSTR, text: &str, style: u32, ex_style: u32, id: u16) -> HWND {
@@ -1416,8 +2012,8 @@ fn group(parent: HWND, text: &str) -> HWND {
     child(
         parent,
         w!("BUTTON"),
-        &text.replace('&', "&&"),
-        WS_GROUP | BS_GROUPBOX as u32,
+        text,
+        WS_GROUP | WS_DISABLED | BS_OWNERDRAW as u32 | WS_CLIPSIBLINGS,
         WS_EX_TRANSPARENT,
         0,
     )
@@ -1432,7 +2028,7 @@ fn button(parent: HWND, text: &str, id: u16) -> HWND {
         parent,
         w!("BUTTON"),
         text,
-        WS_TABSTOP | BS_PUSHBUTTON as u32,
+        WS_TABSTOP | BS_OWNERDRAW as u32,
         0,
         id,
     )
