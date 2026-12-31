@@ -2,6 +2,17 @@
 
 A small, native Windows control center for multi-monitor setups. It uses the Windows display APIs and native DDC/CI; there is no web runtime or always-on polling loop.
 
+## Download for Windows
+
+### [⬇ Download Kaiju's Dashboard for Windows (64-bit)](https://github.com/KaijuCake/Kaiju-s-Dashboard/releases/download/v0.1.0-beta.1/KaijusDashboard-Windows-x64.zip)
+
+1. Download the ZIP and choose **Extract All**.
+2. Open `kaijus-dashboard.exe` in the extracted folder.
+
+Works on 64-bit Windows 10 and 11. No installer is needed. If replacing a running version, right-click its notification-area icon and choose **Quit** first.
+
+This is an unsigned beta, so Windows may show a publisher warning. Review the source or verify the download's [SHA-256 checksum](https://github.com/KaijuCake/Kaiju-s-Dashboard/releases/download/v0.1.0-beta.1/KaijusDashboard-Windows-x64.zip.sha256) before running it. See the [beta release page](https://github.com/KaijuCake/Kaiju-s-Dashboard/releases/tag/v0.1.0-beta.1) for release notes.
+
 ## What it does
 
 - Adjust supported hardware brightness, monitor speaker gain and contrast, plus built-in screen brightness where Windows exposes it.

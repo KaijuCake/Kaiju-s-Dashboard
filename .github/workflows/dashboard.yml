@@ -1,0 +1,132 @@
+name: Dashboard checks and beta download
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  checks-linux:
+    name: Geometry and worker safety
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install stable Rust
+        run: rustup toolchain install stable --profile minimal --no-self-update
+      - name: Run locked tests with mock display and DDC backends
+        run: cargo +stable test --locked
+
+  checks-windows:
+    name: Windows tests and portable package
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install stable MSVC Rust and license documentation
+        shell: pwsh
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal --component rust-docs --no-self-update
+          if ($LASTEXITCODE -ne 0) { throw "Rust installation failed." }
+          rustup default stable-x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw "Could not select the MSVC toolchain." }
+
+          # The SDK is installed on the hosted runner, but rc.exe may not be on PATH.
+          if (-not (Get-Command rc.exe -ErrorAction SilentlyContinue)) {
+              $SdkBin = Join-Path ${env:ProgramFiles(x86)} "Windows Kits/10/bin"
+              $Rc = Get-ChildItem -LiteralPath $SdkBin -Directory |
+                  Sort-Object Name -Descending |
+                  ForEach-Object { Join-Path $_.FullName "x64/rc.exe" } |
+                  Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
+                  Select-Object -First 1
+              if (-not $Rc) { throw "Windows SDK resource compiler not found." }
+              (Split-Path -Parent $Rc) | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+      - name: Run locked Windows unit and integration tests (no hardware operations)
+        shell: pwsh
+        run: cargo test --locked --target x86_64-pc-windows-msvc
+      - name: Build and verify the portable beta
+        shell: pwsh
+        run: |
+          ./scripts/PackageDashboard.ps1 -Target x86_64-pc-windows-msvc -PackageName KaijusDashboard-Windows-x64 -ReleaseChecks
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: KaijusDashboard-Windows-x64
+          path: |
+            dist/KaijusDashboard-Windows-x64.zip
+            dist/KaijusDashboard-Windows-x64.zip.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  publish-first-beta:
+    name: Publish the first public beta
+    needs: [checks-linux, checks-windows]
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency:
+      group: dashboard-release-v0.1.0-beta.1
+      cancel-in-progress: false
+    env:
+      # Intentional one-shot release. Updating this tag is a separate release decision.
+      BETA_TAG: v0.1.0-beta.1
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: KaijusDashboard-Windows-x64
+          path: release-assets
+      - name: Publish only if this exact beta does not exist
+        shell: bash
+        working-directory: release-assets
+        run: |
+          set -euo pipefail
+          zip=KaijusDashboard-Windows-x64.zip
+          sha256sum --check "$zip.sha256"
+
+          # Fail on API errors; don't confuse network/auth failures with a missing release.
+          releases="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+            jq -cs --arg tag "$BETA_TAG" '[.[][] | select(.tag_name == $tag)]')"
+          if [[ "$(jq 'length' <<< "$releases")" != 0 ]]; then
+            jq -e --arg zip "$zip" '
+              length == 1 and
+              (.[0] | .draft == false and .prerelease == true and
+                ([.assets[] | select(.state == "uploaded" and .size > 0) | .name] as $names |
+                  ($names | index($zip)) != null and ($names | index($zip + ".sha256")) != null))
+            ' <<< "$releases" >/dev/null || {
+              echo "::error::Existing beta release is incomplete or differs from expectations. Inspect it manually; assets will not be overwritten."
+              exit 1
+            }
+            echo "Beta $BETA_TAG already published; leaving the tag and assets unchanged."
+            exit 0
+          fi
+
+          refs="$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$BETA_TAG" |
+            jq -c --arg ref "refs/tags/$BETA_TAG" '[.[] | select(.ref == $ref)]')"
+          verify=()
+          if [[ "$(jq 'length' <<< "$refs")" != 0 ]]; then
+            jq -e --arg sha "$GITHUB_SHA" '
+              length == 1 and .[0].object.type == "commit" and .[0].object.sha == $sha
+            ' <<< "$refs" >/dev/null || {
+              echo "::error::The beta tag already points at another commit; refusing to move it."
+              exit 1
+            }
+            verify+=(--verify-tag)
+          fi
+
+          gh release create "$BETA_TAG" "$zip" "$zip.sha256" \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" "${verify[@]}" \
+            --title "Kaiju's Dashboard — First Windows beta" --prerelease --latest=false \
+            --notes "Portable beta for 64-bit Windows 10/11. Download the ZIP, extract it, and open kaijus-dashboard.exe. No installer or startup changes. This is an unsigned beta; the SHA-256 checksum is provided. Automated tests do not use live monitor hardware; test display changes carefully."
