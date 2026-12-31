@@ -4,26 +4,44 @@ A small, native Windows control center for multi-monitor setups. It uses the Win
 
 ## Download for Windows
 
-### [⬇ Download Kaiju's Dashboard for Windows (64-bit)](https://github.com/KaijuCake/Kaiju-s-Dashboard/releases/download/v0.1.0-beta.1/KaijusDashboard-Windows-x64.zip)
+### [⬇ Download Kaiju's Dashboard for Windows (64-bit)](https://github.com/KaijuCake/Kaiju-s-Dashboard/releases/download/v0.1.1-beta.1/KaijusDashboard-Windows-x64.zip)
 
 1. Download the ZIP and choose **Extract All**.
 2. Open `kaijus-dashboard.exe` in the extracted folder.
 
 Works on 64-bit Windows 10 and 11. No installer is needed. If replacing a running version, right-click its notification-area icon and choose **Quit** first.
 
-This is an unsigned beta, so Windows may show a publisher warning. Review the source or verify the download's [SHA-256 checksum](https://github.com/KaijuCake/Kaiju-s-Dashboard/releases/download/v0.1.0-beta.1/KaijusDashboard-Windows-x64.zip.sha256) before running it. See the [beta release page](https://github.com/KaijuCake/Kaiju-s-Dashboard/releases/tag/v0.1.0-beta.1) for release notes.
+This is an unsigned beta, so Windows may show a publisher warning. Review the source or verify the download's [SHA-256 checksum](https://github.com/KaijuCake/Kaiju-s-Dashboard/releases/download/v0.1.1-beta.1/KaijusDashboard-Windows-x64.zip.sha256) before running it. See the [beta release page](https://github.com/KaijuCake/Kaiju-s-Dashboard/releases/tag/v0.1.1-beta.1) for release notes. If the new beta is still building, the [previous beta](https://github.com/KaijuCake/Kaiju-s-Dashboard/releases/tag/v0.1.0-beta.1) remains available.
 
 ## What it does
 
-- Adjust supported hardware brightness, monitor speaker gain and contrast, plus built-in screen brightness where Windows exposes it.
-- See your active extended displays on a proportional setup map, including portrait and unequal-resolution displays.
-- Arrange screens by dragging a display tile, then choose **Preview layout**. You can reset staged positions without touching Windows. Tab to the map, press Space to cycle displays, and use arrow keys to nudge. A valid arrangement must remain edge-connected without overlap. The app keeps the same physical primary display and does not change resolution or refresh rate.
-- The layout is a temporary preview until you keep it. The dashboard worker reverts an unconfirmed preview after 15 seconds, and the Revert control restores the previous positions. A topology change is handled conservatively; use Windows Display settings if the app cannot safely restore the saved arrangement.
-- Open Windows Display Settings for unsupported or duplicated-display layouts, or more advanced changes.
+### Displays
+- Arrange active extended monitors using the proportional setup map, including portrait, mixed sizes and negative desktop coordinates. Drag a tile, then preview it. Tab to the map and use Space to select and the arrow keys to nudge.
+- Save named arrangements and restore them by shortcut; make a selected display primary. Profiles match physical monitor identity, not an unstable Windows display number. Currently restoration is limited to the same active displays and saved dimensions. Use Windows Display Settings to enable or disable screens, then load or save the matching profile.
+- Select from driver-reported size, refresh-rate and rotation combinations. Unsupported, duplicated or no-longer-active displays are rejected. Fractional refresh rates are shown using Windows' nominal integer-Hz labels; the driver must validate an exact requested mode.
+- All arrangement, primary and mode changes are temporary until explicitly kept within 15 seconds. Revert, a timeout or closing the dashboard attempts to restore the original configuration. If Windows changes the topology independently, the dashboard refuses to overwrite unrelated settings and directs you to Windows Display Settings.
 
-The dashboard has a taskbar button when open, and a notification-area icon for background access. Minimize to keep the window on the taskbar; closing hides it in the tray. Right-click the tray icon and select **Quit** to exit.
+### Monitor controls
+- Adjust supported monitor hardware brightness, contrast and speaker gain. Integrated panel brightness works where Windows exposes it.
+- Shift all supported brightness levels together while preserving their relative differences; limits constrain the whole group. Save and restore named hardware settings presets by physical monitor identity. Unavailable devices/settings are not changed; individual errors and actual values are reported.
+- Load input source and color preset options on demand. Only readable, firmware-advertised choices are offered. Switching inputs is never automatic: it can lose the screen or software connection, so confirm the specific change and be ready to use the monitor's physical input menu to return. Color changes have readback verification.
 
-Supported controls vary by monitor, driver, and connection. Enable DDC/CI in the monitor's own menu if available. Speaker volume controls monitor hardware gain, not the Windows system volume. DDC/CI operations run off the UI thread with coalescing to avoid sending a request for every slider movement.
+### Windows audio
+- Adjust and mute active Windows playback endpoints such as headphones, laptop speakers, and monitor audio output. System volume is independent of monitor hardware gain. The default multimedia endpoint is identified but never changed by the dashboard.
+
+### Default global shortcuts
+
+While the dashboard is running (including in the tray):
+
+- **Ctrl+Alt+Shift+1–9:** preview the saved arrangement in the corresponding slot.
+- **Ctrl+Alt+Shift+P:** preview making the selected display primary.
+- **Ctrl+Alt+Shift+F7 / F8:** dim or brighten supported monitors together by ten percentage points, subject to group limits.
+
+Use the shortcut controls in the Displays section to reassign or disable bindings. Windows may refuse a shortcut already registered by another app; the dashboard reports that conflict rather than stealing it.
+
+The dashboard has a taskbar button when open and a notification-area icon for background access. Minimize to retain its taskbar button; close to hide in the tray. Right-click the tray icon and choose **Quit** to exit completely.
+
+Support depends on monitor firmware, GPU, driver and connection. Enable DDC/CI in the monitor's own menu if available. Windows audio and arrangement controls do not depend on DDC/CI. Slow monitor operations run off the UI thread; slider changes are coalesced to reduce hardware requests. Settings presets and layout profiles are stored locally under `%LOCALAPPDATA%\KaijusDashboard` with no cloud sync.
 
 ## Build on Windows
 
@@ -44,13 +62,16 @@ If you use the GNU toolchain, pass `-Target x86_64-pc-windows-gnu` instead. The 
 
 ## Windows verification checklist
 
-Use a spare or non-critical session if testing display arrangements. Save any work first.
+The automated suite uses mock device backends and tests pure validation/storage logic. Native hardware and multi-monitor visual performance must still be checked on the actual PC. Save work first and use a spare or non-critical session for display changes.
 
-1. Open the dashboard, minimize and restore from the taskbar, close to the notification area, reopen, and exit by choosing Quit.
-2. Switch monitor configurations (include portrait, mixed DPI and negative-coordinate screens). Confirm the map matches Windows Display Settings and the physical primary stays unchanged.
-3. Drag a screen to a valid adjacent position, inspect the preview, and **Revert**. Repeat and let the 15-second timeout elapse. Confirm the original arrangement returns. Finally preview a change and **Keep** it if intended.
-4. Try a disconnected or overlapping placement, duplicated screens, and a topology change during a preview. Verify valid moves snap to edges, unsafe changes are rejected, and Windows settings remains available.
-5. Drag supported brightness, contrast, and volume sliders quickly. The number should respond immediately and settle to the confirmed monitor value; unsupported controls stay safe. Test resizing, scrolling, keyboard focus, and monitor hotplug.
+1. **Window:** open the dashboard, minimize/restore from taskbar, close to notification area, reopen, then Quit. Resize at 100%, 125%, 150% DPI and on different displays. Confirm all tabs, keyboard focus, scrollbars, and error messages remain reachable.
+2. **Display map and arrangements:** verify the map matches Windows Settings with unequal and portrait displays; rearrange and revert, then allow the full 15-second timeout. Verify invalid placements, disconnected displays and duplicated screens cannot be staged.
+3. **Profiles and primary:** save two layouts, restart, select the matching physical displays, restore and revert each and change primary with an explicit confirmation. Confirm a missing display or different resolution rejects the profile without applying a partial layout. Check global shortcut conflicts and their disable/reassign handling if available.
+4. **Modes:** test a driver-reported resolution, rotation, and refresh rate one at a time. Verify the preview matches Windows Settings and that Revert and timeout restore the exact old mode and arrangement. A changed/removed display during preview must not lead to a stale write.
+5. **Brightness:** drag rapidly in both directions, then return to the starting value. Observe actual monitor brightness and the settled value; test linked dim/brighten where monitors start at different levels or hit bounds. Save a preset, change values, restore; unplug a monitor and confirm it is skipped rather than changing a different display.
+6. **Windows audio:** pick two different output devices, move the volume slider quickly, mute/unmute and compare with Windows Sound Settings. Verify edits do not change the default endpoint or another device; unplug a USB/Bluetooth endpoint during a refresh and confirm safe errors rather than stale writes.
+7. **Input and color:** on a DDC/CI monitor, load its choices, compare with actual monitor controls, cancel an input switch and verify no change, then test a confirmed switch only when a physical input menu is accessible. Verify color changes read back and a lost connection is clearly reported.
+8. Confirm unsupported controls are disabled, no operation runs while a display preview is awaiting Keep/Revert, and the first beta still runs independently after quitting the review build.
 
 ## License
 

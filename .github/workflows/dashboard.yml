@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   checks-linux:
-    name: Geometry and worker safety
+    name: Geometry, storage and worker safety
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -20,8 +20,10 @@ jobs:
         with:
           persist-credentials: false
       - name: Install stable Rust
-        run: rustup toolchain install stable --profile minimal --no-self-update
-      - name: Run locked tests with mock display and DDC backends
+        run: rustup toolchain install stable --profile minimal --component rustfmt --no-self-update
+      - name: Check Rust formatting
+        run: cargo +stable fmt --all --check
+      - name: Run locked tests with mock display, audio and DDC backends
         run: cargo +stable test --locked
 
   checks-windows:
@@ -68,8 +70,8 @@ jobs:
           compression-level: 0
           retention-days: 14
 
-  publish-first-beta:
-    name: Publish the first public beta
+  publish-feature-beta:
+    name: Publish the reviewed feature beta
     needs: [checks-linux, checks-windows]
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
@@ -77,11 +79,11 @@ jobs:
     permissions:
       contents: write
     concurrency:
-      group: dashboard-release-v0.1.0-beta.1
+      group: dashboard-release-v0.1.1-beta.1
       cancel-in-progress: false
     env:
       # Intentional one-shot release. Updating this tag is a separate release decision.
-      BETA_TAG: v0.1.0-beta.1
+      BETA_TAG: v0.1.1-beta.1
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -128,5 +130,5 @@ jobs:
 
           gh release create "$BETA_TAG" "$zip" "$zip.sha256" \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" "${verify[@]}" \
-            --title "Kaiju's Dashboard — First Windows beta" --prerelease --latest=false \
-            --notes "Portable beta for 64-bit Windows 10/11. Download the ZIP, extract it, and open kaijus-dashboard.exe. No installer or startup changes. This is an unsigned beta; the SHA-256 checksum is provided. Automated tests do not use live monitor hardware; test display changes carefully."
+            --title "Kaiju's Dashboard — Feature beta 2 (Windows)" --prerelease --latest=false \
+            --notes "Portable feature beta for 64-bit Windows 10/11. Includes saved arrangements and shortcuts, Windows audio, linked brightness and monitor presets, supported display modes, and supported monitor input/color selection. Quit the old tray instance first. Download the ZIP, extract it, and open kaijus-dashboard.exe. No installation or startup changes. Unsigned beta; SHA-256 provided. Native automated tests do not exercise live display or DDC hardware. See the README for verification and support limitations."

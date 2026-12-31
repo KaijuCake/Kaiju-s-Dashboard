@@ -17,6 +17,9 @@ use windows_sys::core::{PCWSTR, w};
 use crate::layout::snap_move;
 use crate::model::{DisplayPosition, DisplayTile};
 
+#[path = "map_selection.rs"]
+mod selection;
+
 const CLASS: PCWSTR = w!("KaijusDashboardDisplayMap");
 pub const MAP_CHANGED: u32 = WM_APP + 5;
 
@@ -240,32 +243,42 @@ impl DisplayMap {
     }
 
     pub fn set_tiles(&self, tiles: Vec<DisplayTile>) {
-        self.with_state(|state| {
-            state.drag = None;
-            state.selected = state
-                .selected
-                .take()
-                .filter(|id| tiles.iter().any(|t| t.device_name.eq_ignore_ascii_case(id)));
-            // A harmless refresh can reorder paths. Preserve the staged draft
-            // only if every route, source dimension and position still matches.
-            let unchanged = state.original.len() == tiles.len()
-                && state
-                    .original
-                    .iter()
-                    .all(|original| tiles.iter().any(|tile| tile == original));
-            if !unchanged {
+        let changed = self
+            .with_state(|state| {
+                // A harmless reordered observation must not interrupt a drag or
+                // reshuffle its staged positions. A real topology change clears
+                // the stale drag and preserves selection only by physical route.
+                if selection::same_observation(&state.original, &tiles) {
+                    return false;
+                }
+                state.selected =
+                    selection::carry_selection(state.selected.as_deref(), &state.original, &tiles);
+                state.drag = None;
                 state.original = tiles.clone();
                 state.draft = tiles;
-            }
-            state.note.clear();
-        });
-        self.end_capture();
-        self.repaint();
+                state.note.clear();
+                true
+            })
+            .unwrap_or(false);
+        if changed {
+            self.end_capture();
+            self.repaint();
+        }
     }
 
     pub fn set_names(&self, names: Vec<(String, String)>) {
-        self.with_state(|state| state.names = names);
-        self.repaint();
+        if self
+            .with_state(|state| {
+                if state.names == names {
+                    return false;
+                }
+                state.names = names;
+                true
+            })
+            .unwrap_or(false)
+        {
+            self.repaint();
+        }
     }
 
     pub fn set_editable(&self, editable: bool, reason: Option<&str>) {
@@ -319,6 +332,12 @@ impl DisplayMap {
             ))
         })
         .flatten()
+    }
+
+    /// The current explicitly selected display; never infer selection from a
+    /// reused DISPLAYn name after hotplug or topology change.
+    pub fn selected_device(&self) -> Option<String> {
+        self.with_state(|state| state.selected.clone()).flatten()
     }
 
     pub fn dirty(&self) -> bool {

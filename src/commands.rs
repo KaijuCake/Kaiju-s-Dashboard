@@ -1,0 +1,122 @@
+use crate::model::{DisplayPosition, DisplayTile, Monitor, Setting};
+
+pub enum Command {
+    Refresh,
+    Set {
+        id: String,
+        setting: Setting,
+        percent: u8,
+        request: u64,
+    },
+    Swap {
+        expected: Vec<DisplayTile>,
+        first: String,
+        second: String,
+    },
+    Arrange {
+        expected: Vec<DisplayTile>,
+        positions: Vec<DisplayPosition>,
+    },
+    ReadModes {
+        expected: Vec<DisplayTile>,
+        device_name: String,
+    },
+    PreviewMode {
+        expected: Vec<DisplayTile>,
+        device_name: String,
+        original: crate::layout::DisplayMode,
+        mode: crate::layout::DisplayMode,
+    },
+    MakePrimary {
+        expected: Vec<DisplayTile>,
+        device_name: String,
+    },
+    SaveLayout {
+        name: String,
+        expected: Vec<DisplayTile>,
+    },
+    RemoveLayout(String),
+    RestoreLayout(String),
+    RestoreLayoutSlot(usize),
+    SetHotkey {
+        action: crate::profiles::HotkeyAction,
+        chord: Option<crate::profiles::HotkeyChord>,
+    },
+    SavePreset(String),
+    RemovePreset(String),
+    ApplyPreset(String),
+    ReadAudio,
+    SetAudioVolume {
+        id: String,
+        percent: u8,
+        request: u64,
+    },
+    SetAudioMute {
+        id: String,
+        muted: bool,
+    },
+    ReadDdc {
+        id: String,
+    },
+    SetDdc {
+        id: String,
+        control: crate::ddc_controls::Control,
+        value: u8,
+    },
+    KeepLayout,
+    RevertLayout,
+}
+
+pub enum Event {
+    Monitors(Vec<Monitor>),
+    DisplayMap(Result<Vec<DisplayTile>, String>),
+    SetResult {
+        id: String,
+        setting: Setting,
+        percent: u8,
+        request: u64,
+        result: Result<u8, String>,
+    },
+    Modes {
+        device_name: String,
+        result: Result<crate::layout::DisplayModes, String>,
+    },
+    LayoutProfiles(
+        Result<
+            (
+                Vec<crate::profiles::LayoutProfile>,
+                crate::profiles::HotkeyBindings,
+            ),
+            String,
+        >,
+    ),
+    Presets(Result<Vec<String>, String>),
+    PresetFinished(Result<String, String>),
+    Audio(Result<Vec<crate::audio::AudioEndpoint>, String>),
+    AudioVolume {
+        id: String,
+        percent: u8,
+        request: u64,
+        result: Result<u8, String>,
+    },
+    AudioMute {
+        id: String,
+        muted: bool,
+        result: Result<bool, String>,
+    },
+    Ddc {
+        id: String,
+        result: Result<crate::ddc_controls::Controls, String>,
+    },
+    DdcChanged {
+        id: String,
+        control: crate::ddc_controls::Control,
+        result: Result<crate::ddc_controls::Change, String>,
+    },
+    Notice(Result<String, String>),
+    LayoutPending {
+        deadline: std::time::Instant,
+    },
+    LayoutFinished(Result<(), String>),
+    Error(String),
+}

@@ -6,6 +6,10 @@ use crate::model::{DisplayPosition, DisplayTile};
 mod geometry;
 pub use geometry::snap_move;
 
+#[path = "layout_modes.rs"]
+mod modes;
+pub use modes::{DisplayMode, DisplayModes, display_modes, preview_mode};
+
 use windows_sys::Win32::{
     Devices::Display::{
         DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
@@ -22,6 +26,7 @@ use windows_sys::Win32::{
 pub struct Layout {
     original: Snapshot,
     trial: Snapshot,
+    mode: Option<modes::ModeChange>,
 }
 
 impl Layout {
@@ -52,6 +57,12 @@ impl Layout {
             trial_current.modes[index].Anonymous.sourceMode = mode;
         }
         trial_current.set(SDC_VALIDATE, "validate the current display modes")?;
+        if !Snapshot::capture()?.matches_full(&current)? {
+            return Err(
+                "The display modes changed during validation. Refresh displays and try again."
+                    .into(),
+            );
+        }
         Self::apply(current, trial_current, preview_action)
     }
 
@@ -66,57 +77,106 @@ impl Layout {
                     return Ok(Self {
                         original,
                         trial: observed,
+                        mode: None,
                     });
                 }
-                Ok(false) => match observed.matches(&original) {
-                    Ok(true) => return Err("Windows did not change the display arrangement. Nothing was saved.".into()),
-                    Ok(false) => return Err("Windows reported a different arrangement after preview. Nothing was saved by the dashboard. Review Windows Display settings before arranging the displays again.".into()),
-                    Err(_) => {}
-                },
+                Ok(false) => {
+                    match observed.matches(&original) {
+                        Ok(true) => return Err(
+                            "Windows did not change the display arrangement. Nothing was saved."
+                                .into(),
+                        ),
+                        Ok(false) => {
+                            // If Windows applied only some of our exact positions,
+                            // undo them immediately. If another program changed an
+                            // unrelated arrangement or display, do not overwrite it.
+                            if observed
+                                .positions_at_known_locations(&original, &trial)
+                                .unwrap_or(false)
+                            {
+                                let restored = Self::restore_positions(observed, &original);
+                                return Err(match restored {
+                                Ok(()) => "Windows applied only part of the arrangement. The previous arrangement was restored.".into(),
+                                Err(error) => format!("Windows applied only part of the arrangement. Nothing was saved. {error}"),
+                            });
+                            }
+                            return Err("Windows reported a different arrangement after preview. Nothing was saved by the dashboard. Review Windows Display settings before arranging the displays again.".into());
+                        }
+                        Err(_) => {}
+                    }
+                }
                 Err(_) => {}
             }
         }
         // If a transient query failure prevented verification, retain the
         // guarded trial and its timeout rather than abandoning rollback.
         // Both Keep and Restore independently require a matching snapshot.
-        Ok(Self { original, trial })
+        Ok(Self {
+            original,
+            trial,
+            mode: None,
+        })
     }
 
     pub fn preview_map(&self) -> Result<Vec<DisplayTile>, String> {
         let current = Snapshot::capture()?;
-        if !current.matches(&self.trial)? {
+        if !self.matches_trial(&current)? {
             return Err("Windows changed the arrangement during preview. The dashboard cannot safely save or restore an unrelated layout.".into());
         }
         current.tiles()
     }
 
+    fn matches_trial(&self, current: &Snapshot) -> Result<bool, String> {
+        match &self.mode {
+            Some(change) => change.matches_trial(current, &self.trial),
+            None => current.matches(&self.trial),
+        }
+    }
+
     pub fn restore(&self) -> Result<(), String> {
-        let mut current = Snapshot::capture()?;
+        let current = Snapshot::capture()?;
+        if let Some(change) = &self.mode {
+            return change.restore(current, &self.original, &self.trial);
+        }
         if current.matches(&self.original)? {
             return Ok(());
         }
-        if !current.matches(&self.trial)? {
+        if !current.matches(&self.trial)?
+            && !current.positions_at_known_locations(&self.original, &self.trial)?
+        {
             return Err("The display arrangement changed during the trial. Open Windows Display settings to review it.".into());
         }
+        Self::restore_positions(current, &self.original)
+    }
+
+    fn restore_positions(mut current: Snapshot, original: &Snapshot) -> Result<(), String> {
+        let before = current.clone();
         // Restore the positions using the current mode tables so unrelated target
         // settings, such as a refresh rate changed during the trial, survive.
-        for original_path in &self.original.paths {
+        for original_path in &original.paths {
             let path = current
                 .paths
                 .iter()
-                .find(|path| route(path) == route(original_path));
-            let path = path.ok_or("An original display is no longer active.")?;
+                .find(|path| route(path) == route(original_path))
+                .ok_or("An original display is no longer active.")?;
             let (index, mut mode) = current.source(path)?;
-            mode.position = self.original.source(original_path)?.1.position;
+            mode.position = original.source(original_path)?.1.position;
             current.modes[index].Anonymous.sourceMode = mode;
         }
         current.set(SDC_VALIDATE, "validate the original display positions")?;
-        current.set(SDC_APPLY, "restore the display arrangement")
+        if !Snapshot::capture()?.matches_full(&before)? {
+            return Err("Display modes changed during rollback validation. Review Windows Display settings.".into());
+        }
+        current.set(SDC_APPLY, "restore the display arrangement")?;
+        if !Snapshot::capture()?.matches_full(&current)? {
+            return Err("Windows did not restore the original arrangement. Review Windows Display settings.".into());
+        }
+        Ok(())
     }
 
     pub fn save_trial(&self) -> Result<(), String> {
         let current = Snapshot::capture()?;
-        if !current.matches(&self.trial)? {
+        if !self.matches_trial(&current)? {
             return Err("The display arrangement changed during the trial. Open Windows Display settings to review it.".into());
         }
         current.set(
@@ -133,20 +193,49 @@ pub fn display_map() -> Result<Vec<DisplayTile>, String> {
 }
 
 pub fn arrange(expected: &[DisplayTile], positions: &[DisplayPosition]) -> Result<Layout, String> {
+    arrange_impl(expected, positions, None)
+}
+
+/// Restore positions and a chosen physical primary in one preview. Profiles
+/// must be resolved against the live, same connected display set first.
+pub fn arrange_with_primary(
+    expected: &[DisplayTile],
+    positions: &[DisplayPosition],
+    primary: &str,
+) -> Result<Layout, String> {
+    arrange_impl(expected, positions, Some(primary))
+}
+
+pub fn make_primary(expected: &[DisplayTile], device_name: &str) -> Result<Layout, String> {
+    arrange_with_primary(
+        expected,
+        &geometry::current_positions(expected),
+        device_name,
+    )
+}
+
+fn arrange_impl(
+    expected: &[DisplayTile],
+    positions: &[DisplayPosition],
+    primary: Option<&str>,
+) -> Result<Layout, String> {
     let original = Snapshot::capture()?;
     let tiles = original.tiles()?;
     geometry::check_expected(&tiles, expected)?;
     if tiles.len() < 2 {
         return Err("Connect and extend at least two displays to arrange them.".into());
     }
-    let positions = geometry::validate_arrangement(&tiles, positions)?;
+    let positions = if let Some(primary) = primary {
+        geometry::arrangement_with_primary(&tiles, positions, primary)?
+    } else {
+        geometry::validate_arrangement(&tiles, positions)?
+    };
     if positions == geometry::current_positions(&tiles) {
         return Err("Displays are already in that arrangement.".into());
     }
     let mut trial = original.clone();
-    // Positions are canonicalized into the same order as the active routes.
-    // The rest of every source mode and all target modes stay byte-for-byte
-    // unchanged: no connector, resolution or refresh-rate changes.
+    // Only positions change. Existing source dimensions and target signals are
+    // preserved on every route.
     for (path, position) in original.paths.iter().zip(positions) {
         let (index, mut mode) = original.source(path)?;
         mode.position = POINTL {
@@ -164,11 +253,23 @@ pub fn arrange(expected: &[DisplayTile], positions: &[DisplayPosition]) -> Resul
 }
 
 pub fn swap(first: &str, second: &str) -> Result<Layout, String> {
+    let expected = display_map()?;
+    swap_expected(&expected, first, second)
+}
+
+/// Bind a dropdown swap to the same native physical display identities the
+/// user saw. DISPLAYn names may be reassigned immediately after a hotplug.
+pub fn swap_expected(
+    expected: &[DisplayTile],
+    first: &str,
+    second: &str,
+) -> Result<Layout, String> {
     if first.eq_ignore_ascii_case(second) {
         return Err("Choose two different displays.".into());
     }
 
     let original = Snapshot::capture()?;
+    geometry::check_expected(&original.tiles()?, expected)?;
     let mut trial = original.clone();
     let mut modes = Vec::with_capacity(original.paths.len());
     let mut selected = [None, None];
@@ -297,6 +398,9 @@ impl Snapshot {
                         .into(),
                 );
             }
+            if path.targetInfo.targetAvailable == 0 {
+                return Err("An active display was disconnected. Refresh displays.".into());
+            }
             let identity = self.targets[path_index].as_deref()
                 .ok_or("Windows could not report a stable identity for an active display. Refresh displays or arrange them in Windows Display settings.")?;
             tiles.push(DisplayTile {
@@ -330,7 +434,12 @@ impl Snapshot {
             else {
                 return Ok(false);
             };
-            if self.targets[index] != other.targets[other_index] {
+            if self.targets[index].is_none()
+                || self.targets[index] != other.targets[other_index]
+                || path.targetInfo.rotation != other_path.targetInfo.rotation
+                || path.targetInfo.targetAvailable == 0
+                || other_path.targetInfo.targetAvailable == 0
+            {
                 return Ok(false);
             }
             let (_, a) = self.source(path)?;

@@ -1,6 +1,12 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 #[cfg(windows)]
+mod audio;
+#[cfg(windows)]
+mod commands;
+#[cfg(windows)]
+mod ddc_controls;
+#[cfg(windows)]
 mod display_map;
 #[cfg(windows)]
 mod icon;
@@ -10,6 +16,10 @@ mod layout;
 mod model;
 #[cfg(windows)]
 mod monitors;
+#[cfg(windows)]
+mod presets;
+#[cfg(windows)]
+mod profiles;
 #[cfg(windows)]
 mod ui;
 #[cfg(windows)]

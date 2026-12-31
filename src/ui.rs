@@ -24,12 +24,17 @@ use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{PCWSTR, w};
 
+use crate::audio::AudioEndpoint;
+use crate::commands::{Command, Event};
+use crate::ddc_controls::{Control as DdcControl, Controls as DdcControls};
 use crate::display_map::{
     ACCENT, BACKGROUND, BORDER, CARD, DisplayMap, MAP_CHANGED, MUTED, TEXT, fill, rgb, rounded,
     text,
 };
 use crate::icon::AppIcon;
-use crate::model::{Command, Event, Monitor, Setting};
+use crate::layout::DisplayModes;
+use crate::model::{DisplayTile, Monitor, Setting};
+use crate::profiles::{HotkeyAction, HotkeyBindings, HotkeyChord, Hotkeys, LayoutProfile};
 use crate::worker::Worker;
 
 const TITLE: PCWSTR = w!("Kaiju's Dashboard");
@@ -41,6 +46,40 @@ const WORKER_READY: u32 = WM_APP + 2;
 const REVEAL_FOCUS: u32 = WM_APP + 4;
 const DISPLAY_REFRESH_TIMER: usize = 1;
 const PREVIEW_TIMER: usize = 2;
+const AUDIO_TIMER: usize = 3;
+const TAB_DISPLAYS: u16 = 120;
+const TAB_MONITORS: u16 = 121;
+const TAB_AUDIO: u16 = 122;
+const PROFILE_NAME: u16 = 130;
+const PROFILE_SAVE: u16 = 131;
+const PROFILE_CHOICE: u16 = 132;
+const PROFILE_RESTORE: u16 = 133;
+const PROFILE_REMOVE: u16 = 134;
+const MODE_DISPLAY: u16 = 135;
+const MODE_READ: u16 = 136;
+const MODE_PICK: u16 = 137;
+const MODE_PREVIEW: u16 = 138;
+const MAKE_PRIMARY: u16 = 139;
+const DDC_DISPLAY: u16 = 140;
+const DDC_READ: u16 = 141;
+const DDC_INPUT: u16 = 142;
+const DDC_COLOR: u16 = 143;
+const DDC_INPUT_SET: u16 = 144;
+const DDC_COLOR_SET: u16 = 145;
+const AUDIO_DEVICE: u16 = 146;
+const AUDIO_MUTE: u16 = 147;
+const AUDIO_READ: u16 = 148;
+const PRESET_NAME: u16 = 149;
+const PRESET_PICK: u16 = 150;
+const PRESET_SAVE: u16 = 151;
+const PRESET_APPLY: u16 = 152;
+const PRESET_REMOVE: u16 = 153;
+const DIM_ALL: u16 = 154;
+const BRIGHTEN_ALL: u16 = 155;
+const HOTKEY_ACTION: u16 = 156;
+const HOTKEY_CHORD: u16 = 157;
+const HOTKEY_SAVE: u16 = 158;
+
 const WINDOW_STYLE: u32 = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
 const WINDOW_EX_STYLE: u32 = WS_EX_APPWINDOW | WS_EX_CONTROLPARENT;
 const REFRESH: u16 = 100;
@@ -73,7 +112,7 @@ struct Slider {
     track: HWND,
     value: HWND,
     confirmed: u8,
-    pending: Option<u8>,
+    pending: Option<(u64, u8)>,
 }
 
 impl Slider {
@@ -111,6 +150,267 @@ enum LayoutState {
     Finishing,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Displays,
+    Monitors,
+    Audio,
+}
+
+struct AdvancedUi {
+    page: Page,
+    nav: [HWND; 3],
+    layout_frame: HWND,
+    profile_name: HWND,
+    profile_choice: HWND,
+    profile_save: HWND,
+    profile_restore: HWND,
+    profile_remove: HWND,
+    hotkey_hint: HWND,
+    hotkey_action: HWND,
+    hotkey_chord: HWND,
+    hotkey_save: HWND,
+    bindings: Option<HotkeyBindings>,
+    profiles_busy: bool,
+    profiles: Vec<LayoutProfile>,
+    profiles_ready: bool,
+    mode_frame: HWND,
+    mode_display: HWND,
+    mode_read: HWND,
+    mode_pick: HWND,
+    mode_preview: HWND,
+    make_primary: HWND,
+    mode_note: HWND,
+    modes: Option<(String, DisplayModes)>,
+    modes_loading: bool,
+    tiles: Vec<DisplayTile>,
+    preset_frame: HWND,
+    preset_name: HWND,
+    preset_pick: HWND,
+    preset_save: HWND,
+    preset_apply: HWND,
+    preset_remove: HWND,
+    preset_note: HWND,
+    dim_all: HWND,
+    brighten_all: HWND,
+    presets: Vec<String>,
+    presets_ready: bool,
+    preset_busy: bool,
+    ddc_frame: HWND,
+    ddc_display: HWND,
+    ddc_read: HWND,
+    ddc_input: HWND,
+    ddc_color: HWND,
+    ddc_input_set: HWND,
+    ddc_color_set: HWND,
+    ddc_note: HWND,
+    ddc: Option<(String, DdcControls)>,
+    ddc_busy: bool,
+    audio_frame: HWND,
+    audio_device: HWND,
+    audio_read: HWND,
+    audio_track: HWND,
+    audio_value: HWND,
+    audio_mute: HWND,
+    audio_note: HWND,
+    endpoints: Vec<AudioEndpoint>,
+    audio_loading: bool,
+    audio_needs_selection: bool,
+    audio_pending: Option<(String, u64, u8)>,
+    mute_pending: Option<(String, bool)>,
+    hotkeys: Option<Hotkeys>,
+}
+
+impl AdvancedUi {
+    fn new(hwnd: HWND, view: HWND) -> Result<Self, String> {
+        let hotkey_note =
+            "Layouts restore only the connected active display set. Loading shortcuts…";
+        let result = Self {
+            page: Page::Displays,
+            nav: [
+                button(hwnd, "● Displays", TAB_DISPLAYS),
+                button(hwnd, "Monitors", TAB_MONITORS),
+                button(hwnd, "Windows audio", TAB_AUDIO),
+            ],
+            layout_frame: group(view, "02 / Saved arrangements"),
+            profile_name: edit(view, PROFILE_NAME),
+            profile_choice: combo(view, PROFILE_CHOICE),
+            profile_save: button(view, "Save layout", PROFILE_SAVE),
+            profile_restore: button(view, "Preview saved", PROFILE_RESTORE),
+            profile_remove: button(view, "Remove", PROFILE_REMOVE),
+            hotkey_hint: label(view, hotkey_note),
+            hotkey_action: combo(view, HOTKEY_ACTION),
+            hotkey_chord: edit(view, HOTKEY_CHORD),
+            hotkey_save: button(view, "Save shortcut", HOTKEY_SAVE),
+            bindings: None,
+            profiles_busy: false,
+            profiles: Vec::new(),
+            profiles_ready: false,
+            mode_frame: group(view, "03 / Display mode & primary"),
+            mode_display: combo(view, MODE_DISPLAY),
+            mode_read: button(view, "Read modes", MODE_READ),
+            mode_pick: combo(view, MODE_PICK),
+            mode_preview: button(view, "Preview mode", MODE_PREVIEW),
+            make_primary: button(view, "Make primary", MAKE_PRIMARY),
+            mode_note: label(view, "Choose a display and read Windows-supported modes."),
+            modes: None,
+            modes_loading: false,
+            tiles: Vec::new(),
+            preset_frame: group(view, "01 / Linked brightness & monitor presets"),
+            preset_name: edit(view, PRESET_NAME),
+            preset_pick: combo(view, PRESET_PICK),
+            preset_save: button(view, "Save preset", PRESET_SAVE),
+            preset_apply: button(view, "Apply preset", PRESET_APPLY),
+            preset_remove: button(view, "Remove", PRESET_REMOVE),
+            preset_note: label(
+                view,
+                "Shared brightness steps preserve differences. Presets save hardware levels.",
+            ),
+            dim_all: button(view, "&Dim all by 10", DIM_ALL),
+            brighten_all: button(view, "&Brighten all by 10", BRIGHTEN_ALL),
+            presets: vec![],
+            presets_ready: false,
+            preset_busy: false,
+            ddc_frame: group(view, "03 / Monitor input & color"),
+            ddc_display: combo(view, DDC_DISPLAY),
+            ddc_read: button(view, "Read controls", DDC_READ),
+            ddc_input: combo(view, DDC_INPUT),
+            ddc_color: combo(view, DDC_COLOR),
+            ddc_input_set: button(view, "Switch input", DDC_INPUT_SET),
+            ddc_color_set: button(view, "Set color", DDC_COLOR_SET),
+            ddc_note: label(
+                view,
+                "Choose an external monitor. Only reported choices are offered.",
+            ),
+            ddc: None,
+            ddc_busy: false,
+            audio_frame: group(view, "01 / Windows playback (not monitor hardware volume)"),
+            audio_device: combo(view, AUDIO_DEVICE),
+            audio_read: button(view, "Read devices", AUDIO_READ),
+            audio_track: child(view, TRACKBAR_CLASSW, "", WS_TABSTOP | TBS_NOTICKS, 0, 0),
+            audio_value: label(view, "—"),
+            audio_mute: button(view, "Mute", AUDIO_MUTE),
+            audio_note: label(
+                view,
+                "Windows playback volume and mute work independently of DDC/CI.",
+            ),
+            endpoints: Vec::new(),
+            audio_loading: false,
+            audio_needs_selection: false,
+            audio_pending: None,
+            mute_pending: None,
+            hotkeys: None,
+        };
+        reset_combo(
+            result.hotkey_action,
+            &hotkey_actions()
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect::<Vec<_>>(),
+            Some(0),
+        );
+        unsafe {
+            SendMessageW(
+                result.hotkey_chord,
+                0x1501,
+                1,
+                w!("Ctrl+Shift+F2 or blank to disable") as isize,
+            );
+            SendMessageW(
+                result.profile_name,
+                0x1501,
+                1,
+                w!("Name (e.g. Desk, Travel)") as isize,
+            );
+            SendMessageW(result.audio_track, TBM_SETRANGEMAX, 0, 100);
+        }
+        if result.handles().iter().any(|h| h.is_null()) {
+            return Err(last_error("Could not create advanced controls"));
+        }
+        for handle in [
+            result.layout_frame,
+            result.mode_frame,
+            result.preset_frame,
+            result.ddc_frame,
+            result.audio_frame,
+        ] {
+            unsafe {
+                SetWindowPos(
+                    handle,
+                    HWND_BOTTOM,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        }
+        Ok(result)
+    }
+    fn displays(&self) -> Vec<HWND> {
+        vec![
+            self.layout_frame,
+            self.profile_name,
+            self.profile_choice,
+            self.profile_save,
+            self.profile_restore,
+            self.profile_remove,
+            self.hotkey_hint,
+            self.hotkey_action,
+            self.hotkey_chord,
+            self.hotkey_save,
+            self.mode_frame,
+            self.mode_display,
+            self.mode_read,
+            self.mode_pick,
+            self.mode_preview,
+            self.make_primary,
+            self.mode_note,
+        ]
+    }
+    fn monitors(&self) -> Vec<HWND> {
+        vec![
+            self.preset_frame,
+            self.preset_name,
+            self.preset_pick,
+            self.preset_save,
+            self.preset_apply,
+            self.preset_remove,
+            self.preset_note,
+            self.dim_all,
+            self.brighten_all,
+            self.ddc_frame,
+            self.ddc_display,
+            self.ddc_read,
+            self.ddc_input,
+            self.ddc_color,
+            self.ddc_input_set,
+            self.ddc_color_set,
+            self.ddc_note,
+        ]
+    }
+    fn audio(&self) -> Vec<HWND> {
+        vec![
+            self.audio_frame,
+            self.audio_device,
+            self.audio_read,
+            self.audio_track,
+            self.audio_value,
+            self.audio_mute,
+            self.audio_note,
+        ]
+    }
+    fn handles(&self) -> Vec<HWND> {
+        self.nav
+            .into_iter()
+            .chain(self.displays())
+            .chain(self.monitors())
+            .chain(self.audio())
+            .collect()
+    }
+}
+
 struct Dashboard {
     hwnd: HWND,
     view: HWND,
@@ -136,6 +436,7 @@ struct Dashboard {
     keep: HWND,
     revert: HWND,
     worker: Worker,
+    advanced: AdvancedUi,
     accessible: Option<IAccPropServices>,
     cards: Vec<MonitorCard>,
     dpi: u32,
@@ -148,6 +449,8 @@ struct Dashboard {
     refreshing: bool,
     display_dirty: bool,
     initial_resize: bool,
+    suppress_auto_refresh: bool,
+    request_sequence: u64,
     layout_state: LayoutState,
     taskbar_created: u32,
     tray_ready: bool,
@@ -287,7 +590,10 @@ pub fn run() -> Result<(), String> {
 impl Dashboard {
     fn new(hwnd: HWND, accessible: Option<IAccPropServices>) -> Result<Self, String> {
         let title = label(hwnd, "KAIJU  /  DASHBOARD");
-        let subtitle = label(hwnd, "YOUR DISPLAY CONTROL DECK");
+        let subtitle = label(
+            hwnd,
+            concat!("YOUR DISPLAY CONTROL DECK  ·  v", env!("CARGO_PKG_VERSION")),
+        );
         let refresh = button(hwnd, "&Refresh", REFRESH);
         let status = label(hwnd, "");
         let view = child(
@@ -378,6 +684,7 @@ impl Dashboard {
             keep,
             revert,
             worker,
+            advanced: AdvancedUi::new(hwnd, view)?,
             accessible,
             cards: Vec::new(),
             dpi: unsafe { GetDpiForWindow(hwnd) }.max(96),
@@ -390,6 +697,8 @@ impl Dashboard {
             refreshing: false,
             display_dirty: false,
             initial_resize: true,
+            suppress_auto_refresh: false,
+            request_sequence: 0,
             layout_state: LayoutState::Idle,
             taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
             tray_ready: false,
@@ -401,7 +710,34 @@ impl Dashboard {
         unsafe {
             SetWindowSubclass(dashboard.map.hwnd, Some(focus_subclass), 1, hwnd as usize);
         }
+        for (handle, name) in [
+            (dashboard.advanced.preset_name, "Monitor preset name"),
+            (dashboard.advanced.preset_pick, "Saved monitor preset"),
+            (dashboard.advanced.profile_name, "Saved layout name"),
+            (dashboard.advanced.profile_choice, "Saved arrangement"),
+            (
+                dashboard.advanced.mode_display,
+                "Display for resolution, refresh, rotation or primary",
+            ),
+            (dashboard.advanced.mode_pick, "Supported display mode"),
+            (
+                dashboard.advanced.ddc_display,
+                "Monitor for input source and color preset",
+            ),
+            (dashboard.advanced.ddc_input, "Reported input sources"),
+            (dashboard.advanced.ddc_color, "Reported color presets"),
+            (dashboard.advanced.audio_device, "Windows playback device"),
+            (dashboard.advanced.audio_track, "Windows playback volume"),
+        ] {
+            dashboard.annotate(handle, name);
+        }
+        dashboard.annotate(dashboard.advanced.hotkey_action, "Shortcut action");
+        dashboard.annotate(
+            dashboard.advanced.hotkey_chord,
+            "Keyboard shortcut, or blank to disable",
+        );
         dashboard.update_fonts();
+        dashboard.switch_page(Page::Displays);
         dashboard.update_arrangement();
         Ok(dashboard)
     }
@@ -477,6 +813,9 @@ impl Dashboard {
                 self.keep,
                 self.revert,
             ] {
+                SendMessageW(handle, WM_SETFONT, font as usize, 1);
+            }
+            for handle in self.advanced.handles() {
                 SendMessageW(handle, WM_SETFONT, font as usize, 1);
             }
             for card in &self.cards {
@@ -592,10 +931,20 @@ impl Dashboard {
     }
 
     fn refresh_devices(&mut self) {
-        if self.refreshing || self.layout_state != LayoutState::Idle {
+        if self.refreshing
+            || self.layout_state != LayoutState::Idle
+            || self.advanced.ddc_busy
+            || self.advanced.preset_busy
+        {
             return;
         }
+        self.suppress_auto_refresh = false;
         self.refreshing = true;
+        self.advanced.modes = None;
+        self.advanced.ddc = None;
+        reset_combo(self.advanced.mode_pick, &[], None);
+        reset_combo(self.advanced.ddc_input, &[], None);
+        reset_combo(self.advanced.ddc_color, &[], None);
         self.map_fresh = false;
         self.map_error = None;
         self.display_dirty = false;
@@ -609,7 +958,13 @@ impl Dashboard {
     }
 
     fn schedule_display_refresh(&self) {
-        if self.display_dirty && !self.refreshing && self.layout_state == LayoutState::Idle {
+        if self.display_dirty
+            && !self.suppress_auto_refresh
+            && !self.refreshing
+            && self.layout_state == LayoutState::Idle
+            && !self.advanced.ddc_busy
+            && !self.advanced.preset_busy
+        {
             unsafe {
                 if IsWindowVisible(self.hwnd) != 0 {
                     SetTimer(self.hwnd, DISPLAY_REFRESH_TIMER, 450, None);
@@ -621,8 +976,13 @@ impl Dashboard {
     fn update_monitors(&mut self, monitors: Vec<Monitor>) {
         set_text(
             self.subtitle,
-            &format!("{} CONNECTED  ·  YOUR DISPLAY CONTROL DECK", monitors.len()),
+            &format!(
+                "{} CONNECTED  ·  v{}",
+                monitors.len(),
+                env!("CARGO_PKG_VERSION")
+            ),
         );
+        self.update_advanced_monitors(&monitors);
         self.map.set_names(
             monitors
                 .iter()
@@ -773,7 +1133,16 @@ impl Dashboard {
             let mut sliders = Vec::new();
             for (setting, percent) in supported {
                 let Some(percent) = percent else { continue };
-                let label = label(self.view, &setting.to_string());
+                let label = label(
+                    self.view,
+                    if setting == Setting::Volume {
+                        "Monitor gain"
+                    } else if setting == Setting::Brightness {
+                        "Brightness"
+                    } else {
+                        "Contrast"
+                    },
+                );
                 let track = child(
                     self.view,
                     TRACKBAR_CLASSW,
@@ -901,9 +1270,20 @@ impl Dashboard {
             LayoutState::Previewing | LayoutState::Finishing
         );
         unsafe {
-            EnableWindow(self.refresh, (idle && !self.refreshing) as i32);
+            EnableWindow(
+                self.refresh,
+                (idle && !self.refreshing && !self.advanced.ddc_busy && !self.advanced.preset_busy)
+                    as i32,
+            );
             for slider in self.cards.iter().flat_map(|card| &card.sliders) {
-                EnableWindow(slider.track, idle as i32);
+                EnableWindow(
+                    slider.track,
+                    (idle
+                        && !self.refreshing
+                        && !self.display_dirty
+                        && !self.advanced.preset_busy
+                        && !self.advanced.ddc_busy) as i32,
+                );
             }
             for control in [self.first, self.second, self.swap] {
                 ShowWindow(
@@ -916,7 +1296,12 @@ impl Dashboard {
                 );
                 EnableWindow(
                     control,
-                    (can_swap && idle && !self.refreshing && !self.map.dirty()) as i32,
+                    (can_swap
+                        && idle
+                        && !self.refreshing
+                        && !self.map.dirty()
+                        && !self.advanced.ddc_busy
+                        && !self.advanced.preset_busy) as i32,
                 );
             }
             EnableWindow(
@@ -925,7 +1310,10 @@ impl Dashboard {
                     && can_swap
                     && !self.refreshing
                     && !self.map.dirty()
-                    && self.selected_displays().is_some()) as i32,
+                    && self.selected_displays().is_some()
+                    && !self.advanced.ddc_busy
+                    && !self.advanced.preset_busy
+                    && !self.display_dirty) as i32,
             );
             for control in [self.preview, self.reset_map] {
                 ShowWindow(control, if confirm { SW_HIDE } else { SW_SHOW });
@@ -939,9 +1327,16 @@ impl Dashboard {
                 );
             }
         }
-        let editable = idle && !self.refreshing && !self.display_dirty && self.map_fresh;
+        let editable = idle
+            && !self.refreshing
+            && !self.display_dirty
+            && self.map_fresh
+            && !self.advanced.preset_busy
+            && !self.advanced.ddc_busy;
         let reason = if let Some(error) = self.map_error.as_deref() {
             Some(error)
+        } else if self.suppress_auto_refresh && self.display_dirty {
+            Some("Input may have changed. Refresh explicitly when ready.")
         } else if self.refreshing || self.display_dirty && idle {
             Some("Refreshing the display arrangement…")
         } else if !idle {
@@ -951,12 +1346,17 @@ impl Dashboard {
         };
         self.map.set_editable(editable, reason);
         self.update_map_controls();
+        self.update_advanced_controls();
+        self.page_visibility();
     }
 
     fn update_map_controls(&mut self) {
         let idle = self.layout_state == LayoutState::Idle;
         let dirty = self.map.dirty();
-        let preview = self.map.proposal().is_some() && idle;
+        let preview = self.map.proposal().is_some()
+            && idle
+            && !self.advanced.preset_busy
+            && !self.advanced.ddc_busy;
         unsafe {
             EnableWindow(self.preview, preview as i32);
             EnableWindow(self.reset_map, (dirty && idle && !self.refreshing) as i32);
@@ -966,13 +1366,22 @@ impl Dashboard {
                     && self.map_fresh
                     && !self.refreshing
                     && !dirty
-                    && self.selected_displays().is_some()) as i32,
+                    && self.selected_displays().is_some()
+                    && !self.advanced.ddc_busy
+                    && !self.advanced.preset_busy
+                    && !self.display_dirty) as i32,
             );
             for control in [self.first, self.second] {
                 EnableWindow(
                     control,
-                    (idle && self.map_fresh && !self.refreshing && !dirty && self.cards.len() >= 2)
-                        as i32,
+                    (idle
+                        && self.map_fresh
+                        && !self.refreshing
+                        && !dirty
+                        && self.cards.len() >= 2
+                        && !self.advanced.ddc_busy
+                        && !self.advanced.preset_busy
+                        && !self.display_dirty) as i32,
                 );
             }
         }
@@ -984,19 +1393,30 @@ impl Dashboard {
     }
 
     fn selected_displays(&self) -> Option<(&str, &str)> {
-        let first = unsafe { SendMessageW(self.first, CB_GETCURSEL, 0, 0) };
-        let second = unsafe { SendMessageW(self.second, CB_GETCURSEL, 0, 0) };
+        let first = combo_index(self.first)?;
+        let second = combo_index(self.second)?;
         if first == second {
             return None;
         }
-        Some((
-            &self.cards.get(first as usize)?.monitor.device_name,
-            &self.cards.get(second as usize)?.monitor.device_name,
-        ))
+        let a = &self.cards.get(first)?.monitor;
+        let b = &self.cards.get(second)?.monitor;
+        self.matching_tile(a)?;
+        self.matching_tile(b)?;
+        Some((&a.device_name, &b.device_name))
     }
-
     fn slider_changed(&mut self, handle: HWND) {
         if self.layout_state != LayoutState::Idle {
+            return;
+        }
+        if handle == self.advanced.audio_track {
+            self.audio_slider_changed();
+            return;
+        }
+        if self.refreshing
+            || self.display_dirty
+            || self.advanced.preset_busy
+            || self.advanced.ddc_busy
+        {
             return;
         }
         for card in &mut self.cards {
@@ -1006,13 +1426,16 @@ impl Dashboard {
                 .find(|slider| slider.track == handle)
             {
                 let percent = unsafe { SendMessageW(handle, TBM_GETPOS, 0, 0) } as u8;
-                if percent != slider.pending.unwrap_or(slider.confirmed) {
-                    slider.pending = Some(percent);
+                if percent != slider.pending.map(|(_, p)| p).unwrap_or(slider.confirmed) {
+                    self.request_sequence = self.request_sequence.wrapping_add(1);
+                    let request = self.request_sequence;
+                    slider.pending = Some((request, percent));
                     slider.show_value(percent);
                     self.worker.submit(Command::Set {
                         id: card.monitor.id.clone(),
                         setting: slider.setting,
                         percent,
+                        request,
                     });
                     if !self.refreshing {
                         self.set_status("");
@@ -1030,6 +1453,15 @@ impl Dashboard {
                 Event::DisplayMap(result) => {
                     match result {
                         Ok(tiles) => {
+                            if !same_tiles(&self.advanced.tiles, &tiles) {
+                                self.advanced.modes = None;
+                                reset_combo(self.advanced.mode_pick, &[], None);
+                                set_text(
+                                    self.advanced.mode_note,
+                                    "Read supported modes for the selected display.",
+                                );
+                            }
+                            self.advanced.tiles = tiles.clone();
                             self.map_fresh = true;
                             self.map_error = None;
                             self.map.set_tiles(tiles);
@@ -1037,6 +1469,8 @@ impl Dashboard {
                         Err(error) => {
                             // Keep the last useful visual snapshot, but do not allow writes.
                             self.map_fresh = false;
+                            self.advanced.tiles.clear();
+                            self.advanced.modes = None;
                             self.map_error = Some(error);
                         }
                     }
@@ -1046,6 +1480,7 @@ impl Dashboard {
                     id,
                     setting,
                     percent,
+                    request,
                     result,
                 } => {
                     let Some(slider) = self
@@ -1063,7 +1498,7 @@ impl Dashboard {
                     if let Ok(actual) = result {
                         slider.confirmed = actual;
                     }
-                    if slider.pending == Some(percent) {
+                    if slider.pending == Some((request, percent)) {
                         slider.pending = None;
                         if slider.confirmed != percent || result.is_err() {
                             unsafe {
@@ -1078,15 +1513,48 @@ impl Dashboard {
                         }
                     }
                 }
-                Event::LayoutPending => {
+                Event::Modes {
+                    device_name,
+                    result,
+                } => self.modes_result(device_name, result),
+                Event::LayoutProfiles(result) => self.profiles_result(result),
+                Event::Presets(result) => self.presets_result(result),
+                Event::PresetFinished(result) => {
+                    self.advanced.preset_busy = false;
+                    self.schedule_display_refresh();
+                    set_text(self.advanced.preset_note, &result.unwrap_or_else(|e| e));
+                    self.update_arrangement();
+                }
+                Event::Audio(result) => self.audio_result(result),
+                Event::AudioVolume {
+                    id,
+                    percent,
+                    request,
+                    result,
+                } => self.audio_volume_result(id, percent, request, result),
+                Event::AudioMute { id, muted, result } => self.audio_mute_result(id, muted, result),
+                Event::Ddc { id, result } => self.ddc_result(id, result),
+                Event::DdcChanged {
+                    id,
+                    control,
+                    result,
+                } => self.ddc_changed(id, control, result),
+                Event::Notice(result) => {
+                    self.advanced.profiles_busy = false;
+                    self.set_status(&result.unwrap_or_else(|e| e));
+                    self.update_advanced_controls();
+                }
+                Event::LayoutPending { deadline } => {
+                    self.switch_page(Page::Displays);
+
                     self.layout_state = LayoutState::Previewing;
                     self.map_fresh = false;
-                    self.preview_started = Some(Instant::now());
+                    self.preview_started = Some(deadline);
                     unsafe {
                         SetTimer(self.hwnd, PREVIEW_TIMER, 250, None);
                     }
                     self.update_arrangement();
-                    self.set_status("Keep this arrangement? Auto-revert in 15 seconds.");
+                    self.update_preview_countdown();
                     self.reflow();
                     if unsafe { IsWindowVisible(self.hwnd) != 0 && IsIconic(self.hwnd) == 0 } {
                         unsafe { SetFocus(self.revert) };
@@ -1105,6 +1573,15 @@ impl Dashboard {
                     self.layout_state = LayoutState::Idle;
                     self.map_fresh = false;
                     self.map.reset();
+                    // A refresh-only / 180-degree mode change may keep the same geometry.
+                    // Never use a previously read mode as though it were the new current mode.
+                    self.advanced.modes = None;
+                    reset_combo(self.advanced.mode_pick, &[], None);
+                    set_text(
+                        self.advanced.mode_note,
+                        "Read the current Windows mode again.",
+                    );
+                    self.display_dirty = true;
                     self.update_arrangement();
                     self.set_status(result.as_ref().err().map(String::as_str).unwrap_or(""));
                     self.reflow();
@@ -1131,6 +1608,9 @@ impl Dashboard {
     fn command(&mut self, wparam: WPARAM) {
         let id = wparam as u16;
         let notification = (wparam >> 16) as u16;
+        if self.advanced_command(id, notification) {
+            return;
+        }
         if [FIRST, SECOND].contains(&id) && notification == CBN_SELCHANGE as u16 {
             self.update_arrangement();
         }
@@ -1144,7 +1624,12 @@ impl Dashboard {
                 self.update_map_controls();
             }
             PREVIEW
-                if self.layout_state == LayoutState::Idle && self.map_fresh && !self.refreshing =>
+                if self.layout_state == LayoutState::Idle
+                    && self.map_fresh
+                    && !self.refreshing
+                    && !self.advanced.ddc_busy
+                    && !self.advanced.preset_busy
+                    && !self.display_dirty =>
             {
                 let Some((expected, positions)) = self.map.proposal() else {
                     return;
@@ -1160,12 +1645,16 @@ impl Dashboard {
             SWAP if self.layout_state == LayoutState::Idle
                 && self.map_fresh
                 && !self.refreshing
-                && !self.map.dirty() =>
+                && !self.map.dirty()
+                && !self.advanced.ddc_busy
+                && !self.advanced.preset_busy
+                && !self.display_dirty =>
             {
                 let Some((first, second)) = self.selected_displays() else {
                     return;
                 };
                 self.worker.submit(Command::Swap {
+                    expected: self.advanced.tiles.clone(),
                     first: first.into(),
                     second: second.into(),
                 });
@@ -1228,15 +1717,16 @@ impl Dashboard {
 
     fn update_preview_countdown(&mut self) {
         if self.layout_state == LayoutState::Previewing {
-            if let Some(started) = self.preview_started {
-                let remaining = 15u64.saturating_sub(started.elapsed().as_secs());
+            if let Some(deadline) = self.preview_started {
+                let duration = deadline.saturating_duration_since(Instant::now());
+                let remaining = duration.as_secs() + u64::from(duration.subsec_nanos() > 0);
                 if self.map_fresh {
                     self.set_status(&format!(
-                        "Keep this arrangement? Auto-revert in {remaining} seconds."
+                        "Keep this display configuration? Auto-revert in {remaining} seconds."
                     ));
                 } else {
                     self.set_status(&format!(
-                        "Layout not yet verified. Auto-revert in {remaining} seconds."
+                        "Display configuration not yet verified. Auto-revert in {remaining} seconds."
                     ));
                 }
             }
@@ -1256,7 +1746,11 @@ impl Dashboard {
     }
 
     fn view_height(&self) -> i32 {
-        self.px(8 + self.cards_height() + self.arrangement_height() + 46)
+        self.px(match self.advanced.page {
+            Page::Displays => 8 + self.arrangement_height() + 12 + 250 + 12 + 178 + 12,
+            Page::Monitors => 8 + 190 + 12 + self.cards_height() + 46 + 186 + 12,
+            Page::Audio => 8 + 170 + 12,
+        })
     }
 
     fn resize_initial(&mut self, first: bool) {
@@ -1273,7 +1767,7 @@ impl Dashboard {
             let area = info.rcWork;
             let mut desired = RECT {
                 right: self.px(700),
-                bottom: (self.px(78) + self.view_height()).clamp(self.px(420), self.px(800)),
+                bottom: (self.px(120) + self.view_height()).clamp(self.px(420), self.px(800)),
                 ..Default::default()
             };
             AdjustWindowRectExForDpi(&mut desired, WINDOW_STYLE, 0, WINDOW_EX_STYLE, self.dpi);
@@ -1308,7 +1802,7 @@ impl Dashboard {
         let mut window = RECT::default();
         unsafe { GetClientRect(self.hwnd, &mut window) };
         let padding = self.px(16);
-        let header = self.px(76);
+        let header = self.px(116);
         let footer = if self.status_visible { self.px(48) } else { 0 };
         place(
             self.title,
@@ -1331,6 +1825,17 @@ impl Dashboard {
             self.px(102),
             self.px(34),
         );
+        let gap = self.px(6);
+        let tab_width = (window.right - 2 * padding - 2 * gap) / 3;
+        for (i, handle) in self.advanced.nav.into_iter().enumerate() {
+            place(
+                handle,
+                padding + i as i32 * (tab_width + gap),
+                self.px(77),
+                tab_width,
+                self.px(30),
+            );
+        }
         place(
             self.view,
             0,
@@ -1381,78 +1886,90 @@ impl Dashboard {
         let inside = x + self.px(16);
         let inner_width = width - self.px(32);
         let mut y = self.px(8) - self.scroll;
-        place(
-            self.arrangement,
-            x,
-            y,
-            width,
-            self.px(self.arrangement_height()),
-        );
-        place(
-            self.map.hwnd,
-            inside,
-            y + self.px(32),
-            inner_width,
-            self.px(200),
-        );
-        place(
-            self.map_hint,
-            inside,
-            y + self.px(238),
-            inner_width,
-            self.px(36),
-        );
-        let actions = y + self.px(278);
-        place(self.preview, inside, actions, self.px(122), self.px(30));
-        place(
-            self.reset_map,
-            inside + self.px(130),
-            actions,
-            self.px(72),
-            self.px(30),
-        );
-        place(self.keep, inside, actions, self.px(122), self.px(30));
-        place(
-            self.revert,
-            inside + self.px(130),
-            actions,
-            self.px(88),
-            self.px(30),
-        );
-        place(
-            self.settings,
-            inside + inner_width - self.px(136),
-            actions,
-            self.px(136),
-            self.px(30),
-        );
-        if self.cards.len() >= 2 {
-            let gap = self.px(8);
-            let swap_width = self.px(74);
-            let choice_width = (inner_width - swap_width - 2 * gap) / 2;
-            let row = y + self.px(318);
-            place(self.first, inside, row, choice_width, self.px(188));
-            place(
-                self.second,
-                inside + choice_width + gap,
-                row,
-                choice_width,
-                self.px(188),
-            );
-            place(
-                self.swap,
-                inside + inner_width - swap_width,
-                row,
-                swap_width,
-                self.px(28),
-            );
+        self.page_visibility();
+        if self.advanced.page == Page::Audio {
+            self.layout_audio(x, y, width, inside, inner_width);
+            return;
         }
-        y += self.px(self.arrangement_height() + 12);
+        if self.advanced.page == Page::Displays {
+            place(
+                self.arrangement,
+                x,
+                y,
+                width,
+                self.px(self.arrangement_height()),
+            );
+            place(
+                self.map.hwnd,
+                inside,
+                y + self.px(32),
+                inner_width,
+                self.px(200),
+            );
+            place(
+                self.map_hint,
+                inside,
+                y + self.px(238),
+                inner_width,
+                self.px(36),
+            );
+            let actions = y + self.px(278);
+            place(self.preview, inside, actions, self.px(122), self.px(30));
+            place(
+                self.reset_map,
+                inside + self.px(130),
+                actions,
+                self.px(72),
+                self.px(30),
+            );
+            place(self.keep, inside, actions, self.px(122), self.px(30));
+            place(
+                self.revert,
+                inside + self.px(130),
+                actions,
+                self.px(88),
+                self.px(30),
+            );
+            place(
+                self.settings,
+                inside + inner_width - self.px(136),
+                actions,
+                self.px(136),
+                self.px(30),
+            );
+            if self.cards.len() >= 2 {
+                let gap = self.px(8);
+                let swap_width = self.px(74);
+                let choice_width = (inner_width - swap_width - 2 * gap) / 2;
+                let row = y + self.px(318);
+                place(self.first, inside, row, choice_width, self.px(188));
+                place(
+                    self.second,
+                    inside + choice_width + gap,
+                    row,
+                    choice_width,
+                    self.px(188),
+                );
+                place(
+                    self.swap,
+                    inside + inner_width - swap_width,
+                    row,
+                    swap_width,
+                    self.px(28),
+                );
+            }
+            y += self.px(self.arrangement_height() + 12);
+            self.layout_display_extras(x, y, width, inside, inner_width);
+            return;
+        }
+        self.layout_presets(x, y, width, inside, inner_width);
+        y += self.px(202);
         place(self.section, x, y, width, self.px(24));
         y += self.px(26);
         if self.cards.is_empty() {
             place(self.empty, x, y + self.px(8), width, self.px(28));
             unsafe { ShowWindow(self.empty, SW_SHOW) };
+            y += self.px(44);
         } else {
             unsafe { ShowWindow(self.empty, SW_HIDE) };
             for card in &self.cards {
@@ -1489,6 +2006,1390 @@ impl Dashboard {
                 y += self.px(card.height() + 12);
             }
         }
+        self.layout_ddc(x, y, width, inside, inner_width);
+    }
+
+    fn page_visibility(&self) {
+        let displays = self.advanced.page == Page::Displays;
+        let monitors = self.advanced.page == Page::Monitors;
+        let audio = self.advanced.page == Page::Audio;
+        let confirm = matches!(
+            self.layout_state,
+            LayoutState::Previewing | LayoutState::Finishing
+        );
+        for h in [
+            self.arrangement,
+            self.map.hwnd,
+            self.map_hint,
+            self.settings,
+        ] {
+            show_control(h, displays);
+        }
+        for h in [self.first, self.second, self.swap] {
+            show_control(h, displays && self.cards.len() >= 2);
+        }
+        for h in [self.preview, self.reset_map] {
+            show_control(h, displays && !confirm);
+        }
+        for h in [self.keep, self.revert] {
+            show_control(h, displays && confirm);
+        }
+        show_control(self.section, monitors);
+        show_control(self.empty, monitors && self.cards.is_empty());
+        for card in &self.cards {
+            show_control(card.frame, monitors);
+            if let Some(h) = card.details {
+                show_control(h, monitors);
+            }
+            for s in &card.sliders {
+                for h in [s.label, s.track, s.value] {
+                    show_control(h, monitors);
+                }
+            }
+        }
+        for h in self.advanced.displays() {
+            show_control(h, displays);
+        }
+        for h in self.advanced.monitors() {
+            show_control(h, monitors);
+        }
+        for h in self.advanced.audio() {
+            show_control(h, audio);
+        }
+    }
+
+    fn switch_page(&mut self, page: Page) {
+        if self.advanced.page != page {
+            self.map.cancel_drag();
+            self.advanced.page = page;
+            self.scroll = 0;
+            for (i, title) in ["Displays", "Monitors", "Windows audio"]
+                .into_iter()
+                .enumerate()
+            {
+                set_text(
+                    self.advanced.nav[i],
+                    &if [Page::Displays, Page::Monitors, Page::Audio][i] == page {
+                        format!("● {title}")
+                    } else {
+                        title.to_owned()
+                    },
+                );
+            }
+            self.page_visibility();
+            self.reflow();
+        }
+        unsafe {
+            if page == Page::Audio {
+                SetTimer(self.hwnd, AUDIO_TIMER, 3000, None);
+            } else {
+                KillTimer(self.hwnd, AUDIO_TIMER);
+            }
+        }
+        if page == Page::Audio
+            && self.layout_state == LayoutState::Idle
+            && !self.advanced.audio_loading
+        {
+            self.advanced.audio_loading = true;
+            self.worker.submit(Command::ReadAudio);
+        }
+        self.update_advanced_controls();
+    }
+
+    fn update_advanced_monitors(&mut self, monitors: &[Monitor]) {
+        let old: Vec<_> = self
+            .cards
+            .iter()
+            .map(|c| (&c.monitor.id, &c.monitor.device_name, &c.monitor.name))
+            .collect();
+        let new: Vec<_> = monitors
+            .iter()
+            .map(|m| (&m.id, &m.device_name, &m.name))
+            .collect();
+        if old == new {
+            return;
+        }
+        let mode = combo_index(self.advanced.mode_display)
+            .and_then(|i| self.cards.get(i))
+            .map(|c| c.monitor.id.clone());
+        let ddc = combo_index(self.advanced.ddc_display)
+            .and_then(|i| self.cards.get(i))
+            .map(|c| c.monitor.id.clone());
+        let names: Vec<_> = monitors
+            .iter()
+            .map(|m| format!("{} · {}", m.name, m.device_name.trim_start_matches(r"\\.\")))
+            .collect();
+        reset_combo(
+            self.advanced.mode_display,
+            &names,
+            mode.and_then(|id| monitors.iter().position(|m| m.id == id)),
+        );
+        reset_combo(
+            self.advanced.ddc_display,
+            &names,
+            ddc.and_then(|id| monitors.iter().position(|m| m.id == id)),
+        );
+        self.advanced.modes = None;
+        reset_combo(self.advanced.mode_pick, &[], None);
+        self.advanced.ddc = None;
+        reset_combo(self.advanced.ddc_input, &[], None);
+        reset_combo(self.advanced.ddc_color, &[], None);
+        set_text(
+            self.advanced.mode_note,
+            "Choose a display and read Windows-supported modes.",
+        );
+        set_text(
+            self.advanced.ddc_note,
+            "Choose an external monitor. Only reported choices are offered.",
+        );
+    }
+    fn matching_tile(&self, monitor: &Monitor) -> Option<&DisplayTile> {
+        self.advanced.tiles.iter().find(|tile| {
+            tile.device_name.eq_ignore_ascii_case(&monitor.device_name)
+                && tile
+                    .route_key
+                    .splitn(3, ':')
+                    .nth(2)
+                    .is_some_and(|id| id.eq_ignore_ascii_case(&monitor.id))
+        })
+    }
+    fn selected_mode_target(&self) -> Option<&Monitor> {
+        let monitor = &self
+            .cards
+            .get(combo_index(self.advanced.mode_display)?)?
+            .monitor;
+        self.matching_tile(monitor)?;
+        Some(monitor)
+    }
+    fn selected_primary_target(&self) -> Option<&Monitor> {
+        let monitor = self.selected_mode_target()?;
+        (!self.matching_tile(monitor)?.primary).then_some(monitor)
+    }
+    fn selected_ddc_target(&self) -> Option<&Monitor> {
+        combo_index(self.advanced.ddc_display)
+            .and_then(|i| self.cards.get(i))
+            .map(|c| &c.monitor)
+    }
+    fn sync_map_selection(&mut self) {
+        if let Some(device) = self.map.selected_device() {
+            let select = self
+                .cards
+                .iter()
+                .position(|c| c.monitor.device_name == device);
+            if select.is_some() && select != combo_index(self.advanced.mode_display) {
+                unsafe {
+                    SendMessageW(self.advanced.mode_display, CB_SETCURSEL, select.unwrap(), 0);
+                }
+                self.advanced.modes = None;
+                reset_combo(self.advanced.mode_pick, &[], None);
+                set_text(
+                    self.advanced.mode_note,
+                    "Read supported modes for this display.",
+                );
+                self.update_advanced_controls();
+            }
+        }
+    }
+    fn update_advanced_controls(&self) {
+        let idle = self.layout_state == LayoutState::Idle;
+        let stable = idle
+            && !self.refreshing
+            && !self.display_dirty
+            && !self.advanced.preset_busy
+            && !self.advanced.ddc_busy;
+        let layout_ok = stable && self.map_fresh && !self.map.dirty();
+        let a = &self.advanced;
+        for h in a.nav {
+            enable(h, idle);
+        }
+        for h in [a.profile_name, a.profile_save] {
+            enable(h, layout_ok && a.profiles_ready && !a.profiles_busy);
+        }
+        for h in [a.profile_choice, a.profile_restore, a.profile_remove] {
+            enable(
+                h,
+                layout_ok && a.profiles_ready && !a.profiles_busy && !a.profiles.is_empty(),
+            );
+        }
+        for h in [a.hotkey_action, a.hotkey_chord, a.hotkey_save] {
+            enable(h, stable && a.profiles_ready && !a.profiles_busy);
+        }
+        enable(
+            a.mode_display,
+            layout_ok && !a.modes_loading && !self.cards.is_empty(),
+        );
+        enable(
+            a.mode_read,
+            layout_ok && !a.modes_loading && self.selected_mode_target().is_some(),
+        );
+        enable(
+            a.make_primary,
+            layout_ok && !a.modes_loading && self.selected_primary_target().is_some(),
+        );
+        let choice = a.modes.as_ref().is_some_and(|(device, m)| {
+            self.selected_mode_target()
+                .is_some_and(|t| t.device_name == *device)
+                && !m.available.is_empty()
+        });
+        enable(a.mode_pick, layout_ok && !a.modes_loading && choice);
+        enable(
+            a.mode_preview,
+            layout_ok
+                && !a.modes_loading
+                && choice
+                && a.modes.as_ref().is_some_and(|(_, m)| {
+                    combo_index(a.mode_pick)
+                        .and_then(|i| m.available.get(i))
+                        .is_some_and(|mode| *mode != m.current)
+                }),
+        );
+        let preset_ready = stable && a.presets_ready;
+        enable(a.preset_name, preset_ready);
+        enable(
+            a.preset_save,
+            preset_ready
+                && self.cards.iter().any(|c| {
+                    c.monitor.brightness.is_some()
+                        || c.monitor.volume.is_some()
+                        || c.monitor.contrast.is_some()
+                }),
+        );
+        enable(a.preset_pick, preset_ready && !a.presets.is_empty());
+        enable(
+            a.preset_apply,
+            preset_ready && combo_index(a.preset_pick).is_some(),
+        );
+        enable(
+            a.preset_remove,
+            preset_ready && combo_index(a.preset_pick).is_some(),
+        );
+        for h in [a.dim_all, a.brighten_all] {
+            enable(
+                h,
+                stable && self.cards.iter().any(|c| c.monitor.brightness.is_some()),
+            );
+        }
+        enable(a.ddc_display, stable && !self.cards.is_empty());
+        enable(
+            a.ddc_read,
+            stable
+                && self
+                    .selected_ddc_target()
+                    .is_some_and(|m| m.connection != "Built-in"),
+        );
+        let selected = a
+            .ddc
+            .as_ref()
+            .filter(|(id, _)| self.selected_ddc_target().is_some_and(|m| &m.id == id))
+            .map(|(_, ddc)| ddc);
+        enable(
+            a.ddc_input,
+            stable
+                && selected
+                    .is_some_and(|d| d.input.current.is_some() && !d.input.choices.is_empty()),
+        );
+        enable(
+            a.ddc_color,
+            stable
+                && selected
+                    .is_some_and(|d| d.color.current.is_some() && !d.color.choices.is_empty()),
+        );
+        enable(
+            a.ddc_input_set,
+            stable
+                && selected.is_some_and(|d| {
+                    combo_index(a.ddc_input)
+                        .and_then(|i| d.input.choices.get(i))
+                        .is_some_and(|c| Some(c.value) != d.input.current)
+                }),
+        );
+        enable(
+            a.ddc_color_set,
+            stable
+                && selected.is_some_and(|d| {
+                    combo_index(a.ddc_color)
+                        .and_then(|i| d.color.choices.get(i))
+                        .is_some_and(|c| Some(c.value) != d.color.current)
+                }),
+        );
+        let endpoint = combo_index(a.audio_device).and_then(|i| a.endpoints.get(i));
+        enable(
+            a.audio_device,
+            idle && !a.endpoints.is_empty()
+                && a.audio_pending.is_none()
+                && a.mute_pending.is_none(),
+        );
+        enable(a.audio_read, idle && !a.audio_loading);
+        enable(a.audio_track, idle && endpoint.is_some());
+        enable(
+            a.audio_mute,
+            idle && endpoint.is_some() && a.mute_pending.is_none(),
+        );
+    }
+
+    fn layout_display_extras(&self, x: i32, mut y: i32, width: i32, inside: i32, w: i32) {
+        let a = &self.advanced;
+        let gap = self.px(8);
+        let b = self.px(124);
+        place(a.layout_frame, x, y, width, self.px(250));
+        place(
+            a.profile_name,
+            inside,
+            y + self.px(32),
+            w - b - gap,
+            self.px(28),
+        );
+        place(
+            a.profile_save,
+            inside + w - b,
+            y + self.px(32),
+            b,
+            self.px(28),
+        );
+        place(
+            a.profile_choice,
+            inside,
+            y + self.px(68),
+            w - b - gap,
+            self.px(180),
+        );
+        place(
+            a.profile_restore,
+            inside + w - b,
+            y + self.px(68),
+            b,
+            self.px(28),
+        );
+        place(
+            a.profile_remove,
+            inside,
+            y + self.px(104),
+            self.px(88),
+            self.px(28),
+        );
+        place(
+            a.hotkey_hint,
+            inside + self.px(96),
+            y + self.px(104),
+            w - self.px(96),
+            self.px(54),
+        );
+        place(
+            a.hotkey_action,
+            inside,
+            y + self.px(166),
+            w - b - gap,
+            self.px(190),
+        );
+        place(
+            a.hotkey_chord,
+            inside,
+            y + self.px(204),
+            w - b - gap,
+            self.px(28),
+        );
+        place(
+            a.hotkey_save,
+            inside + w - b,
+            y + self.px(204),
+            b,
+            self.px(28),
+        );
+        y += self.px(262);
+        place(a.mode_frame, x, y, width, self.px(178));
+        place(
+            a.mode_display,
+            inside,
+            y + self.px(32),
+            w - b - gap,
+            self.px(176),
+        );
+        place(a.mode_read, inside + w - b, y + self.px(32), b, self.px(28));
+        place(
+            a.mode_pick,
+            inside,
+            y + self.px(68),
+            w - b - gap,
+            self.px(240),
+        );
+        place(
+            a.mode_preview,
+            inside + w - b,
+            y + self.px(68),
+            b,
+            self.px(28),
+        );
+        place(a.make_primary, inside, y + self.px(104), b, self.px(28));
+        place(
+            a.mode_note,
+            inside + b + gap,
+            y + self.px(102),
+            w - b - gap,
+            self.px(62),
+        );
+    }
+    fn layout_presets(&self, x: i32, y: i32, width: i32, inside: i32, w: i32) {
+        let a = &self.advanced;
+        let b = self.px(124);
+        let gap = self.px(8);
+        place(a.preset_frame, x, y, width, self.px(190));
+        place(
+            a.dim_all,
+            inside,
+            y + self.px(32),
+            (w - gap) / 2,
+            self.px(28),
+        );
+        place(
+            a.brighten_all,
+            inside + (w + gap) / 2,
+            y + self.px(32),
+            (w - gap) / 2,
+            self.px(28),
+        );
+        place(
+            a.preset_name,
+            inside,
+            y + self.px(68),
+            w - b - gap,
+            self.px(28),
+        );
+        place(
+            a.preset_save,
+            inside + w - b,
+            y + self.px(68),
+            b,
+            self.px(28),
+        );
+        place(
+            a.preset_pick,
+            inside,
+            y + self.px(104),
+            w - b - gap,
+            self.px(180),
+        );
+        place(
+            a.preset_apply,
+            inside + w - b,
+            y + self.px(104),
+            b,
+            self.px(28),
+        );
+        place(
+            a.preset_remove,
+            inside,
+            y + self.px(140),
+            self.px(88),
+            self.px(28),
+        );
+        place(
+            a.preset_note,
+            inside + self.px(96),
+            y + self.px(137),
+            w - self.px(96),
+            self.px(48),
+        );
+    }
+    fn layout_ddc(&self, x: i32, y: i32, width: i32, inside: i32, w: i32) {
+        let a = &self.advanced;
+        let b = self.px(124);
+        let gap = self.px(8);
+        place(a.ddc_frame, x, y, width, self.px(186));
+        place(
+            a.ddc_display,
+            inside,
+            y + self.px(32),
+            w - b - gap,
+            self.px(176),
+        );
+        place(a.ddc_read, inside + w - b, y + self.px(32), b, self.px(28));
+        place(
+            a.ddc_input,
+            inside,
+            y + self.px(68),
+            w - b - gap,
+            self.px(180),
+        );
+        place(
+            a.ddc_input_set,
+            inside + w - b,
+            y + self.px(68),
+            b,
+            self.px(28),
+        );
+        place(
+            a.ddc_color,
+            inside,
+            y + self.px(104),
+            w - b - gap,
+            self.px(180),
+        );
+        place(
+            a.ddc_color_set,
+            inside + w - b,
+            y + self.px(104),
+            b,
+            self.px(28),
+        );
+        place(a.ddc_note, inside, y + self.px(140), w, self.px(44));
+    }
+    fn layout_audio(&self, x: i32, y: i32, width: i32, inside: i32, w: i32) {
+        let a = &self.advanced;
+        let gap = self.px(8);
+        let b = self.px(124);
+        place(a.audio_frame, x, y, width, self.px(170));
+        place(
+            a.audio_device,
+            inside,
+            y + self.px(32),
+            w - b - gap,
+            self.px(184),
+        );
+        place(
+            a.audio_read,
+            inside + w - b,
+            y + self.px(32),
+            b,
+            self.px(28),
+        );
+        place(
+            a.audio_track,
+            inside,
+            y + self.px(70),
+            w - b - self.px(52),
+            self.px(28),
+        );
+        place(
+            a.audio_value,
+            inside + w - b - self.px(46),
+            y + self.px(76),
+            self.px(46),
+            self.px(22),
+        );
+        place(
+            a.audio_mute,
+            inside + w - b,
+            y + self.px(70),
+            b,
+            self.px(28),
+        );
+        place(a.audio_note, inside, y + self.px(108), w, self.px(54));
+    }
+
+    fn show_hotkey_chord(&self) {
+        let value = combo_index(self.advanced.hotkey_action)
+            .and_then(|i| hotkey_actions().get(i).cloned())
+            .and_then(|(_, action)| self.advanced.bindings.as_ref()?.get(action))
+            .map(HotkeyChord::label)
+            .unwrap_or_default();
+        set_text(self.advanced.hotkey_chord, &value);
+    }
+    fn profiles_result(&mut self, result: Result<(Vec<LayoutProfile>, HotkeyBindings), String>) {
+        self.advanced.profiles_busy = false;
+        match result {
+            Ok((profiles, bindings)) => {
+                let selected = combo_index(self.advanced.profile_choice)
+                    .and_then(|i| self.advanced.profiles.get(i))
+                    .map(|p| p.name.clone());
+                let binding_changed = self.advanced.bindings.as_ref() != Some(&bindings);
+                if binding_changed {
+                    drop(self.advanced.hotkeys.take());
+                    self.advanced.hotkeys =
+                        Some(Hotkeys::register_configured(self.hwnd, &bindings));
+                    self.advanced.bindings = Some(bindings.clone());
+                    self.show_hotkey_chord();
+                }
+                if self.advanced.profiles != profiles || binding_changed {
+                    let names: Vec<_> = profiles
+                        .iter()
+                        .map(|p| {
+                            format!(
+                                "{} · {}",
+                                p.name,
+                                bindings
+                                    .get(HotkeyAction::Restore(p.slot))
+                                    .map(HotkeyChord::label)
+                                    .unwrap_or_else(|| "shortcut off".into())
+                            )
+                        })
+                        .collect();
+                    let i = selected
+                        .and_then(|name| profiles.iter().position(|p| p.name == name))
+                        .or_else(|| (!profiles.is_empty()).then_some(0));
+                    reset_combo(self.advanced.profile_choice, &names, i);
+                }
+                self.advanced.profiles = profiles;
+                self.advanced.profiles_ready = true;
+                let failures = self
+                    .advanced
+                    .hotkeys
+                    .as_ref()
+                    .map(|h| h.failures())
+                    .unwrap_or_default();
+                let note = if failures.is_empty() {
+                    "Layouts save only the active connected displays. Change topology in Windows Display Settings.".into()
+                } else {
+                    format!("Some shortcuts are unavailable: {}", failures.join(", "))
+                };
+                set_text(self.advanced.hotkey_hint, &note);
+                let dim = bindings
+                    .get(HotkeyAction::DimLinked)
+                    .map(HotkeyChord::label)
+                    .unwrap_or_else(|| "off".into());
+                let bright = bindings
+                    .get(HotkeyAction::BrightenLinked)
+                    .map(HotkeyChord::label)
+                    .unwrap_or_else(|| "off".into());
+                set_text(
+                    self.advanced.preset_note,
+                    &format!("Relative brightness. Dim: {dim}; brighten: {bright}."),
+                );
+                if binding_changed && !failures.is_empty() {
+                    self.set_status(&note);
+                }
+            }
+            Err(e) => {
+                self.advanced.profiles_ready = false;
+                drop(self.advanced.hotkeys.take());
+                self.advanced.bindings = None;
+                set_text(self.advanced.hotkey_hint, &e);
+            }
+        }
+        self.update_advanced_controls();
+    }
+    fn presets_result(&mut self, result: Result<Vec<String>, String>) {
+        match result {
+            Ok(names) => {
+                let selected = combo_index(self.advanced.preset_pick)
+                    .and_then(|i| self.advanced.presets.get(i))
+                    .cloned();
+                if names != self.advanced.presets {
+                    let i = selected
+                        .and_then(|name| names.iter().position(|p| p == &name))
+                        .or_else(|| (!names.is_empty()).then_some(0));
+                    reset_combo(self.advanced.preset_pick, &names, i);
+                }
+                self.advanced.presets = names;
+                self.advanced.presets_ready = true;
+            }
+            Err(e) => {
+                self.advanced.presets_ready = false;
+                set_text(self.advanced.preset_note, &e);
+            }
+        }
+        self.update_advanced_controls();
+    }
+    fn modes_result(&mut self, device: String, result: Result<DisplayModes, String>) {
+        self.advanced.modes_loading = false;
+        if self
+            .selected_mode_target()
+            .is_some_and(|t| t.device_name == device)
+            && self.map_fresh
+            && !self.display_dirty
+        {
+            match result {
+                Ok(m) => {
+                    let names: Vec<_> = m.available.iter().map(|m| mode_label(*m)).collect();
+                    let idx = m.available.iter().position(|mode| *mode == m.current);
+                    reset_combo(self.advanced.mode_pick, &names, idx);
+                    set_text(
+                        self.advanced.mode_note,
+                        &format!(
+                            "Current: {}. Preview will revert unless kept.",
+                            mode_label(m.current)
+                        ),
+                    );
+                    self.advanced.modes = Some((device, m));
+                }
+                Err(e) => {
+                    self.advanced.modes = None;
+                    reset_combo(self.advanced.mode_pick, &[], None);
+                    set_text(self.advanced.mode_note, &e);
+                }
+            }
+        }
+        self.update_advanced_controls();
+    }
+    fn ddc_result(&mut self, id: String, result: Result<DdcControls, String>) {
+        self.advanced.ddc_busy = false;
+        if self.selected_ddc_target().is_some_and(|m| m.id == id) && !self.display_dirty {
+            match result {
+                Ok(controls) => {
+                    for (selection, combo) in [
+                        (&controls.input, self.advanced.ddc_input),
+                        (&controls.color, self.advanced.ddc_color),
+                    ] {
+                        let names: Vec<_> =
+                            selection.choices.iter().map(|c| c.label.clone()).collect();
+                        reset_combo(
+                            combo,
+                            &names,
+                            selection
+                                .current
+                                .and_then(|v| selection.choices.iter().position(|c| c.value == v)),
+                        );
+                    }
+                    let current = |control: DdcControl, value: Option<u8>| {
+                        value
+                            .map(|v| {
+                                format!("{} (0x{v:02X})", control.label(v).unwrap_or("Unknown"))
+                            })
+                            .unwrap_or_else(|| "unavailable".into())
+                    };
+                    let note = format!(
+                        "Input: {}. Color: {}. Only reported choices can change.",
+                        current(DdcControl::InputSource, controls.input.current),
+                        current(DdcControl::ColorPreset, controls.color.current)
+                    );
+                    set_text(self.advanced.ddc_note, &note);
+                    self.advanced.ddc = Some((id, controls));
+                }
+                Err(e) => {
+                    self.advanced.ddc = None;
+                    reset_combo(self.advanced.ddc_input, &[], None);
+                    reset_combo(self.advanced.ddc_color, &[], None);
+                    set_text(self.advanced.ddc_note, &e);
+                }
+            }
+        }
+        self.update_arrangement();
+        self.schedule_display_refresh();
+    }
+    fn ddc_changed(
+        &mut self,
+        id: String,
+        control: DdcControl,
+        result: Result<crate::ddc_controls::Change, String>,
+    ) {
+        self.advanced.ddc_busy = false;
+        if control == DdcControl::InputSource {
+            self.suppress_auto_refresh = true;
+            self.display_dirty = true;
+            self.map_fresh = false;
+            self.advanced.modes = None;
+            unsafe {
+                KillTimer(self.hwnd, DISPLAY_REFRESH_TIMER);
+            }
+            self.set_status("Input may have changed. Refresh manually when ready.");
+        }
+        if self.selected_ddc_target().is_some_and(|m| m.id == id) {
+            // Never assume the command left DDC connected: force a deliberate
+            // fresh read before another change, especially after input switching.
+            self.advanced.ddc = None;
+            reset_combo(self.advanced.ddc_input, &[], None);
+            reset_combo(self.advanced.ddc_color, &[], None);
+            set_text(
+                self.advanced.ddc_note,
+                &result.map(|c| c.message).unwrap_or_else(|e| e),
+            );
+        }
+        self.update_arrangement();
+        self.schedule_display_refresh();
+    }
+
+    fn audio_result(&mut self, result: Result<Vec<AudioEndpoint>, String>) {
+        self.advanced.audio_loading = false;
+        match result {
+            Ok(endpoints) => {
+                let old_id = combo_index(self.advanced.audio_device)
+                    .and_then(|i| self.advanced.endpoints.get(i))
+                    .map(|a| a.id.clone());
+                let had_endpoints = !self.advanced.endpoints.is_empty();
+                let old: Vec<_> = self
+                    .advanced
+                    .endpoints
+                    .iter()
+                    .map(|a| (&a.id, &a.name, a.is_default))
+                    .collect();
+                let new: Vec<_> = endpoints
+                    .iter()
+                    .map(|a| (&a.id, &a.name, a.is_default))
+                    .collect();
+                let disconnected = old_id
+                    .as_ref()
+                    .is_some_and(|id| !endpoints.iter().any(|e| &e.id == id));
+                if disconnected {
+                    self.advanced.audio_needs_selection = true;
+                }
+                if old != new {
+                    let names: Vec<_> = endpoints
+                        .iter()
+                        .enumerate()
+                        .map(|(i, a)| {
+                            let duplicate =
+                                endpoints.iter().filter(|e| e.name == a.name).count() > 1;
+                            let ordinal = if duplicate {
+                                format!(
+                                    " · device {}",
+                                    1 + endpoints[..i].iter().filter(|e| e.name == a.name).count()
+                                )
+                            } else {
+                                String::new()
+                            };
+                            format!(
+                                "{}{}{}",
+                                a.name,
+                                ordinal,
+                                if a.is_default {
+                                    " · Windows default"
+                                } else {
+                                    ""
+                                }
+                            )
+                        })
+                        .collect();
+                    let index = old_id
+                        .as_ref()
+                        .and_then(|id| endpoints.iter().position(|e| &e.id == id))
+                        .or_else(|| {
+                            if had_endpoints || self.advanced.audio_needs_selection {
+                                None
+                            } else {
+                                endpoints
+                                    .iter()
+                                    .position(|e| e.is_default)
+                                    .or_else(|| (!endpoints.is_empty()).then_some(0))
+                            }
+                        });
+                    if disconnected {
+                        unsafe {
+                            SendMessageW(self.advanced.audio_track, WM_CANCELMODE, 0, 0);
+                        }
+                    }
+                    reset_combo(self.advanced.audio_device, &names, index);
+                }
+                self.advanced.endpoints = endpoints;
+                set_text(
+                    self.advanced.audio_note,
+                    if self.advanced.endpoints.is_empty() {
+                        "No active Windows playback devices."
+                    } else if combo_index(self.advanced.audio_device).is_none() {
+                        "Playback device changed. Select a device before adjusting volume."
+                    } else {
+                        "Windows playback controls are independent of monitor hardware volume."
+                    },
+                );
+                self.show_audio_state();
+            }
+            Err(e) => {
+                if !self.advanced.endpoints.is_empty() {
+                    self.advanced.audio_needs_selection = true;
+                }
+                self.advanced.endpoints.clear();
+                unsafe {
+                    SendMessageW(self.advanced.audio_track, WM_CANCELMODE, 0, 0);
+                }
+                reset_combo(self.advanced.audio_device, &[], None);
+                set_text(self.advanced.audio_note, &e);
+                self.show_audio_state();
+            }
+        }
+        self.update_advanced_controls();
+    }
+    fn show_audio_state(&self) {
+        let a = &self.advanced;
+        if let Some(endpoint) = combo_index(a.audio_device).and_then(|i| a.endpoints.get(i)) {
+            let percent = a
+                .audio_pending
+                .as_ref()
+                .filter(|(id, _, _)| id == &endpoint.id)
+                .map(|(_, _, v)| *v)
+                .unwrap_or(endpoint.volume);
+            unsafe {
+                if SendMessageW(a.audio_track, TBM_GETPOS, 0, 0) != percent as isize {
+                    SendMessageW(a.audio_track, TBM_SETPOS, 1, percent as isize);
+                }
+            }
+            set_text(a.audio_value, &format!("{percent}%"));
+            let muted = a
+                .mute_pending
+                .as_ref()
+                .filter(|(id, _)| id == &endpoint.id)
+                .map(|(_, v)| *v)
+                .unwrap_or(endpoint.muted);
+            set_text(a.audio_mute, if muted { "Unmute" } else { "Mute" });
+        } else {
+            set_text(a.audio_value, "—");
+            set_text(a.audio_mute, "Mute");
+        }
+    }
+    fn audio_slider_changed(&mut self) {
+        let a = &mut self.advanced;
+        let Some(endpoint) = combo_index(a.audio_device).and_then(|i| a.endpoints.get(i)) else {
+            return;
+        };
+        let value = unsafe { SendMessageW(a.audio_track, TBM_GETPOS, 0, 0) } as u8;
+        if a.audio_pending
+            .as_ref()
+            .filter(|(id, _, _)| id == &endpoint.id)
+            .map(|(_, _, p)| *p)
+            .unwrap_or(endpoint.volume)
+            == value
+        {
+            return;
+        }
+        self.request_sequence = self.request_sequence.wrapping_add(1);
+        let request = self.request_sequence;
+        a.audio_pending = Some((endpoint.id.clone(), request, value));
+        set_text(a.audio_value, &format!("{value}%"));
+        self.worker.submit(Command::SetAudioVolume {
+            id: endpoint.id.clone(),
+            percent: value,
+            request,
+        });
+        self.update_advanced_controls();
+    }
+    fn audio_volume_result(
+        &mut self,
+        id: String,
+        percent: u8,
+        request: u64,
+        result: Result<u8, String>,
+    ) {
+        if let Ok(actual) = result {
+            if let Some(e) = self.advanced.endpoints.iter_mut().find(|e| e.id == id) {
+                e.volume = actual;
+            }
+        }
+        if self
+            .advanced
+            .audio_pending
+            .as_ref()
+            .is_some_and(|(i, r, p)| *i == id && *r == request && *p == percent)
+        {
+            self.advanced.audio_pending = None;
+            if let Err(e) = result {
+                set_text(self.advanced.audio_note, &e);
+            }
+            self.show_audio_state();
+        }
+        self.update_advanced_controls();
+    }
+    fn audio_mute_result(&mut self, id: String, muted: bool, result: Result<bool, String>) {
+        if let Ok(actual) = result {
+            if let Some(e) = self.advanced.endpoints.iter_mut().find(|e| e.id == id) {
+                e.muted = actual;
+            }
+        }
+        if self
+            .advanced
+            .mute_pending
+            .as_ref()
+            .is_some_and(|(i, p)| *i == id && *p == muted)
+        {
+            self.advanced.mute_pending = None;
+            if let Err(e) = result {
+                set_text(self.advanced.audio_note, &e);
+            }
+            self.show_audio_state();
+        }
+        self.update_advanced_controls();
+    }
+    fn begin_preview(&mut self, command: Command) {
+        self.switch_page(Page::Displays);
+        self.layout_state = LayoutState::Applying;
+        self.update_arrangement();
+        self.set_status("Applying display preview…");
+        self.worker.submit(command);
+    }
+    fn quick_brightness(&mut self, delta: i16) {
+        if self.layout_state != LayoutState::Idle
+            || self.refreshing
+            || self.display_dirty
+            || self.advanced.preset_busy
+            || self.advanced.ddc_busy
+        {
+            return;
+        }
+        let snapshot: Vec<_> = self
+            .cards
+            .iter()
+            .map(|c| {
+                let mut m = c.monitor.clone();
+                m.brightness = c
+                    .sliders
+                    .iter()
+                    .find(|s| s.setting == Setting::Brightness)
+                    .map(|s| s.pending.map(|(_, p)| p).unwrap_or(s.confirmed));
+                m
+            })
+            .collect();
+        match crate::presets::shift_brightness(&snapshot, delta) {
+            Ok(plan) => {
+                for write in plan.writes {
+                    if let Some(slider) = self
+                        .cards
+                        .iter_mut()
+                        .find(|c| c.monitor.id == write.id)
+                        .and_then(|c| c.sliders.iter_mut().find(|s| s.setting == write.setting))
+                    {
+                        self.request_sequence = self.request_sequence.wrapping_add(1);
+                        let request = self.request_sequence;
+                        slider.pending = Some((request, write.percent));
+                        unsafe {
+                            SendMessageW(slider.track, TBM_SETPOS, 1, write.percent as isize);
+                        }
+                        slider.show_value(write.percent);
+                        self.worker.submit(Command::Set {
+                            id: write.id,
+                            setting: write.setting,
+                            percent: write.percent,
+                            request,
+                        });
+                    }
+                }
+                let note = format!(
+                    "Linked brightness request: {:+} points. {} unsupported skipped.",
+                    plan.applied_delta.unwrap_or(0),
+                    plan.skipped.len()
+                );
+                set_text(self.advanced.preset_note, &note);
+                self.set_status(&note);
+            }
+            Err(e) => {
+                set_text(self.advanced.preset_note, &e);
+                self.set_status(&e);
+            }
+        }
+    }
+    fn hotkey(&mut self, wparam: WPARAM) {
+        let Some(action) = self
+            .advanced
+            .hotkeys
+            .as_ref()
+            .and_then(|h| h.action(wparam))
+        else {
+            return;
+        };
+        if self.layout_state != LayoutState::Idle
+            || self.refreshing
+            || self.advanced.preset_busy
+            || self.advanced.ddc_busy
+        {
+            return;
+        }
+        match action {
+            HotkeyAction::Restore(slot) => {
+                if !self.advanced.profiles_ready
+                    || !self.advanced.profiles.iter().any(|p| p.slot == slot)
+                {
+                    return;
+                }
+                self.show();
+                self.begin_preview(Command::RestoreLayoutSlot(slot));
+            }
+            HotkeyAction::MakePrimary => {
+                if !self.map_fresh || self.display_dirty || self.map.dirty() {
+                    return;
+                }
+                let Some(device) = self
+                    .selected_primary_target()
+                    .map(|m| m.device_name.clone())
+                else {
+                    return;
+                };
+                self.show();
+                self.begin_preview(Command::MakePrimary {
+                    expected: self.advanced.tiles.clone(),
+                    device_name: device,
+                });
+            }
+            HotkeyAction::DimLinked => self.quick_brightness(-10),
+            HotkeyAction::BrightenLinked => self.quick_brightness(10),
+        }
+    }
+
+    fn advanced_command(&mut self, id: u16, notification: u16) -> bool {
+        if notification == CBN_SELCHANGE as u16 {
+            match id {
+                MODE_DISPLAY => {
+                    self.advanced.modes = None;
+                    reset_combo(self.advanced.mode_pick, &[], None);
+                    set_text(
+                        self.advanced.mode_note,
+                        "Read Windows-supported modes for the selected display.",
+                    );
+                }
+                DDC_DISPLAY => {
+                    self.advanced.ddc = None;
+                    reset_combo(self.advanced.ddc_input, &[], None);
+                    reset_combo(self.advanced.ddc_color, &[], None);
+                    set_text(
+                        self.advanced.ddc_note,
+                        "Read supported input and color controls.",
+                    );
+                }
+                AUDIO_DEVICE => {
+                    self.advanced.audio_needs_selection = false;
+                    self.show_audio_state();
+                }
+                HOTKEY_ACTION => self.show_hotkey_chord(),
+                MODE_PICK | DDC_INPUT | DDC_COLOR | PROFILE_CHOICE | PRESET_PICK => {}
+                _ => return false,
+            }
+            self.update_advanced_controls();
+            return true;
+        }
+        if !(TAB_DISPLAYS..=HOTKEY_SAVE).contains(&id) {
+            return false;
+        }
+        if notification != BN_CLICKED as u16 || self.layout_state != LayoutState::Idle {
+            return true;
+        }
+        let stable = !self.refreshing
+            && !self.display_dirty
+            && !self.advanced.preset_busy
+            && !self.advanced.ddc_busy;
+        let layout_ok = stable && self.map_fresh && !self.map.dirty();
+        match id {
+            TAB_DISPLAYS => self.switch_page(Page::Displays),
+            TAB_MONITORS => self.switch_page(Page::Monitors),
+            TAB_AUDIO => self.switch_page(Page::Audio),
+            HOTKEY_SAVE
+                if stable && self.advanced.profiles_ready && !self.advanced.profiles_busy =>
+            {
+                if let Some((_, action)) = combo_index(self.advanced.hotkey_action)
+                    .and_then(|i| hotkey_actions().get(i).cloned())
+                {
+                    let value = control_text(self.advanced.hotkey_chord);
+                    let chord = if value.trim().is_empty() {
+                        Ok(None)
+                    } else {
+                        HotkeyChord::parse(value.trim()).map(Some)
+                    };
+                    match chord {
+                        Ok(chord) => {
+                            self.advanced.profiles_busy = true;
+                            self.worker.submit(Command::SetHotkey { action, chord });
+                        }
+                        Err(e) => self.set_status(&e),
+                    }
+                }
+            }
+            PROFILE_SAVE
+                if layout_ok && self.advanced.profiles_ready && !self.advanced.profiles_busy =>
+            {
+                let name = control_text(self.advanced.profile_name).trim().to_owned();
+                if name.is_empty() {
+                    self.set_status("Enter a name for this display layout.");
+                } else if !self
+                    .advanced
+                    .profiles
+                    .iter()
+                    .any(|p| p.name.to_lowercase() == name.to_lowercase())
+                    || confirm(
+                        self.hwnd,
+                        "Replace the saved layout with the current arrangement?",
+                    )
+                {
+                    self.advanced.profiles_busy = true;
+                    self.worker.submit(Command::SaveLayout {
+                        name,
+                        expected: self.advanced.tiles.clone(),
+                    });
+                }
+            }
+            PROFILE_RESTORE if layout_ok && self.advanced.profiles_ready => {
+                if let Some(name) = combo_index(self.advanced.profile_choice)
+                    .and_then(|i| self.advanced.profiles.get(i))
+                    .map(|p| p.name.clone())
+                {
+                    self.begin_preview(Command::RestoreLayout(name));
+                }
+            }
+            PROFILE_REMOVE if stable && self.advanced.profiles_ready => {
+                if let Some(name) = combo_index(self.advanced.profile_choice)
+                    .and_then(|i| self.advanced.profiles.get(i))
+                    .map(|p| p.name.clone())
+                {
+                    if confirm(self.hwnd, "Remove the selected saved layout?") {
+                        self.advanced.profiles_busy = true;
+                        self.worker.submit(Command::RemoveLayout(name));
+                    }
+                }
+            }
+            MODE_READ if layout_ok && !self.advanced.modes_loading => {
+                if let Some(device) = self.selected_mode_target().map(|m| m.device_name.clone()) {
+                    self.advanced.modes_loading = true;
+                    self.advanced.modes = None;
+                    set_text(self.advanced.mode_note, "Reading supported display modes…");
+                    self.worker.submit(Command::ReadModes {
+                        expected: self.advanced.tiles.clone(),
+                        device_name: device,
+                    });
+                }
+            }
+            MODE_PREVIEW if layout_ok && !self.advanced.modes_loading => {
+                if let Some((device, modes)) = self.advanced.modes.as_ref() {
+                    if let Some(mode) = combo_index(self.advanced.mode_pick)
+                        .and_then(|i| modes.available.get(i))
+                        .copied()
+                    {
+                        self.begin_preview(Command::PreviewMode {
+                            expected: self.advanced.tiles.clone(),
+                            device_name: device.clone(),
+                            original: modes.current,
+                            mode,
+                        });
+                    }
+                }
+            }
+            MAKE_PRIMARY if layout_ok => {
+                if let Some(device) = self
+                    .selected_primary_target()
+                    .map(|m| m.device_name.clone())
+                {
+                    self.begin_preview(Command::MakePrimary {
+                        expected: self.advanced.tiles.clone(),
+                        device_name: device,
+                    });
+                }
+            }
+            PRESET_SAVE if stable && self.advanced.presets_ready => {
+                let name = control_text(self.advanced.preset_name).trim().to_owned();
+                if name.is_empty() {
+                    set_text(
+                        self.advanced.preset_note,
+                        "Enter a name for this monitor preset.",
+                    );
+                } else if !self
+                    .advanced
+                    .presets
+                    .iter()
+                    .any(|p| p.to_lowercase() == name.to_lowercase())
+                    || confirm(
+                        self.hwnd,
+                        "Replace the selected name with the current hardware settings?",
+                    )
+                {
+                    self.advanced.preset_busy = true;
+                    set_text(
+                        self.advanced.preset_note,
+                        "Reading actual hardware settings…",
+                    );
+                    self.worker.submit(Command::SavePreset(name));
+                    self.update_arrangement();
+                }
+            }
+            PRESET_APPLY | PRESET_REMOVE if stable && self.advanced.presets_ready => {
+                if let Some(name) = combo_index(self.advanced.preset_pick)
+                    .and_then(|i| self.advanced.presets.get(i))
+                    .cloned()
+                {
+                    if id == PRESET_APPLY
+                        || confirm(self.hwnd, "Remove the selected monitor preset?")
+                    {
+                        self.advanced.preset_busy = true;
+                        set_text(
+                            self.advanced.preset_note,
+                            if id == PRESET_APPLY {
+                                "Applying supported hardware values…"
+                            } else {
+                                "Removing preset…"
+                            },
+                        );
+                        self.worker.submit(if id == PRESET_APPLY {
+                            Command::ApplyPreset(name)
+                        } else {
+                            Command::RemovePreset(name)
+                        });
+                        self.update_arrangement();
+                    }
+                }
+            }
+            DIM_ALL => self.quick_brightness(-10),
+            BRIGHTEN_ALL => self.quick_brightness(10),
+            DDC_READ if stable => {
+                if let Some(id) = self
+                    .selected_ddc_target()
+                    .filter(|m| m.connection != "Built-in")
+                    .map(|m| m.id.clone())
+                {
+                    self.advanced.ddc_busy = true;
+                    self.advanced.ddc = None;
+                    set_text(self.advanced.ddc_note, "Reading monitor-reported controls…");
+                    self.worker.submit(Command::ReadDdc { id });
+                    self.update_arrangement();
+                }
+            }
+            DDC_INPUT_SET | DDC_COLOR_SET if stable => {
+                let control = if id == DDC_INPUT_SET {
+                    DdcControl::InputSource
+                } else {
+                    DdcControl::ColorPreset
+                };
+                let pick = if id == DDC_INPUT_SET {
+                    self.advanced.ddc_input
+                } else {
+                    self.advanced.ddc_color
+                };
+                if let Some((monitor, ddc)) = self.advanced.ddc.as_ref() {
+                    let sel = if id == DDC_INPUT_SET {
+                        &ddc.input
+                    } else {
+                        &ddc.color
+                    };
+                    if let Some(choice) = combo_index(pick)
+                        .and_then(|i| sel.choices.get(i))
+                        .filter(|c| Some(c.value) != sel.current)
+                    {
+                        let monitor = monitor.clone();
+                        let value = choice.value;
+                        let name = choice.label.clone();
+                        let monitor_name = self
+                            .selected_ddc_target()
+                            .map(|m| m.name.clone())
+                            .unwrap_or_else(|| "the selected monitor".into());
+                        if id != DDC_INPUT_SET
+                            || confirm(
+                                self.hwnd,
+                                &format!(
+                                    "Switch {monitor_name} to {name}? This can cut off the monitor signal and app control. You may need the monitor's physical buttons to change back."
+                                ),
+                            )
+                        {
+                            if self.selected_ddc_target().is_none_or(|m| m.id != monitor)
+                                || self.display_dirty
+                            {
+                                return true;
+                            }
+                            self.advanced.ddc_busy = true;
+                            if control == DdcControl::InputSource {
+                                self.suppress_auto_refresh = true;
+                                unsafe {
+                                    KillTimer(self.hwnd, DISPLAY_REFRESH_TIMER);
+                                }
+                            }
+                            set_text(self.advanced.ddc_note, "Sending monitor command…");
+                            self.worker.submit(Command::SetDdc {
+                                id: monitor,
+                                control,
+                                value,
+                            });
+                            self.update_arrangement();
+                        }
+                    }
+                }
+            }
+            AUDIO_READ if !self.advanced.audio_loading => {
+                self.advanced.audio_loading = true;
+                self.worker.submit(Command::ReadAudio);
+            }
+            AUDIO_MUTE if self.advanced.mute_pending.is_none() => {
+                if let Some(endpoint) = combo_index(self.advanced.audio_device)
+                    .and_then(|i| self.advanced.endpoints.get(i))
+                {
+                    let id = endpoint.id.clone();
+                    let muted = !endpoint.muted;
+                    self.advanced.mute_pending = Some((id.clone(), muted));
+                    self.worker.submit(Command::SetAudioMute { id, muted });
+                    self.show_audio_state();
+                }
+            }
+            _ => {}
+        }
+        self.update_advanced_controls();
+        true
     }
 
     fn scroll_message(&mut self, wparam: WPARAM) {
@@ -1542,6 +3443,9 @@ impl Dashboard {
         self.clear_annotation(self.map.hwnd);
         self.clear_annotation(self.first);
         self.clear_annotation(self.second);
+        for handle in self.advanced.handles() {
+            self.clear_annotation(handle);
+        }
         for card in &self.cards {
             for slider in &card.sliders {
                 self.clear_annotation(slider.track);
@@ -1570,7 +3474,9 @@ unsafe extern "system" fn view_proc(
             WM_COMMAND | WM_HSCROLL | WM_VSCROLL | WM_MOUSEWHEEL => {
                 SendMessageW(GetParent(hwnd), msg, wparam, lparam)
             }
-            WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => static_colors(wparam as HDC, hwnd, CARD),
+            WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+                static_colors(wparam as HDC, hwnd, CARD)
+            }
             WM_DRAWITEM => draw_item(lparam),
             WM_NOTIFY => draw_notification(lparam),
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -1622,6 +3528,11 @@ unsafe extern "system" fn window_proc(
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         };
         let Ok(mut dashboard) = state.try_borrow_mut() else {
+            // MessageBoxW has a nested pump. Do not re-enter mutable state;
+            // remember topology notifications in a window property for a fresh read.
+            if msg == WM_DISPLAYCHANGE || (msg == WM_DEVICECHANGE && wparam == 7) {
+                SetPropW(hwnd, w!("KaijuTopologyChanged"), 1usize as _);
+            }
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         };
         match msg {
@@ -1634,7 +3545,11 @@ unsafe extern "system" fn window_proc(
                 }
             }
             WORKER_READY => dashboard.process_events(),
-            MAP_CHANGED => dashboard.update_map_controls(),
+            MAP_CHANGED => {
+                dashboard.sync_map_selection();
+                dashboard.update_map_controls();
+                dashboard.update_advanced_controls();
+            }
             REVEAL_FOCUS => dashboard.reveal_focus(GetFocus()),
             WM_CLOSE => {
                 dashboard.map.cancel_drag();
@@ -1655,7 +3570,7 @@ unsafe extern "system" fn window_proc(
                     dashboard.reflow();
                 }
             }
-            WM_DISPLAYCHANGE => {
+            WM_DISPLAYCHANGE | WM_DEVICECHANGE if msg == WM_DISPLAYCHANGE || wparam == 7 => {
                 dashboard.display_dirty = true;
                 if dashboard.layout_state == LayoutState::Idle {
                     dashboard.map_fresh = false;
@@ -1663,10 +3578,27 @@ unsafe extern "system" fn window_proc(
                 }
                 dashboard.schedule_display_refresh();
             }
+            WM_HOTKEY => dashboard.hotkey(wparam),
+            WM_TIMER if wparam == AUDIO_TIMER => {
+                if dashboard.advanced.page == Page::Audio
+                    && dashboard.layout_state == LayoutState::Idle
+                    && !dashboard.advanced.audio_loading
+                    && dashboard.advanced.audio_pending.is_none()
+                    && dashboard.advanced.mute_pending.is_none()
+                    && IsWindowVisible(hwnd) != 0
+                    && IsIconic(hwnd) == 0
+                {
+                    dashboard.advanced.audio_loading = true;
+                    dashboard.worker.submit(Command::ReadAudio);
+                }
+            }
             WM_TIMER if wparam == PREVIEW_TIMER => dashboard.update_preview_countdown(),
             WM_TIMER if wparam == DISPLAY_REFRESH_TIMER => {
                 KillTimer(hwnd, DISPLAY_REFRESH_TIMER);
-                if dashboard.display_dirty && IsWindowVisible(hwnd) != 0 {
+                if dashboard.display_dirty
+                    && !dashboard.suppress_auto_refresh
+                    && IsWindowVisible(hwnd) != 0
+                {
                     dashboard.refresh_devices();
                 }
             }
@@ -1953,6 +3885,85 @@ fn show_tray_menu(hwnd: HWND, point: POINT, data: NOTIFYICONDATAW) {
     }
 }
 
+fn hotkey_actions() -> Vec<(String, HotkeyAction)> {
+    let mut actions: Vec<_> = (1..=9)
+        .map(|i| (format!("Restore layout slot {i}"), HotkeyAction::Restore(i)))
+        .collect();
+    actions.extend([
+        (
+            "Make selected display primary".into(),
+            HotkeyAction::MakePrimary,
+        ),
+        ("Dim linked brightness".into(), HotkeyAction::DimLinked),
+        (
+            "Brighten linked brightness".into(),
+            HotkeyAction::BrightenLinked,
+        ),
+    ]);
+    actions
+}
+fn show_control(hwnd: HWND, visible: bool) {
+    unsafe {
+        if ((GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_VISIBLE) != 0) != visible {
+            ShowWindow(hwnd, if visible { SW_SHOW } else { SW_HIDE });
+        }
+    }
+}
+fn enable(hwnd: HWND, on: bool) {
+    unsafe {
+        if (IsWindowEnabled(hwnd) != 0) != on {
+            EnableWindow(hwnd, on as i32);
+        }
+    }
+}
+fn combo_index(hwnd: HWND) -> Option<usize> {
+    let n = unsafe { SendMessageW(hwnd, CB_GETCURSEL, 0, 0) };
+    (n >= 0).then_some(n as usize)
+}
+fn reset_combo(hwnd: HWND, names: &[String], selected: Option<usize>) {
+    unsafe {
+        SendMessageW(hwnd, CB_RESETCONTENT, 0, 0);
+        for name in names {
+            let name = wide(name);
+            SendMessageW(hwnd, CB_ADDSTRING, 0, name.as_ptr() as isize);
+        }
+        SendMessageW(hwnd, CB_SETCURSEL, selected.unwrap_or(usize::MAX), 0);
+    }
+}
+fn control_text(hwnd: HWND) -> String {
+    unsafe {
+        let mut text = vec![0u16; 81];
+        let n = GetWindowTextW(hwnd, text.as_mut_ptr(), 81).max(0) as usize;
+        String::from_utf16_lossy(&text[..n])
+    }
+}
+fn confirm(hwnd: HWND, message: &str) -> bool {
+    let message = wide(message);
+    unsafe {
+        let ok = MessageBoxW(
+            hwnd,
+            message.as_ptr(),
+            TITLE,
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+        ) == IDYES;
+        // A worker notification may have been dispatched in the modal pump.
+        PostMessageW(hwnd, WORKER_READY, 0, 0);
+        if !RemovePropW(hwnd, w!("KaijuTopologyChanged")).is_null() {
+            PostMessageW(hwnd, WM_DISPLAYCHANGE, 0, 0);
+            return false;
+        }
+        ok
+    }
+}
+fn same_tiles(a: &[DisplayTile], b: &[DisplayTile]) -> bool {
+    a.len() == b.len() && a.iter().all(|t| b.contains(t))
+}
+fn mode_label(mode: crate::layout::DisplayMode) -> String {
+    format!(
+        "{} × {} · {} Hz · {}°",
+        mode.width, mode.height, mode.refresh_hz, mode.rotation
+    )
+}
 fn place(hwnd: HWND, x: i32, y: i32, width: i32, height: i32) {
     unsafe {
         let w = width.max(0);
@@ -2034,6 +4045,21 @@ fn button(parent: HWND, text: &str, id: u16) -> HWND {
     )
 }
 
+fn edit(parent: HWND, id: u16) -> HWND {
+    let handle = child(
+        parent,
+        w!("EDIT"),
+        "",
+        WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
+        0,
+        id,
+    );
+    unsafe {
+        SendMessageW(handle, EM_SETLIMITTEXT, 80, 0);
+        SendMessageW(handle, 0x1501, 1, w!("Type a preset name…") as isize);
+    }
+    handle
+}
 fn combo(parent: HWND, id: u16) -> HWND {
     child(
         parent,

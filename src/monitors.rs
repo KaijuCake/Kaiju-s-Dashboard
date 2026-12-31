@@ -6,9 +6,9 @@ use std::{
 
 use windows_sys::Win32::{
     Devices::Display::{
-        DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
-        DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO,
-        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED,
+        CapabilitiesRequestAndCapabilitiesReply, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+        DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
+        DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED,
         DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL,
         DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_USB_TUNNEL,
         DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DVI, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HD15,
@@ -18,16 +18,17 @@ use windows_sys::Win32::{
         DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EXTERNAL,
         DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME,
         DISPLAYCONFIG_TARGET_DEVICE_NAME, DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY,
-        DestroyPhysicalMonitor, DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes,
-        GetNumberOfPhysicalMonitorsFromHMONITOR, GetPhysicalMonitorsFromHMONITOR,
-        GetVCPFeatureAndVCPFeatureReply, MC_SET_PARAMETER, PHYSICAL_MONITOR, QDC_ONLY_ACTIVE_PATHS,
-        QueryDisplayConfig, SetVCPFeature,
+        DestroyPhysicalMonitor, DisplayConfigGetDeviceInfo, GetCapabilitiesStringLength,
+        GetDisplayConfigBufferSizes, GetNumberOfPhysicalMonitorsFromHMONITOR,
+        GetPhysicalMonitorsFromHMONITOR, GetVCPFeatureAndVCPFeatureReply, MC_SET_PARAMETER,
+        PHYSICAL_MONITOR, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig, SetVCPFeature,
     },
     Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HANDLE, LPARAM, RECT},
     Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW},
     UI::WindowsAndMessaging::MONITORINFOF_PRIMARY,
 };
 
+use crate::ddc_controls::{self, Change, Control, Controls, Device, MAX_CAPABILITIES};
 use crate::model::{Monitor, Setting};
 
 const BRIGHTNESS: u8 = 0x10;
@@ -42,10 +43,24 @@ pub fn list() -> Result<Vec<Monitor>, String> {
         Vec::new()
     };
 
+    // Do not present actionable duplicate physical IDs, even when Windows
+    // briefly reports them during a topology change. A single read-only
+    // entry is sufficient; the exact-ID write path also rejects ambiguity.
+    let mut identity_counts = HashMap::<String, usize>::new();
+    for target in &targets {
+        *identity_counts
+            .entry(target.monitor.id.to_ascii_uppercase())
+            .or_default() += 1;
+    }
+    let mut seen = std::collections::HashSet::new();
     Ok(targets
         .into_iter()
+        .filter(|target| seen.insert(target.monitor.id.to_ascii_uppercase()))
         .map(|target| {
             let mut monitor = target.monitor;
+            if identity_counts.get(&monitor.id.to_ascii_uppercase()) != Some(&1) {
+                return monitor;
+            }
             if target.internal {
                 monitor.brightness = panel_brightness
                     .iter()
@@ -66,10 +81,7 @@ pub fn set(id: &str, setting: Setting, percent: u8) -> Result<u8, String> {
         return Err("Choose a value from 0 to 100.".into());
     }
 
-    let target = active_targets()?
-        .into_iter()
-        .find(|target| target.monitor.id.eq_ignore_ascii_case(id))
-        .ok_or("The display is no longer connected.")?;
+    let target = target_by_id(id)?;
 
     if target.internal {
         return match setting {
@@ -78,9 +90,10 @@ pub fn set(id: &str, setting: Setting, percent: u8) -> Result<u8, String> {
         };
     }
 
-    let physical = target
+    let logical = target
         .ddc_handle
-        .and_then(PhysicalMonitor::open)
+        .ok_or("Monitor controls are unavailable for this display configuration.")?;
+    let physical = PhysicalMonitor::open(logical)
         .ok_or("Monitor controls are unavailable for this display configuration.")?;
     let code = match setting {
         Setting::Brightness => BRIGHTNESS,
@@ -92,17 +105,122 @@ pub fn set(id: &str, setting: Setting, percent: u8) -> Result<u8, String> {
         .read(code)
         .ok_or("This monitor did not return a value for that control.")?;
     let new_value = value.raw_from_percent(percent);
-    if new_value != value.current && unsafe { SetVCPFeature(physical.0, code, new_value) } == 0 {
-        return Err(format!(
-            "The monitor rejected the change ({}).",
-            io::Error::last_os_error()
-        ));
+    if new_value == value.current {
+        return Ok(value.percent());
     }
-    Ok(DdcValue {
-        current: new_value,
-        maximum: value.maximum,
+    ensure_same_route(&target.monitor.id, &target.monitor.device_name, logical)?;
+    physical.write(code, new_value)?;
+    // Some firmware acknowledges a write while in a locked color mode, or
+    // rounds the request. Keep the optimistic slider tied to a real readback.
+    let observed = physical.read(code);
+    if observed
+        .as_ref()
+        .is_some_and(|value| value.current == new_value)
+    {
+        return Ok(observed.expect("readback checked").percent());
     }
-    .percent())
+    std::thread::sleep(std::time::Duration::from_millis(75));
+    let actual = physical.read(code)
+        .ok_or("The monitor accepted the request but did not confirm its value. Refresh the display to check.")?;
+    actual.confirmed_percent(value.current, new_value)
+}
+
+/// On-demand only: fetching capabilities can take seconds on some DDC drivers.
+/// Do not call this while a Windows layout preview is awaiting confirmation.
+pub fn ddc_controls(id: &str) -> Result<Controls, String> {
+    let device = DdcDevice::open(id)?;
+    Ok(ddc_controls::inspect(&device))
+}
+
+/// Discrete input/preset values must be fresh, firmware-advertised choices.
+/// The caller must obtain explicit confirmation before invoking InputSource.
+/// Never try another value or retry a switch if the display stops responding.
+pub fn set_ddc(id: &str, control: Control, value: u8) -> Result<Change, String> {
+    let device = DdcDevice::open(id)?;
+    ddc_controls::change(&device, control, value)
+}
+
+fn target_by_id(id: &str) -> Result<ActiveTarget, String> {
+    let mut matches = active_targets()?
+        .into_iter()
+        .filter(|target| target.monitor.id.eq_ignore_ascii_case(id));
+    let target = matches
+        .next()
+        .ok_or("The display is no longer connected.")?;
+    if matches.next().is_some() {
+        return Err("Windows reported duplicate physical monitor identities. Controls are unavailable for this display configuration.".into());
+    }
+    Ok(target)
+}
+
+fn ensure_same_route(id: &str, device_name: &str, logical: HMONITOR) -> Result<(), String> {
+    let current = target_by_id(id)?;
+    if current.internal
+        || current.ddc_handle != Some(logical)
+        || !current
+            .monitor
+            .device_name
+            .eq_ignore_ascii_case(device_name)
+    {
+        return Err(
+            "The display configuration changed. Reopen its controls before making a change.".into(),
+        );
+    }
+    Ok(())
+}
+
+struct DdcDevice {
+    id: String,
+    device_name: String,
+    logical: HMONITOR,
+    physical: PhysicalMonitor,
+}
+
+impl DdcDevice {
+    fn open(id: &str) -> Result<Self, String> {
+        let target = target_by_id(id)?;
+        if target.internal {
+            return Err(
+                "Hardware input and color presets are unavailable on this built-in display.".into(),
+            );
+        }
+        let logical = target
+            .ddc_handle
+            .ok_or("Monitor controls are unavailable for this display configuration.")?;
+        let physical = PhysicalMonitor::open(logical)
+            .ok_or("Monitor controls are unavailable for this display configuration.")?;
+        Ok(Self {
+            id: target.monitor.id,
+            device_name: target.monitor.device_name,
+            logical,
+            physical,
+        })
+    }
+}
+
+impl Device for DdcDevice {
+    fn capabilities(&self) -> Result<String, String> {
+        self.physical.capabilities()
+    }
+
+    fn read(&self, control: Control) -> Option<u8> {
+        // The maximum field is undefined for a non-continuous VCP code.
+        // Do not treat an input/preset enumeration as a percentage.
+        self.physical
+            .raw_read(control.code())
+            .and_then(|(current, _)| u8::try_from(current).ok())
+    }
+
+    fn write(&self, control: Control, value: u8) -> Result<(), String> {
+        // Capability reads may have taken seconds. Re-check the physical
+        // display's route before a discrete write; never act on a stale source.
+        ensure_same_route(&self.id, &self.device_name, self.logical)?;
+        self.physical.write(control.code(), u32::from(value))
+    }
+
+    fn settle(&self) {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
 }
 
 struct ActiveTarget {
@@ -126,6 +244,17 @@ fn active_targets() -> Result<Vec<ActiveTarget>, String> {
         return Err("Windows could not enumerate the desktop displays.".into());
     }
 
+    let mut route_counts = HashMap::new();
+    for path in &paths {
+        let source = path.sourceInfo;
+        *route_counts
+            .entry((
+                source.adapterId.HighPart,
+                source.adapterId.LowPart,
+                source.id,
+            ))
+            .or_insert(0) += 1;
+    }
     let mut source_counts = HashMap::new();
     let mut targets = Vec::new();
     for path in paths {
@@ -192,7 +321,16 @@ fn active_targets() -> Result<Vec<ActiveTarget>, String> {
                 contrast: None,
             },
             internal,
-            ddc_handle: display.map(|display| display.handle),
+            ddc_handle: if route_counts.get(&(
+                path.sourceInfo.adapterId.HighPart,
+                path.sourceInfo.adapterId.LowPart,
+                path.sourceInfo.id,
+            )) == Some(&1)
+            {
+                display.map(|display| display.handle)
+            } else {
+                None
+            },
         });
     }
 
@@ -325,15 +463,54 @@ impl PhysicalMonitor {
         Some(Self(physical.0.hPhysicalMonitor))
     }
 
-    fn read(&self, code: u8) -> Option<DdcValue> {
+    fn raw_read(&self, code: u8) -> Option<(u32, u32)> {
         let mut kind = 0;
         let mut current = 0;
         let mut maximum = 0;
         let read = unsafe {
             GetVCPFeatureAndVCPFeatureReply(self.0, code, &mut kind, &mut current, &mut maximum)
         };
-        (read != 0 && kind == MC_SET_PARAMETER && maximum > 0 && current <= maximum)
-            .then_some(DdcValue { current, maximum })
+        (read != 0 && kind == MC_SET_PARAMETER).then_some((current, maximum))
+    }
+
+    fn read(&self, code: u8) -> Option<DdcValue> {
+        let (current, maximum) = self.raw_read(code)?;
+        (maximum > 0 && current <= maximum).then_some(DdcValue { current, maximum })
+    }
+
+    fn write(&self, code: u8, value: u32) -> Result<(), String> {
+        if unsafe { SetVCPFeature(self.0, code, value) } == 0 {
+            return Err(format!(
+                "The monitor rejected or did not acknowledge the request ({}).",
+                io::Error::last_os_error()
+            ));
+        }
+        Ok(())
+    }
+
+    fn capabilities(&self) -> Result<String, String> {
+        let mut size = 0;
+        if unsafe { GetCapabilitiesStringLength(self.0, &mut size) } == 0 {
+            return Err("This monitor did not provide a DDC capability table.".into());
+        }
+        if size < 2 || size as usize > MAX_CAPABILITIES {
+            return Err("The monitor returned an invalid capability table size.".into());
+        }
+        let mut output = vec![0; size as usize];
+        if unsafe { CapabilitiesRequestAndCapabilitiesReply(self.0, output.as_mut_ptr(), size) }
+            == 0
+        {
+            return Err("The monitor did not return its DDC capability table.".into());
+        }
+        let end = output
+            .iter()
+            .position(|byte| *byte == 0)
+            .ok_or("The monitor returned a non-terminated capability table.")?;
+        if end == 0 || !output[..end].is_ascii() || output[end..].iter().any(|byte| *byte != 0) {
+            return Err("The monitor returned a malformed capability table.".into());
+        }
+        String::from_utf8(output[..end].to_vec())
+            .map_err(|_| "The monitor returned an invalid capability table.".into())
     }
 }
 
@@ -352,6 +529,13 @@ impl DdcValue {
     fn percent(self) -> u8 {
         let maximum = u64::from(self.maximum);
         ((u64::from(self.current) * 100 + maximum / 2) / maximum) as u8
+    }
+
+    fn confirmed_percent(self, previous_raw: u32, requested_raw: u32) -> Result<u8, String> {
+        if previous_raw != requested_raw && self.current == previous_raw {
+            return Err("The monitor acknowledged the request but left the control unchanged. Check whether its current mode locks this setting.".into());
+        }
+        Ok(self.percent())
     }
 
     fn raw_from_percent(&self, percent: u8) -> u32 {
@@ -679,6 +863,34 @@ mod tests {
         assert_eq!(value.raw_from_percent(50), 128);
         assert_eq!(value.raw_from_percent(100), 255);
         assert_eq!(value.percent(), 50);
+    }
+
+    #[test]
+    fn ignored_continuous_write_is_not_counted_as_success_but_rounding_is() {
+        assert!(
+            DdcValue {
+                current: 50,
+                maximum: 100
+            }
+            .confirmed_percent(50, 75)
+            .is_err()
+        );
+        assert_eq!(
+            DdcValue {
+                current: 74,
+                maximum: 100
+            }
+            .confirmed_percent(50, 75),
+            Ok(74)
+        );
+        assert_eq!(
+            DdcValue {
+                current: 75,
+                maximum: 100
+            }
+            .confirmed_percent(50, 75),
+            Ok(75)
+        );
     }
 
     #[test]
