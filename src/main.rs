@@ -1,0 +1,75 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+#[cfg(windows)]
+mod layout;
+#[cfg(windows)]
+mod model;
+#[cfg(windows)]
+mod monitors;
+#[cfg(windows)]
+mod ui;
+#[cfg(windows)]
+mod worker;
+
+#[cfg(windows)]
+fn main() {
+    if let Err(error) = run_dashboard() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW};
+
+        let text: Vec<u16> = error.encode_utf16().chain([0]).collect();
+        let title: Vec<u16> = "Kaiju's Dashboard".encode_utf16().chain([0]).collect();
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                text.as_ptr(),
+                title.as_ptr(),
+                MB_ICONERROR,
+            );
+        }
+        std::process::exit(1);
+    }
+}
+
+#[cfg(windows)]
+fn run_dashboard() -> Result<(), String> {
+    use std::ptr;
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        AllowSetForegroundWindow, FindWindowW, GetWindowThreadProcessId, PostMessageW,
+    };
+
+    let name: Vec<u16> = "Local\\KaijuCake.Dashboard"
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    let mutex = unsafe { CreateMutexW(ptr::null(), 0, name.as_ptr()) };
+    let result = unsafe { GetLastError() };
+    if mutex.is_null() {
+        return Err(format!(
+            "Could not open the dashboard. Windows error {result}."
+        ));
+    }
+
+    let outcome = if result == ERROR_ALREADY_EXISTS {
+        let window = unsafe { FindWindowW(ui::WINDOW_CLASS, ptr::null()) };
+        if !window.is_null() {
+            let mut process = 0;
+            unsafe {
+                GetWindowThreadProcessId(window, &mut process);
+                AllowSetForegroundWindow(process);
+                PostMessageW(window, ui::SHOW_DASHBOARD, 0, 0);
+            }
+        }
+        Ok(())
+    } else {
+        ui::run()
+    };
+    unsafe { CloseHandle(mutex) };
+    outcome
+}
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("Kaiju's Dashboard requires Windows.");
+}
