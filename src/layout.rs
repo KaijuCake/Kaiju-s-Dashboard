@@ -1,12 +1,20 @@
 use std::{io, mem::size_of, ptr::null_mut};
 
+use crate::model::{DisplayPosition, DisplayTile};
+
+#[path = "layout_geometry.rs"]
+mod geometry;
+pub use geometry::snap_move;
+
 use windows_sys::Win32::{
     Devices::Display::{
-        DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
-        DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, DISPLAYCONFIG_PATH_INFO,
-        DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_SOURCE_MODE, DisplayConfigGetDeviceInfo,
-        GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig, SDC_APPLY,
-        SDC_SAVE_TO_DATABASE, SDC_USE_SUPPLIED_DISPLAY_CONFIG, SDC_VALIDATE, SetDisplayConfig,
+        DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+        DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO,
+        DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, DISPLAYCONFIG_PATH_INFO,
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_SOURCE_MODE,
+        DISPLAYCONFIG_TARGET_DEVICE_NAME, DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes,
+        QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig, SDC_APPLY, SDC_SAVE_TO_DATABASE,
+        SDC_USE_SUPPLIED_DISPLAY_CONFIG, SDC_VALIDATE, SetDisplayConfig,
     },
     Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, LUID, POINTL},
 };
@@ -17,6 +25,71 @@ pub struct Layout {
 }
 
 impl Layout {
+    fn validate_and_apply(
+        original: Snapshot,
+        trial: Snapshot,
+        validate_action: &str,
+        preview_action: &str,
+    ) -> Result<Self, String> {
+        trial.set(SDC_VALIDATE, validate_action)?;
+        let current = Snapshot::capture()?;
+        if !current.matches(&original)? {
+            return Err("The display arrangement changed during validation. Refresh displays and try again.".into());
+        }
+        // A refresh-rate-only change during validation is allowed. Use the
+        // freshest path and target mode tables so position changes do not
+        // overwrite that unrelated configuration change.
+        let mut trial_current = current.clone();
+        for path in &current.paths {
+            let proposed_path = trial
+                .paths
+                .iter()
+                .find(|candidate| route(candidate) == route(path))
+                .ok_or("A proposed display is no longer active.")?;
+            let (_, proposed) = trial.source(proposed_path)?;
+            let (index, mut mode) = current.source(path)?;
+            mode.position = proposed.position;
+            trial_current.modes[index].Anonymous.sourceMode = mode;
+        }
+        trial_current.set(SDC_VALIDATE, "validate the current display modes")?;
+        Self::apply(current, trial_current, preview_action)
+    }
+
+    fn apply(original: Snapshot, trial: Snapshot, action: &str) -> Result<Self, String> {
+        trial.set(SDC_APPLY, action)?;
+        // Drivers may reorder mode tables, and another program or hotplug
+        // may also change the topology during the native call. Confirm the
+        // observed arrangement before adopting it as our rollback target.
+        if let Ok(observed) = Snapshot::capture() {
+            match observed.matches(&trial) {
+                Ok(true) => {
+                    return Ok(Self {
+                        original,
+                        trial: observed,
+                    });
+                }
+                Ok(false) => match observed.matches(&original) {
+                    Ok(true) => return Err("Windows did not change the display arrangement. Nothing was saved.".into()),
+                    Ok(false) => return Err("Windows reported a different arrangement after preview. Nothing was saved by the dashboard. Review Windows Display settings before arranging the displays again.".into()),
+                    Err(_) => {}
+                },
+                Err(_) => {}
+            }
+        }
+        // If a transient query failure prevented verification, retain the
+        // guarded trial and its timeout rather than abandoning rollback.
+        // Both Keep and Restore independently require a matching snapshot.
+        Ok(Self { original, trial })
+    }
+
+    pub fn preview_map(&self) -> Result<Vec<DisplayTile>, String> {
+        let current = Snapshot::capture()?;
+        if !current.matches(&self.trial)? {
+            return Err("Windows changed the arrangement during preview. The dashboard cannot safely save or restore an unrelated layout.".into());
+        }
+        current.tiles()
+    }
+
     pub fn restore(&self) -> Result<(), String> {
         let mut current = Snapshot::capture()?;
         if current.matches(&self.original)? {
@@ -53,6 +126,43 @@ impl Layout {
     }
 }
 
+/// Read the real DisplayConfig topology rather than inferring positions from
+/// a monitor's enumeration order or DPI-scaled Win32 window coordinates.
+pub fn display_map() -> Result<Vec<DisplayTile>, String> {
+    Snapshot::capture()?.tiles()
+}
+
+pub fn arrange(expected: &[DisplayTile], positions: &[DisplayPosition]) -> Result<Layout, String> {
+    let original = Snapshot::capture()?;
+    let tiles = original.tiles()?;
+    geometry::check_expected(&tiles, expected)?;
+    if tiles.len() < 2 {
+        return Err("Connect and extend at least two displays to arrange them.".into());
+    }
+    let positions = geometry::validate_arrangement(&tiles, positions)?;
+    if positions == geometry::current_positions(&tiles) {
+        return Err("Displays are already in that arrangement.".into());
+    }
+    let mut trial = original.clone();
+    // Positions are canonicalized into the same order as the active routes.
+    // The rest of every source mode and all target modes stay byte-for-byte
+    // unchanged: no connector, resolution or refresh-rate changes.
+    for (path, position) in original.paths.iter().zip(positions) {
+        let (index, mut mode) = original.source(path)?;
+        mode.position = POINTL {
+            x: position.x,
+            y: position.y,
+        };
+        trial.modes[index].Anonymous.sourceMode = mode;
+    }
+    Layout::validate_and_apply(
+        original,
+        trial,
+        "validate the display arrangement",
+        "preview the display arrangement",
+    )
+}
+
 pub fn swap(first: &str, second: &str) -> Result<Layout, String> {
     if first.eq_ignore_ascii_case(second) {
         return Err("Choose two different displays.".into());
@@ -86,15 +196,21 @@ pub fn swap(first: &str, second: &str) -> Result<Layout, String> {
     for (index, source_mode) in modes {
         trial.modes[index].Anonymous.sourceMode = source_mode;
     }
-    trial.set(SDC_VALIDATE, "validate the swapped positions")?;
-    trial.set(SDC_APPLY, "swap the display positions")?;
-    Ok(Layout { original, trial })
+    Layout::validate_and_apply(
+        original,
+        trial,
+        "validate the swapped positions",
+        "swap the display positions",
+    )
 }
 
 #[derive(Clone)]
 struct Snapshot {
     paths: Vec<DISPLAYCONFIG_PATH_INFO>,
     modes: Vec<DISPLAYCONFIG_MODE_INFO>,
+    // Target IDs can survive an unplug/replug on the same port, so also
+    // capture Windows' physical device-interface path whenever available.
+    targets: Vec<Option<String>>,
 }
 
 impl Snapshot {
@@ -129,7 +245,12 @@ impl Snapshot {
             check_status(status as i32, "read the active displays")?;
             paths.truncate(path_count as usize);
             modes.truncate(mode_count as usize);
-            return Ok(Self { paths, modes });
+            let targets = paths.iter().map(target_identity).collect();
+            return Ok(Self {
+                paths,
+                modes,
+                targets,
+            });
         }
         Err("The active displays kept changing. Refresh the display list and try again.".into())
     }
@@ -152,15 +273,66 @@ impl Snapshot {
         Ok((index, unsafe { info.Anonymous.sourceMode }))
     }
 
+    fn tiles(&self) -> Result<Vec<DisplayTile>, String> {
+        let mut tiles: Vec<DisplayTile> = Vec::with_capacity(self.paths.len());
+        let mut sources = Vec::with_capacity(self.paths.len());
+        for (path_index, path) in self.paths.iter().enumerate() {
+            let name = source_name(path)?;
+            let (index, mode) = self.source(path)?;
+            let active_route = route(path);
+            // Duplicate (cloned) output paths use the same desktop source.
+            // Never treat those targets as independently movable.
+            if sources.iter().any(|&(existing_index, endpoint)| {
+                existing_index == index || endpoint == active_route.0
+            }) || tiles
+                .iter()
+                .any(|tile| tile.device_name.eq_ignore_ascii_case(&name))
+            {
+                return Err("Duplicated displays cannot be arranged. Extend them in Windows Display settings first.".into());
+            }
+            sources.push((index, active_route.0));
+            if name.is_empty() || mode.width == 0 || mode.height == 0 {
+                return Err(
+                    "Windows returned an invalid display identity or size. Refresh displays."
+                        .into(),
+                );
+            }
+            let identity = self.targets[path_index].as_deref()
+                .ok_or("Windows could not report a stable identity for an active display. Refresh displays or arrange them in Windows Display settings.")?;
+            tiles.push(DisplayTile {
+                device_name: name,
+                route_key: format!("{:?}:{:?}:{identity}", active_route.0, active_route.1),
+                x: mode.position.x,
+                y: mode.position.y,
+                width: mode.width,
+                height: mode.height,
+                primary: mode.position.x == 0 && mode.position.y == 0,
+            });
+        }
+        if tiles.iter().filter(|tile| tile.primary).count() != 1 {
+            return Err(
+                "Windows did not identify one primary desktop origin. Refresh displays.".into(),
+            );
+        }
+        Ok(tiles)
+    }
+
     fn matches(&self, other: &Self) -> Result<bool, String> {
         if self.paths.len() != other.paths.len() {
             return Ok(false);
         }
-        for path in &self.paths {
-            let Some(other_path) = other.paths.iter().find(|item| route(item) == route(path))
+        for (index, path) in self.paths.iter().enumerate() {
+            let Some((other_index, other_path)) = other
+                .paths
+                .iter()
+                .enumerate()
+                .find(|(_, item)| route(item) == route(path))
             else {
                 return Ok(false);
             };
+            if self.targets[index] != other.targets[other_index] {
+                return Ok(false);
+            }
             let (_, a) = self.source(path)?;
             let (_, b) = other.source(other_path)?;
             if (a.position.x, a.position.y, a.width, a.height, a.pixelFormat)
@@ -217,6 +389,28 @@ fn source_name(path: &DISPLAYCONFIG_PATH_INFO) -> Result<String, String> {
         .position(|&c| c == 0)
         .unwrap_or(name.viewGdiDeviceName.len());
     Ok(String::from_utf16_lossy(&name.viewGdiDeviceName[..end]))
+}
+
+fn target_identity(path: &DISPLAYCONFIG_PATH_INFO) -> Option<String> {
+    let mut target = DISPLAYCONFIG_TARGET_DEVICE_NAME {
+        header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+            r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+            size: size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32,
+            adapterId: path.targetInfo.adapterId,
+            id: path.targetInfo.id,
+        },
+        ..Default::default()
+    };
+    if unsafe { DisplayConfigGetDeviceInfo(&mut target.header) } != ERROR_SUCCESS as i32 {
+        return None;
+    }
+    let end = target
+        .monitorDevicePath
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(target.monitorDevicePath.len());
+    (end != 0)
+        .then(|| String::from_utf16_lossy(&target.monitorDevicePath[..end]).to_ascii_uppercase())
 }
 
 fn check_status(status: i32, action: &str) -> Result<(), String> {

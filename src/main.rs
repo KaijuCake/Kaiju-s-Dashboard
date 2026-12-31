@@ -1,6 +1,10 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 #[cfg(windows)]
+mod display_map;
+#[cfg(windows)]
+mod icon;
+#[cfg(windows)]
 mod layout;
 #[cfg(windows)]
 mod model;
