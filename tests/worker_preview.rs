@@ -785,4 +785,126 @@ mod tests {
         assert_eq!(devices[0].brightness, Some(40));
         assert_eq!(devices[1].brightness, Some(15));
     }
+    fn wait_until(mut predicate: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while !predicate() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(predicate(), "worker did not reach synchronization point");
+    }
+
+    #[test]
+    fn one_worker_wake_per_undrained_burst_and_bounded_continuations_rearm() {
+        let _f = Fixture::new();
+        let wakes = std::sync::Arc::new(AtomicUsize::new(0));
+        let count = wakes.clone();
+        let w = Worker::new(move || {
+            count.fetch_add(1, SeqCst);
+        });
+
+        // Hold the mock scan after the worker has published the audio and map
+        // events. This gives deterministic control over the event burst without
+        // relying on sleep or calling real driver APIs.
+        let scan_guard = monitors::DEVICES.lock().unwrap();
+        w.submit(Command::Refresh);
+        wait_until(|| monitors::SCANS.load(SeqCst) == 1);
+        assert_eq!(wakes.load(SeqCst), 1);
+
+        // A second audio read blocks after incrementing the mock scan count,
+        // proving that the first refresh has published all five events.
+        let audio_guard = audio::DEVICES.lock().unwrap();
+        w.submit(Command::ReadAudio);
+        drop(scan_guard);
+        wait_until(|| audio::SCANS.load(SeqCst) == 2);
+        assert_eq!(
+            wakes.load(SeqCst),
+            1,
+            "five undrained refresh events should post only one notification"
+        );
+        let (first, more) = w.take_events(2);
+        assert!(more);
+        assert!(matches!(
+            first.as_slice(),
+            [Event::Audio(Ok(_)), Event::DisplayMap(Ok(_))]
+        ));
+        let (second, more) = w.take_events(2);
+        assert!(more);
+        assert!(matches!(
+            second.as_slice(),
+            [Event::Monitors(_), Event::LayoutProfiles(Ok(_))]
+        ));
+        let (last, more) = w.take_events(2);
+        assert!(!more);
+        assert!(matches!(last.as_slice(), [Event::Presets(Ok(_))]));
+
+        // Once empty, the producer must wake the consumer again. This catches
+        // a latch that remains stuck after the last bounded continuation.
+        drop(audio_guard);
+        wait_until(|| wakes.load(SeqCst) == 2);
+        let (next, more) = w.take_events(16);
+        assert!(!more);
+        assert!(matches!(next.as_slice(), [Event::Audio(Ok(_))]));
+        assert!(w.take_events(16).0.is_empty());
+    }
+
+    #[test]
+    fn repeated_queued_reads_coalesce_without_crossing_mutating_commands() {
+        let _f = Fixture::new();
+        let w = Worker::new(|| {});
+
+        // Backlog 300 requests while the mock monitor scan is blocked. The
+        // Set between two refresh bursts is a barrier: both reads must happen,
+        // with the confirmed hardware write before the second one. The audio
+        // polls form their own contiguous burst and are collapsed separately.
+        let scan_guard = monitors::DEVICES.lock().unwrap();
+        w.submit(Command::Refresh);
+        wait_until(|| monitors::SCANS.load(SeqCst) == 1);
+        for _ in 0..100 {
+            w.submit(Command::Refresh);
+        }
+        set(&w, "A", 83, 75);
+        for _ in 0..100 {
+            w.submit(Command::Refresh);
+        }
+        for _ in 0..100 {
+            w.submit(Command::ReadAudio);
+        }
+        w.submit(Command::SetAudioMute {
+            id: "opaque-a".into(),
+            muted: true,
+        });
+        drop(scan_guard);
+
+        await_event(&w, 4000, |e| {
+            matches!(
+                e,
+                Event::AudioMute {
+                    result: Ok(true),
+                    ..
+                }
+            )
+        });
+        assert_eq!(monitors::SCANS.load(SeqCst), 3);
+        assert_eq!(audio::SCANS.load(SeqCst), 4);
+        assert_eq!(
+            *monitors::LOG.lock().unwrap(),
+            ["scan", "scan", "write:A:Brightness:83", "scan"]
+        );
+        assert_eq!(monitors::WRITES.load(SeqCst), 1);
+        assert_eq!(monitors::DEVICES.lock().unwrap()[0].brightness, Some(83));
+    }
+
+    #[test]
+    fn mock_worker_channel_uses_real_event_batch_api_without_hardware() {
+        let (w, commands, events) = Worker::test_channel();
+        w.submit(Command::ReadAudio);
+        assert!(matches!(
+            commands.recv_timeout(Duration::from_secs(1)),
+            Ok(Command::ReadAudio)
+        ));
+        events.send(Event::Notice(Ok("mock".into()))).unwrap();
+        let (batch, more) = w.take_events(16);
+        assert!(!more);
+        assert!(matches!(batch.as_slice(), [Event::Notice(Ok(message))] if message == "mock"));
+    }
 }

@@ -1,4 +1,4 @@
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -20,12 +20,16 @@ use crate::profiles::ProfileStore;
 const WRITE_DELAY: Duration = Duration::from_millis(90);
 const WRITE_MAX_LATENCY: Duration = Duration::from_millis(250);
 const LAYOUT_CONFIRMATION: Duration = Duration::from_secs(15);
+// Bound contiguous read coalescing so a continuous producer cannot postpone
+// the loop's deadline/stop checks indefinitely.
+const MAX_COALESCED_READS: usize = 256;
 
 pub struct Worker {
     commands: Option<Sender<Command>>,
     events: Receiver<Event>,
     thread: Option<JoinHandle<()>>,
     stopping: Arc<AtomicBool>,
+    wake_pending: Arc<AtomicBool>,
 }
 
 impl Worker {
@@ -33,10 +37,15 @@ impl Worker {
         let (commands, queue) = mpsc::channel();
         let (outbox, events) = mpsc::channel();
         let stopping = Arc::new(AtomicBool::new(false));
+        let wake_pending = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&stopping);
+        let pending = Arc::clone(&wake_pending);
         let thread = thread::spawn(move || {
             run(queue, &stop, |event| {
-                if outbox.send(event).is_ok() {
+                // Publish first. Only the first undrained event needs to post a
+                // Win32 message; a bounded UI drain schedules its continuation.
+                // The consumer clears/rechecks the latch when it sees empty.
+                if outbox.send(event).is_ok() && !pending.swap(true, Ordering::AcqRel) {
                     wake();
                 }
             });
@@ -46,7 +55,27 @@ impl Worker {
             events,
             thread: Some(thread),
             stopping,
+            wake_pending,
         }
+    }
+
+    /// Construct the same command/event channels without starting hardware I/O.
+    /// Tests own both ends and explicitly decide when to deliver worker events.
+    #[cfg(test)]
+    pub(crate) fn test_channel() -> (Self, Receiver<Command>, Sender<Event>) {
+        let (commands, queue) = mpsc::channel();
+        let (outbox, events) = mpsc::channel();
+        (
+            Self {
+                commands: Some(commands),
+                events,
+                thread: None,
+                stopping: Arc::new(AtomicBool::new(false)),
+                wake_pending: Arc::new(AtomicBool::new(false)),
+            },
+            queue,
+            outbox,
+        )
     }
 
     pub fn submit(&self, command: Command) {
@@ -55,8 +84,37 @@ impl Worker {
         }
     }
 
+    /// Consumer-side disarm/recheck protocol. A producer may have enqueued
+    /// while the latch was true and therefore not posted another message. Clear
+    /// the latch before the second receive so that such an event is either
+    /// retrieved here or a later producer posts a new wake.
     pub fn try_recv(&self) -> Option<Event> {
-        self.events.try_recv().ok()
+        if let Ok(event) = self.events.try_recv() {
+            return Some(event);
+        }
+        self.wake_pending.store(false, Ordering::Release);
+        let event = self.events.try_recv().ok();
+        if event.is_some() {
+            self.wake_pending.store(true, Ordering::Release);
+        }
+        event
+    }
+
+    /// Drain a bounded UI batch, preserving event order. If the batch fills,
+    /// the caller must post one continuation after processing it. That
+    /// continuation may find an empty queue at an exact batch boundary, which
+    /// is harmless; it disarms the wake latch. A short batch is known to be
+    /// empty at the second receive, so future events post their own wake.
+    pub fn take_events(&self, max: usize) -> (Vec<Event>, bool) {
+        let max = max.max(1);
+        let mut events = Vec::with_capacity(max.min(64));
+        while events.len() < max {
+            match self.try_recv() {
+                Some(event) => events.push(event),
+                None => return (events, false),
+            }
+        }
+        (events, true)
     }
 }
 
@@ -178,6 +236,46 @@ fn audio_write(
         result,
     });
 }
+/// Only equivalent adjacent reads can share a result. Never move a read
+/// past a mutation, preview/confirmation, explicit input switch, or another
+/// different command. When a scan stalls on a driver, this caps the subsequent
+/// re-scans rather than replaying every duplicate queued behind it.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum CoalescedRead {
+    Refresh,
+    Audio,
+}
+
+fn coalesced_read(command: &Command) -> Option<CoalescedRead> {
+    match command {
+        Command::Refresh => Some(CoalescedRead::Refresh),
+        Command::ReadAudio => Some(CoalescedRead::Audio),
+        _ => None,
+    }
+}
+
+fn coalesce_adjacent_reads(
+    command: &Command,
+    commands: &Receiver<Command>,
+    lookahead: &mut Option<Command>,
+) {
+    let Some(read) = coalesced_read(command) else {
+        return;
+    };
+    // The current command has already been popped, including from lookahead.
+    // Preserve the first non-equivalent command for the next loop iteration.
+    for _ in 0..MAX_COALESCED_READS {
+        match commands.try_recv() {
+            Ok(next) if coalesced_read(&next) == Some(read) => {}
+            Ok(next) => {
+                *lookahead = Some(next);
+                break;
+            }
+            Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+        }
+    }
+}
+
 fn run(commands: Receiver<Command>, stopping: &AtomicBool, publish: impl Fn(Event)) {
     let mut audio = None;
     let mut profiles = None;
@@ -186,6 +284,7 @@ fn run(commands: Receiver<Command>, stopping: &AtomicBool, publish: impl Fn(Even
     let mut writes: Vec<PendingWrite> = Vec::new();
     let mut trial: Option<(Layout, Instant)> = None;
     let mut deferred_refresh = false;
+    let mut lookahead: Option<Command> = None;
     loop {
         if stopping.load(Ordering::Acquire) {
             if let Some((saved, _)) = trial.take() {
@@ -230,11 +329,16 @@ fn run(commands: Receiver<Command>, stopping: &AtomicBool, publish: impl Fn(Even
             .chain(audio_writes.iter().map(|write| write.deadline))
             .chain(trial.iter().map(|(_, deadline)| *deadline))
             .min();
-        let command = if let Some(deadline) = next_deadline {
+        let command = if let Some(next) = lookahead.take() {
+            Ok(next)
+        } else if let Some(deadline) = next_deadline {
             commands.recv_timeout(deadline.saturating_duration_since(now))
         } else {
             commands.recv().map_err(|_| RecvTimeoutError::Disconnected)
         };
+        if let Ok(ref command) = command {
+            coalesce_adjacent_reads(command, &commands, &mut lookahead);
+        }
 
         if stopping.load(Ordering::Acquire) {
             if let Some((saved, _)) = trial.take() {

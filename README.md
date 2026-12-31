@@ -4,14 +4,14 @@ A small, native Windows control center for multi-monitor setups. It uses the Win
 
 ## Download for Windows
 
-### [⬇ Download Kaiju's Dashboard for Windows (64-bit)](https://github.com/KaijuCake/Kaiju-s-Dashboard/releases/download/v0.1.1-beta.1/KaijusDashboard-Windows-x64.zip)
+### [⬇ Download Kaiju's Dashboard for Windows (64-bit)](https://github.com/KaijuCake/Kaiju-s-Dashboard/releases/download/v0.1.2-beta.1/KaijusDashboard-Windows-x64.zip)
 
 1. Download the ZIP and choose **Extract All**.
 2. Open `kaijus-dashboard.exe` in the extracted folder.
 
 Works on 64-bit Windows 10 and 11. No installer is needed. If replacing a running version, right-click its notification-area icon and choose **Quit** first.
 
-This is an unsigned beta, so Windows may show a publisher warning. Review the source or verify the download's [SHA-256 checksum](https://github.com/KaijuCake/Kaiju-s-Dashboard/releases/download/v0.1.1-beta.1/KaijusDashboard-Windows-x64.zip.sha256) before running it. See the [beta release page](https://github.com/KaijuCake/Kaiju-s-Dashboard/releases/tag/v0.1.1-beta.1) for release notes. If the new beta is still building, the [previous beta](https://github.com/KaijuCake/Kaiju-s-Dashboard/releases/tag/v0.1.0-beta.1) remains available.
+This is an unsigned beta, so Windows may show a publisher warning. Review the source or verify the download's [SHA-256 checksum](https://github.com/KaijuCake/Kaiju-s-Dashboard/releases/download/v0.1.2-beta.1/KaijusDashboard-Windows-x64.zip.sha256) before running it. See the [beta release page](https://github.com/KaijuCake/Kaiju-s-Dashboard/releases/tag/v0.1.2-beta.1) for release notes. If the new beta is still building, the [previous beta](https://github.com/KaijuCake/Kaiju-s-Dashboard/releases/tag/v0.1.1-beta.1) remains available.
 
 ## What it does
 
@@ -41,6 +41,8 @@ Use the shortcut controls in the Displays section to reassign or disable binding
 
 The dashboard has a taskbar button when open and a notification-area icon for background access. Minimize to retain its taskbar button; close to hide in the tray. Right-click the tray icon and choose **Quit** to exit completely.
 
+Scrolling uses a clipped native content panel and moves the content as a group rather than relaying out every control on every wheel or thumb movement. The tab bar and status remain visible, and monitor changes stay on the hardware worker.
+
 Support depends on monitor firmware, GPU, driver and connection. Enable DDC/CI in the monitor's own menu if available. Windows audio and arrangement controls do not depend on DDC/CI. Slow monitor operations run off the UI thread; slider changes are coalesced to reduce hardware requests. Settings presets and layout profiles are stored locally under `%LOCALAPPDATA%\KaijusDashboard` with no cloud sync.
 
 ## Build on Windows
@@ -62,9 +64,9 @@ If you use the GNU toolchain, pass `-Target x86_64-pc-windows-gnu` instead. The 
 
 ## Windows verification checklist
 
-The automated suite uses mock device backends and tests pure validation/storage logic. Native hardware and multi-monitor visual performance must still be checked on the actual PC. Save work first and use a spare or non-critical session for display changes.
+The automated suite uses mock device backends and tests pure validation/storage logic. Windows CI also opens the actual dashboard window with mock device data, sends rapid scroll messages, checks fixed control geometry, clipping, keyboard focus, tab visibility and slider state, and tests offscreen map painting. It does not change real display/audio hardware. Native hardware and multi-monitor visual performance must still be checked on the actual PC. Save work first and use a spare or non-critical session for display changes.
 
-1. **Window:** open the dashboard, minimize/restore from taskbar, close to notification area, reopen, then Quit. Resize at 100%, 125%, 150% DPI and on different displays. Confirm all tabs, keyboard focus, scrollbars, and error messages remain reachable.
+1. **Window:** open the dashboard, minimize/restore from taskbar, close to notification area, reopen, then Quit. Resize at 100%, 125%, 150% DPI and on different displays. Rapidly alternate mouse-wheel directions and drag the scrollbar thumb on Displays and Monitors; ensure buttons, labels, and native combo/dropdown lists stay aligned and clipped inside the scrolling panel. Confirm keyboard Tab focus reveals controls and wheel scrolling over a slider does not inadvertently change a monitor setting.
 2. **Display map and arrangements:** verify the map matches Windows Settings with unequal and portrait displays; rearrange and revert, then allow the full 15-second timeout. Verify invalid placements, disconnected displays and duplicated screens cannot be staged.
 3. **Profiles and primary:** save two layouts, restart, select the matching physical displays, restore and revert each and change primary with an explicit confirmation. Confirm a missing display or different resolution rejects the profile without applying a partial layout. Check global shortcut conflicts and their disable/reassign handling if available.
 4. **Modes:** test a driver-reported resolution, rotation, and refresh rate one at a time. Verify the preview matches Windows Settings and that Revert and timeout restore the exact old mode and arrangement. A changed/removed display during preview must not lead to a stale write.
