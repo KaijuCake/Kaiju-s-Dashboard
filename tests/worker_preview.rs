@@ -1,22 +1,131 @@
-//! Integration test for the real Worker command loop using deterministic
-//! mock DisplayConfig and DDC backends. It never calls Windows APIs or changes
-//! real display settings. The timeout case intentionally waits for the actual
-//! 15-second production confirmation window.
+//! Exercises the real Worker loop against deterministic modelled hardware and
+//! isolated local files. No display, audio or DDC API is called, including on
+//! native Windows CI. The timeout uses the actual production 15-second window.
 #![allow(dead_code)]
+#[path = "../src/commands.rs"]
+mod commands;
+#[path = "../src/ddc_controls.rs"]
+mod ddc_controls;
 #[path = "../src/model.rs"]
 mod model;
+#[path = "../src/presets.rs"]
+mod preset_impl;
+#[path = "../src/profiles.rs"]
+mod profile_impl;
+#[path = "../src/worker.rs"]
+mod worker;
+
+use std::path::PathBuf;
+use std::sync::Mutex;
+static FIXTURE: Mutex<Option<PathBuf>> = Mutex::new(None);
+fn fixture_file(name: &str) -> PathBuf {
+    FIXTURE
+        .lock()
+        .unwrap()
+        .as_ref()
+        .expect("fixture active")
+        .join(name)
+}
+mod profiles {
+    pub use crate::profile_impl::{HotkeyAction, HotkeyBindings, HotkeyChord, LayoutProfile};
+    pub struct ProfileStore(crate::profile_impl::ProfileStore);
+    impl ProfileStore {
+        pub fn load_default() -> Result<Self, String> {
+            crate::profile_impl::ProfileStore::load(crate::fixture_file("layouts.v1")).map(Self)
+        }
+    }
+    impl std::ops::Deref for ProfileStore {
+        type Target = crate::profile_impl::ProfileStore;
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+    impl std::ops::DerefMut for ProfileStore {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            &mut self.0
+        }
+    }
+}
+mod presets {
+    pub struct PresetStore(crate::preset_impl::PresetStore);
+    impl PresetStore {
+        pub fn load_default() -> Result<Self, String> {
+            crate::preset_impl::PresetStore::load_from(crate::fixture_file("presets.v1")).map(Self)
+        }
+    }
+    impl std::ops::Deref for PresetStore {
+        type Target = crate::preset_impl::PresetStore;
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+    impl std::ops::DerefMut for PresetStore {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            &mut self.0
+        }
+    }
+}
 mod layout {
     use crate::model::{DisplayPosition, DisplayTile};
-    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    };
     pub static APPLIED: AtomicUsize = AtomicUsize::new(0);
     pub static SAVED: AtomicUsize = AtomicUsize::new(0);
     pub static RESTORED: AtomicUsize = AtomicUsize::new(0);
+    pub static READ_MODES: AtomicUsize = AtomicUsize::new(0);
+    pub static TILES: Mutex<Vec<DisplayTile>> = Mutex::new(vec![]);
     pub fn reset() {
-        APPLIED.store(0, SeqCst);
-        SAVED.store(0, SeqCst);
-        RESTORED.store(0, SeqCst);
+        for n in [&APPLIED, &SAVED, &RESTORED, &READ_MODES] {
+            n.store(0, SeqCst);
+        }
+        *TILES.lock().unwrap() = vec![
+            DisplayTile {
+                device_name: "DISPLAY1".into(),
+                route_key: "(0,1,1):(0,1,2):physical-A".into(),
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                primary: true,
+            },
+            DisplayTile {
+                device_name: "DISPLAY2".into(),
+                route_key: "(0,1,2):(0,1,3):physical-B".into(),
+                x: 1920,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                primary: false,
+            },
+        ];
     }
     pub struct Layout;
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct DisplayMode {
+        pub width: u32,
+        pub height: u32,
+        pub refresh_hz: u32,
+        pub rotation: u32,
+    }
+    #[derive(Clone, Debug)]
+    pub struct DisplayModes {
+        pub current: DisplayMode,
+        pub available: Vec<DisplayMode>,
+    }
+    pub const CURRENT: DisplayMode = DisplayMode {
+        width: 1920,
+        height: 1080,
+        refresh_hz: 60,
+        rotation: 0,
+    };
+    pub const NEXT: DisplayMode = DisplayMode {
+        width: 1080,
+        height: 1920,
+        refresh_hz: 60,
+        rotation: 90,
+    };
     impl Layout {
         pub fn save_trial(&self) -> Result<(), String> {
             SAVED.fetch_add(1, SeqCst);
@@ -31,89 +140,331 @@ mod layout {
         }
     }
     pub fn display_map() -> Result<Vec<DisplayTile>, String> {
-        Ok(vec![])
+        Ok(TILES.lock().unwrap().clone())
+    }
+    fn applied() -> Result<Layout, String> {
+        APPLIED.fetch_add(1, SeqCst);
+        Ok(Layout)
     }
     pub fn swap(_: &str, _: &str) -> Result<Layout, String> {
-        APPLIED.fetch_add(1, SeqCst);
-        Ok(Layout)
+        applied()
+    }
+    pub fn swap_expected(expected: &[DisplayTile], _: &str, _: &str) -> Result<Layout, String> {
+        if expected != display_map()?.as_slice() {
+            return Err("The display arrangement changed since it was loaded.".into());
+        }
+        applied()
     }
     pub fn arrange(_: &[DisplayTile], _: &[DisplayPosition]) -> Result<Layout, String> {
-        APPLIED.fetch_add(1, SeqCst);
-        Ok(Layout)
+        applied()
+    }
+    pub fn arrange_with_primary(
+        _: &[DisplayTile],
+        _: &[DisplayPosition],
+        _: &str,
+    ) -> Result<Layout, String> {
+        applied()
+    }
+    pub fn make_primary(_: &[DisplayTile], _: &str) -> Result<Layout, String> {
+        applied()
+    }
+    pub fn display_modes(_: &[DisplayTile], _: &str) -> Result<DisplayModes, String> {
+        READ_MODES.fetch_add(1, SeqCst);
+        Ok(DisplayModes {
+            current: CURRENT,
+            available: vec![CURRENT, NEXT],
+        })
+    }
+    pub fn preview_mode(
+        _: &[DisplayTile],
+        _: &str,
+        _: DisplayMode,
+        _: DisplayMode,
+    ) -> Result<Layout, String> {
+        applied()
     }
 }
 mod monitors {
+    use crate::ddc_controls::{Change, Control, Controls, Selection};
     use crate::model::{Monitor, Setting};
-    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    };
     pub static SCANS: AtomicUsize = AtomicUsize::new(0);
     pub static WRITES: AtomicUsize = AtomicUsize::new(0);
+    pub static DDC_READS: AtomicUsize = AtomicUsize::new(0);
+    pub static DDC_WRITES: AtomicUsize = AtomicUsize::new(0);
+    pub static DEVICES: Mutex<Vec<Monitor>> = Mutex::new(vec![]);
+    pub static LOG: Mutex<Vec<String>> = Mutex::new(vec![]);
     pub fn reset() {
-        SCANS.store(0, SeqCst);
-        WRITES.store(0, SeqCst);
+        for n in [&SCANS, &WRITES, &DDC_READS, &DDC_WRITES] {
+            n.store(0, SeqCst);
+        }
+        LOG.lock().unwrap().clear();
+        *DEVICES.lock().unwrap() = vec![
+            Monitor {
+                id: "A".into(),
+                device_name: "DISPLAY1".into(),
+                name: "A".into(),
+                connection: "HDMI".into(),
+                primary: true,
+                brightness: Some(40),
+                volume: Some(30),
+                contrast: Some(60),
+            },
+            Monitor {
+                id: "B".into(),
+                device_name: "DISPLAY2".into(),
+                name: "B".into(),
+                connection: "DP".into(),
+                primary: false,
+                brightness: Some(70),
+                volume: None,
+                contrast: None,
+            },
+        ];
     }
     pub fn list() -> Result<Vec<Monitor>, String> {
         SCANS.fetch_add(1, SeqCst);
-        Ok(vec![])
+        LOG.lock().unwrap().push("scan".into());
+        Ok(DEVICES.lock().unwrap().clone())
     }
-    pub fn set(_: &str, _: Setting, percent: u8) -> Result<u8, String> {
+    pub fn set(id: &str, setting: Setting, percent: u8) -> Result<u8, String> {
         WRITES.fetch_add(1, SeqCst);
+        LOG.lock()
+            .unwrap()
+            .push(format!("write:{id}:{setting}:{percent}"));
+        let mut devices = DEVICES.lock().unwrap();
+        if let Some(m) = devices.iter_mut().find(|m| m.id == id) {
+            match setting {
+                Setting::Brightness => m.brightness = Some(percent),
+                Setting::Contrast => m.contrast = Some(percent),
+                Setting::Volume => m.volume = Some(percent),
+            }
+        }
+        // Preserve existing original test's generic mock monitor.
         Ok(percent)
     }
+    pub fn ddc_controls(_: &str) -> Result<Controls, String> {
+        DDC_READS.fetch_add(1, SeqCst);
+        Ok(Controls {
+            input: Selection {
+                current: Some(17),
+                choices: vec![],
+            },
+            color: Selection {
+                current: Some(5),
+                choices: vec![],
+            },
+        })
+    }
+    pub fn set_ddc(id: &str, control: Control, value: u8) -> Result<Change, String> {
+        DDC_WRITES.fetch_add(1, SeqCst);
+        LOG.lock().unwrap().push(format!("ddc:{id}:{value}"));
+        Ok(Change {
+            current: if control == Control::InputSource {
+                None
+            } else {
+                Some(value)
+            },
+            message: "mock sent".into(),
+        })
+    }
 }
-#[path = "../src/worker.rs"]
-mod worker;
+mod audio {
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    };
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub struct AudioEndpoint {
+        pub id: String,
+        pub name: String,
+        pub volume: u8,
+        pub muted: bool,
+        pub is_default: bool,
+    }
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub enum Mutation {
+        Volume(String, u8),
+        Mute(String, bool),
+    }
+    pub static DEVICES: Mutex<Vec<AudioEndpoint>> = Mutex::new(vec![]);
+    pub static MUTATIONS: Mutex<Vec<Mutation>> = Mutex::new(vec![]);
+    pub static SCANS: AtomicUsize = AtomicUsize::new(0);
+    pub fn reset() {
+        SCANS.store(0, SeqCst);
+        *DEVICES.lock().unwrap() = vec![
+            AudioEndpoint {
+                id: "opaque-a".into(),
+                name: "Headphones".into(),
+                volume: 50,
+                muted: false,
+                is_default: true,
+            },
+            AudioEndpoint {
+                id: "opaque-b".into(),
+                name: "Headphones".into(),
+                volume: 70,
+                muted: false,
+                is_default: false,
+            },
+        ];
+        MUTATIONS.lock().unwrap().clear();
+    }
+    pub struct AudioController;
+    impl AudioController {
+        pub fn new() -> Result<Self, String> {
+            Ok(Self)
+        }
+        pub fn enumerate(&self) -> Result<Vec<AudioEndpoint>, String> {
+            SCANS.fetch_add(1, SeqCst);
+            Ok(DEVICES.lock().unwrap().clone())
+        }
+        pub fn read_state(&self, id: &str) -> Result<(u8, bool), String> {
+            DEVICES
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|e| e.id == id)
+                .map(|e| (e.volume, e.muted))
+                .ok_or("disconnected".into())
+        }
+        pub fn set_volume(&self, id: &str, volume: u8) -> Result<(), String> {
+            let mut devices = DEVICES.lock().unwrap();
+            let e = devices
+                .iter_mut()
+                .find(|e| e.id == id)
+                .ok_or("disconnected")?;
+            e.volume = volume;
+            MUTATIONS
+                .lock()
+                .unwrap()
+                .push(Mutation::Volume(id.into(), volume));
+            Ok(())
+        }
+        pub fn set_mute(&self, id: &str, muted: bool) -> Result<(), String> {
+            let mut devices = DEVICES.lock().unwrap();
+            let e = devices
+                .iter_mut()
+                .find(|e| e.id == id)
+                .ok_or("disconnected")?;
+            e.muted = muted;
+            MUTATIONS
+                .lock()
+                .unwrap()
+                .push(Mutation::Mute(id.into(), muted));
+            Ok(())
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
-    use crate::{
-        layout,
-        model::{Command, Event, Setting},
-        monitors,
-        worker::Worker,
-    };
+    use super::*;
+    use commands::{Command, Event};
+    use model::Setting;
     use std::{
-        sync::{Mutex, atomic::Ordering::SeqCst},
+        sync::{
+            MutexGuard,
+            atomic::{AtomicUsize, Ordering::SeqCst},
+        },
         thread,
-        time::{Duration, Instant},
+        time::{Duration, Instant, SystemTime, UNIX_EPOCH},
     };
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
-    fn await_event(w: &Worker, ms: u64, mut predicate: impl FnMut(Event) -> bool) {
+    use worker::Worker;
+    static LOCK: Mutex<()> = Mutex::new(());
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    struct Fixture {
+        _lock: MutexGuard<'static, ()>,
+        path: PathBuf,
+    }
+    impl Fixture {
+        fn new() -> Self {
+            let lock = LOCK.lock().expect("worker tests run serially");
+            let path = std::env::temp_dir().join(format!(
+                "kaiju-worker-fixture-{}-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos(),
+                NEXT.fetch_add(1, SeqCst)
+            ));
+            std::fs::create_dir(&path).unwrap();
+            *FIXTURE.lock().unwrap() = Some(path.clone());
+            layout::reset();
+            monitors::reset();
+            audio::reset();
+            Self { _lock: lock, path }
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            *FIXTURE.lock().unwrap() = None;
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+    fn await_event(w: &Worker, ms: u64, mut predicate: impl FnMut(&Event) -> bool) -> Event {
         let deadline = Instant::now() + Duration::from_millis(ms);
         while Instant::now() < deadline {
-            if w.try_recv().is_some_and(&mut predicate) {
-                return;
+            if let Some(e) = w.try_recv() {
+                if predicate(&e) {
+                    return e;
+                }
             }
             thread::sleep(Duration::from_millis(2));
         }
         panic!("worker did not deliver expected event");
     }
-    fn start(w: &Worker) {
-        w.submit(Command::Arrange {
-            expected: vec![],
-            positions: vec![],
-        });
-        await_event(w, 3000, |x| matches!(x, Event::LayoutPending));
+    fn start(w: &Worker, command: Command) {
+        w.submit(command);
+        await_event(w, 3000, |x| matches!(x, Event::LayoutPending { .. }));
         await_event(w, 3000, |x| matches!(x, Event::DisplayMap(Ok(_))));
     }
+    fn arrange() -> Command {
+        Command::Arrange {
+            expected: vec![],
+            positions: vec![],
+        }
+    }
+    fn set(w: &Worker, id: &str, percent: u8, request: u64) {
+        w.submit(Command::Set {
+            id: id.into(),
+            setting: Setting::Brightness,
+            percent,
+            request,
+        })
+    }
+    fn av(w: &Worker, id: &str, percent: u8, request: u64) {
+        w.submit(Command::SetAudioVolume {
+            id: id.into(),
+            percent,
+            request,
+        })
+    }
+
     #[test]
     fn preview_defers_ddc_scans_rejects_writes_and_keeps_only_explicitly() {
-        let _guard = TEST_LOCK.lock().expect("mock fixtures must run serially");
-        layout::reset();
-        monitors::reset();
+        let _f = Fixture::new();
         let w = Worker::new(|| {});
         w.submit(Command::Refresh);
         await_event(&w, 3000, |x| matches!(x, Event::DisplayMap(Ok(_))));
         await_event(&w, 3000, |x| matches!(x, Event::Monitors(_)));
-        start(&w);
+        start(&w, arrange());
         assert_eq!(layout::APPLIED.load(SeqCst), 1);
         assert_eq!(layout::SAVED.load(SeqCst), 0);
         w.submit(Command::Refresh);
-        w.submit(Command::Set {
-            id: "monitor".into(),
-            setting: Setting::Brightness,
-            percent: 84,
-        });
+        set(&w, "monitor", 84, 42);
         await_event(&w, 3000, |x| {
-            matches!(x, Event::SetResult { result: Err(_), .. })
+            matches!(
+                x,
+                Event::SetResult {
+                    request: 42,
+                    result: Err(_),
+                    ..
+                }
+            )
         });
         assert_eq!(monitors::SCANS.load(SeqCst), 1);
         assert_eq!(monitors::WRITES.load(SeqCst), 0);
@@ -126,67 +477,312 @@ mod tests {
     }
     #[test]
     fn revert_and_drop_restore_without_persisting() {
-        let _guard = TEST_LOCK.lock().expect("mock fixtures must run serially");
-        layout::reset();
-        monitors::reset();
+        let _f = Fixture::new();
         let w = Worker::new(|| {});
-        start(&w);
+        start(&w, arrange());
         w.submit(Command::RevertLayout);
         await_event(&w, 3000, |x| matches!(x, Event::LayoutFinished(Ok(()))));
         assert_eq!(layout::RESTORED.load(SeqCst), 1);
         assert_eq!(layout::SAVED.load(SeqCst), 0);
-        // consume layout finished map before starting again
         await_event(&w, 3000, |x| matches!(x, Event::DisplayMap(Ok(_))));
-        start(&w);
+        start(&w, arrange());
         drop(w);
         assert_eq!(layout::RESTORED.load(SeqCst), 2);
         assert_eq!(layout::SAVED.load(SeqCst), 0);
     }
     #[test]
     fn timeout_restores_and_late_keep_cannot_persist() {
-        let _guard = TEST_LOCK.lock().expect("mock fixtures must run serially");
-        layout::reset();
-        monitors::reset();
+        let _f = Fixture::new();
         let w = Worker::new(|| {});
         let started = Instant::now();
-        start(&w);
+        start(&w, arrange());
         await_event(
             &w,
             18500,
             |x| matches!(x,Event::LayoutFinished(Err(e)) if e.contains("timed out")),
         );
-        assert!(
-            started.elapsed() >= Duration::from_secs(15),
-            "the trial timed out too early"
-        );
+        assert!(started.elapsed() >= Duration::from_secs(15));
         assert_eq!(layout::RESTORED.load(SeqCst), 1);
         w.submit(Command::KeepLayout);
         thread::sleep(Duration::from_millis(50));
         assert_eq!(layout::SAVED.load(SeqCst), 0);
     }
     #[test]
-    fn rapid_slider_writes_coalesce_and_apply_latest_value() {
-        let _guard = TEST_LOCK.lock().expect("mock fixtures must run serially");
-        layout::reset();
-        monitors::reset();
+    fn same_value_aba_and_rapid_slider_writes_coalesce_to_latest_generation() {
+        let _f = Fixture::new();
         let w = Worker::new(|| {});
-        for percent in 60..70 {
-            w.submit(Command::Set {
-                id: "monitor".into(),
-                setting: Setting::Brightness,
-                percent,
-            });
+        for (request, percent) in [60, 95, 60, 80, 60].into_iter().enumerate() {
+            set(&w, "A", percent, request as u64);
         }
         await_event(&w, 3000, |x| {
             matches!(
                 x,
                 Event::SetResult {
-                    percent: 69,
-                    result: Ok(69),
+                    percent: 60,
+                    request: 4,
+                    result: Ok(60),
                     ..
                 }
             )
         });
         assert_eq!(monitors::WRITES.load(SeqCst), 1);
+    }
+    #[test]
+    fn mode_primary_and_restore_commands_use_same_preview_guard() {
+        let _f = Fixture::new();
+        let w = Worker::new(|| {});
+        let tiles = layout::display_map().unwrap();
+        w.submit(Command::SaveLayout {
+            name: "Desk".into(),
+            expected: tiles.clone(),
+        });
+        await_event(&w, 3000, |x| matches!(x, Event::Notice(Ok(_))));
+        await_event(
+            &w,
+            3000,
+            |x| matches!(x,Event::LayoutProfiles(Ok((p,_))) if p.len()==1),
+        );
+        w.submit(Command::SetHotkey {
+            action: profiles::HotkeyAction::Restore(1),
+            chord: Some(profiles::HotkeyChord::parse("Ctrl+Shift+F2").unwrap()),
+        });
+        await_event(&w, 3000, |x| matches!(x, Event::Notice(Ok(_))));
+        await_event(
+            &w,
+            3000,
+            |x| matches!(x,Event::LayoutProfiles(Ok((_,b))) if b.get(profiles::HotkeyAction::Restore(1)).unwrap().label()=="Ctrl+Shift+F2"),
+        );
+        for command in [
+            Command::MakePrimary {
+                expected: tiles.clone(),
+                device_name: "DISPLAY2".into(),
+            },
+            Command::PreviewMode {
+                expected: tiles.clone(),
+                device_name: "DISPLAY2".into(),
+                original: layout::CURRENT,
+                mode: layout::NEXT,
+            },
+            Command::RestoreLayoutSlot(1),
+        ] {
+            start(&w, command);
+            w.submit(Command::RevertLayout);
+            await_event(&w, 3000, |x| matches!(x, Event::LayoutFinished(Ok(()))));
+            await_event(&w, 3000, |x| matches!(x, Event::DisplayMap(Ok(_))));
+        }
+        assert_eq!(layout::APPLIED.load(SeqCst), 3);
+        assert_eq!(layout::RESTORED.load(SeqCst), 3);
+        assert_eq!(layout::SAVED.load(SeqCst), 0);
+    }
+    #[test]
+    fn already_applied_same_value_has_distinct_generation_after_reversal() {
+        let _f = Fixture::new();
+        let w = Worker::new(|| {});
+        av(&w, "opaque-a", 30, 1);
+        // Let the first write finish without letting the UI consume its event.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while audio::MUTATIONS.lock().unwrap().is_empty() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(audio::MUTATIONS.lock().unwrap().len(), 1);
+        av(&w, "opaque-a", 90, 2);
+        av(&w, "opaque-a", 30, 3);
+        await_event(&w, 3000, |e| {
+            matches!(
+                e,
+                Event::AudioVolume {
+                    request: 1,
+                    percent: 30,
+                    result: Ok(30),
+                    ..
+                }
+            )
+        });
+        await_event(&w, 3000, |e| {
+            matches!(
+                e,
+                Event::AudioVolume {
+                    request: 3,
+                    percent: 30,
+                    result: Ok(30),
+                    ..
+                }
+            )
+        });
+        assert_eq!(audio::MUTATIONS.lock().unwrap().len(), 2);
+    }
+    #[test]
+    fn preview_blocks_new_hardware_and_preset_commands() {
+        let _f = Fixture::new();
+        let w = Worker::new(|| {});
+        start(&w, arrange());
+        w.submit(Command::ReadModes {
+            expected: vec![],
+            device_name: "DISPLAY1".into(),
+        });
+        await_event(&w, 3000, |x| {
+            matches!(x, Event::Modes { result: Err(_), .. })
+        });
+        w.submit(Command::ReadDdc { id: "A".into() });
+        await_event(&w, 3000, |x| matches!(x, Event::Ddc { result: Err(_), .. }));
+        w.submit(Command::SetDdc {
+            id: "A".into(),
+            control: ddc_controls::Control::InputSource,
+            value: 17,
+        });
+        await_event(&w, 3000, |x| {
+            matches!(x, Event::DdcChanged { result: Err(_), .. })
+        });
+        w.submit(Command::ReadAudio);
+        await_event(&w, 3000, |x| matches!(x, Event::Audio(Err(_))));
+        av(&w, "opaque-b", 99, 77);
+        await_event(&w, 3000, |x| {
+            matches!(
+                x,
+                Event::AudioVolume {
+                    request: 77,
+                    result: Err(_),
+                    ..
+                }
+            )
+        });
+        w.submit(Command::SetAudioMute {
+            id: "opaque-b".into(),
+            muted: true,
+        });
+        await_event(&w, 3000, |x| {
+            matches!(x, Event::AudioMute { result: Err(_), .. })
+        });
+        w.submit(Command::SavePreset("Forbidden".into()));
+        await_event(&w, 3000, |x| matches!(x, Event::PresetFinished(Err(_))));
+        w.submit(Command::ApplyPreset("Forbidden".into()));
+        await_event(&w, 3000, |x| matches!(x, Event::PresetFinished(Err(_))));
+        assert_eq!(layout::READ_MODES.load(SeqCst), 0);
+        assert_eq!(monitors::SCANS.load(SeqCst), 0);
+        assert_eq!(monitors::DDC_READS.load(SeqCst), 0);
+        assert_eq!(monitors::DDC_WRITES.load(SeqCst), 0);
+        assert_eq!(audio::SCANS.load(SeqCst), 0);
+        assert!(audio::MUTATIONS.lock().unwrap().is_empty());
+        assert!(!fixture_file("presets.v1").exists());
+        w.submit(Command::RevertLayout);
+        await_event(&w, 3000, |x| matches!(x, Event::LayoutFinished(Ok(()))));
+    }
+    #[test]
+    fn stale_swap_cannot_target_reused_display_number() {
+        let _f = Fixture::new();
+        let w = Worker::new(|| {});
+        let expected = layout::display_map().unwrap();
+        layout::TILES.lock().unwrap()[1].route_key = "(0,1,2):(0,1,3):different-device".into();
+        w.submit(Command::Swap {
+            expected,
+            first: "DISPLAY1".into(),
+            second: "DISPLAY2".into(),
+        });
+        await_event(&w, 3000, |x| matches!(x, Event::LayoutFinished(Err(_))));
+        assert_eq!(layout::APPLIED.load(SeqCst), 0);
+    }
+    #[test]
+    fn independently_coalesced_audio_and_disconnected_endpoint() {
+        let _f = Fixture::new();
+        let w = Worker::new(|| {});
+        av(&w, "opaque-a", 10, 1);
+        av(&w, "opaque-b", 77, 2);
+        av(&w, "opaque-a", 90, 3);
+        av(&w, "opaque-a", 10, 4);
+        // Worker delivers coalesced requests by endpoint. Check both results
+        // regardless of their relative order without discarding either.
+        let mut seen = vec![];
+        for _ in 0..2 {
+            let e = await_event(&w, 3000, |x| {
+                matches!(x, Event::AudioVolume { result: Ok(_), .. })
+            });
+            if let Event::AudioVolume {
+                id,
+                percent,
+                request,
+                result: Ok(actual),
+            } = e
+            {
+                assert_eq!(percent, actual);
+                seen.push((id, percent, request));
+            }
+        }
+        assert!(seen.contains(&("opaque-a".into(), 10, 4)));
+        assert!(seen.contains(&("opaque-b".into(), 77, 2)));
+        assert_eq!(audio::MUTATIONS.lock().unwrap().len(), 2);
+        w.submit(Command::SetAudioMute {
+            id: "opaque-a".into(),
+            muted: true,
+        });
+        await_event(
+            &w,
+            3000,
+            |x| matches!(x,Event::AudioMute{id,result:Ok(true),..} if id=="opaque-a"),
+        );
+        assert_eq!(audio::DEVICES.lock().unwrap()[0].volume, 10);
+        audio::DEVICES
+            .lock()
+            .unwrap()
+            .retain(|d| d.id == "opaque-b");
+        av(&w, "opaque-a", 100, 55);
+        await_event(
+            &w,
+            3000,
+            |x| matches!(x,Event::AudioVolume{id,request:55,result:Err(_),..} if id=="opaque-a"),
+        );
+        assert_eq!(audio::DEVICES.lock().unwrap()[0].volume, 77);
+    }
+    #[test]
+    fn input_switch_flushes_pending_writes_and_never_scans_afterwards() {
+        let _f = Fixture::new();
+        let w = Worker::new(|| {});
+        set(&w, "A", 50, 1);
+        w.submit(Command::SetDdc {
+            id: "A".into(),
+            control: ddc_controls::Control::InputSource,
+            value: 15,
+        });
+        await_event(&w, 3000, |x| {
+            matches!(
+                x,
+                Event::DdcChanged {
+                    result: Ok(ddc_controls::Change { current: None, .. }),
+                    ..
+                }
+            )
+        });
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            *monitors::LOG.lock().unwrap(),
+            vec!["write:A:Brightness:50", "ddc:A:15"]
+        );
+        assert_eq!(monitors::SCANS.load(SeqCst), 0);
+    }
+    #[test]
+    fn preset_partial_restore_does_not_write_an_unlisted_replacement() {
+        let _f = Fixture::new();
+        let w = Worker::new(|| {});
+        w.submit(Command::SavePreset("Soft".into()));
+        await_event(&w, 3000, |x| matches!(x, Event::PresetFinished(Ok(_))));
+        await_event(
+            &w,
+            3000,
+            |x| matches!(x,Event::Presets(Ok(names)) if names==&["Soft"]),
+        );
+        {
+            let mut devices = monitors::DEVICES.lock().unwrap();
+            devices[0].brightness = Some(10);
+            devices[1].id = "replacement".into();
+            devices[1].brightness = Some(15);
+        }
+        w.submit(Command::ApplyPreset("Soft".into()));
+        await_event(
+            &w,
+            3000,
+            |x| matches!(x,Event::PresetFinished(Err(msg)) if msg.contains("skipped")),
+        );
+        let devices = monitors::DEVICES.lock().unwrap();
+        assert_eq!(devices[0].brightness, Some(40));
+        assert_eq!(devices[1].brightness, Some(15));
     }
 }

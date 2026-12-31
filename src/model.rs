@@ -49,36 +49,3 @@ impl fmt::Display for Setting {
         })
     }
 }
-
-pub enum Command {
-    Refresh,
-    Set {
-        id: String,
-        setting: Setting,
-        percent: u8,
-    },
-    Swap {
-        first: String,
-        second: String,
-    },
-    Arrange {
-        expected: Vec<DisplayTile>,
-        positions: Vec<DisplayPosition>,
-    },
-    KeepLayout,
-    RevertLayout,
-}
-
-pub enum Event {
-    Monitors(Vec<Monitor>),
-    DisplayMap(Result<Vec<DisplayTile>, String>),
-    SetResult {
-        id: String,
-        setting: Setting,
-        percent: u8,
-        result: Result<u8, String>,
-    },
-    LayoutPending,
-    LayoutFinished(Result<(), String>),
-    Error(String),
-}

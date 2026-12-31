@@ -163,6 +163,28 @@ pub(super) fn validate_arrangement(
     positions: &[DisplayPosition],
 ) -> Result<Vec<DisplayPosition>, String> {
     let primary = primary_index(tiles)?;
+    validate_for_primary(tiles, positions, primary)
+}
+
+/// A primary switch is a translation of the same validated desktop.
+pub(super) fn arrangement_with_primary(
+    tiles: &[DisplayTile],
+    positions: &[DisplayPosition],
+    device_name: &str,
+) -> Result<Vec<DisplayPosition>, String> {
+    primary_index(tiles)?;
+    let primary = tiles
+        .iter()
+        .position(|tile| tile.device_name.eq_ignore_ascii_case(device_name))
+        .ok_or("The proposed primary display is no longer active.")?;
+    validate_for_primary(tiles, positions, primary)
+}
+
+fn validate_for_primary(
+    tiles: &[DisplayTile],
+    positions: &[DisplayPosition],
+    primary: usize,
+) -> Result<Vec<DisplayPosition>, String> {
     if tiles.len() != positions.len() {
         return Err("The arrangement must contain every active display exactly once.".into());
     }
@@ -180,6 +202,60 @@ pub(super) fn validate_arrangement(
         coordinates.push((i64::from(position.x), i64::from(position.y)));
     }
     normalized(tiles, &coordinates, primary)
+}
+
+/// Keep the arrangement if the new size fits. Otherwise shift the displays
+/// completely beyond its changed right/bottom edge, retaining their relative
+/// positions. Complex arrangements that would overlap or disconnect are refused
+/// rather than silently replacing a user's setup with a horizontal row.
+pub(super) fn resize_display(
+    tiles: &[DisplayTile],
+    selected: usize,
+    width: u32,
+    height: u32,
+) -> Result<Vec<DisplayPosition>, String> {
+    let primary = primary_index(tiles)?;
+    let old = tiles
+        .get(selected)
+        .ok_or("The selected display is no longer active.")?;
+    if width == 0 || height == 0 {
+        return Err("The display mode has no usable desktop area.".into());
+    }
+    let mut resized = tiles.to_vec();
+    resized[selected].width = width;
+    resized[selected].height = height;
+    let original = tiles
+        .iter()
+        .map(|tile| (i64::from(tile.x), i64::from(tile.y)))
+        .collect::<Vec<_>>();
+    if let Ok(positions) = normalized(&resized, &original, primary) {
+        return Ok(positions);
+    }
+    let right = i64::from(old.x) + i64::from(old.width);
+    let bottom = i64::from(old.y) + i64::from(old.height);
+    let dx = i64::from(width) - i64::from(old.width);
+    let dy = i64::from(height) - i64::from(old.height);
+    // Try both coordinate changes, and each separately. This avoids shifting
+    // monitors on an unaffected axis if doing so would separate another edge.
+    for (move_x, move_y) in [(true, true), (true, false), (false, true)] {
+        let changed = original
+            .iter()
+            .enumerate()
+            .map(|(index, &(x, y))| {
+                if index == selected {
+                    return (x, y);
+                }
+                (
+                    x + if move_x && x >= right { dx } else { 0 },
+                    y + if move_y && y >= bottom { dy } else { 0 },
+                )
+            })
+            .collect::<Vec<_>>();
+        if let Ok(positions) = normalized(&resized, &changed, primary) {
+            return Ok(positions);
+        }
+    }
+    Err("This display mode would overlap or disconnect your current arrangement. Adjust the displays in Windows Display settings, then try again.".into())
 }
 
 fn distance(a: (i64, i64), b: (i64, i64)) -> i128 {
@@ -434,5 +510,65 @@ mod tests {
             [position("A", 0, 0)]
         );
         assert!(snap_move(&tiles, "A", 10, 20).is_err());
+    }
+
+    #[test]
+    fn primary_switch_rebases_all_tiles_and_rejects_unknown_device() {
+        let tiles = [
+            display("A", 0, 0, 1920, 1080, true),
+            display("B", 1920, 100, 1280, 720, false),
+            display("C", -1080, -300, 1080, 1920, false),
+        ];
+        let positions = arrangement_with_primary(&tiles, &current_positions(&tiles), "b").unwrap();
+        assert_eq!(
+            positions,
+            [
+                position("A", -1920, -100),
+                position("B", 0, 0),
+                position("C", -3000, -400),
+            ]
+        );
+        assert!(arrangement_with_primary(&tiles, &current_positions(&tiles), "missing").is_err());
+    }
+
+    #[test]
+    fn mode_resize_moves_neighbour_chain_and_keeps_physical_primary() {
+        let tiles = [
+            display("A", 0, 0, 1920, 1080, true),
+            display("B", 1920, 0, 1280, 720, false),
+            display("C", 3200, 0, 1920, 1080, false),
+        ];
+        let placement = resize_display(&tiles, 1, 720, 1280).unwrap();
+        assert_eq!(
+            placement,
+            [
+                position("A", 0, 0),
+                position("B", 1920, 0),
+                position("C", 2640, 0),
+            ]
+        );
+        let placement = resize_display(&tiles, 0, 1080, 1920).unwrap();
+        assert_eq!(
+            placement,
+            [
+                position("A", 0, 0),
+                position("B", 1080, 0),
+                position("C", 2360, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn mode_resize_never_creates_overlap_gap_or_out_of_range_desktop() {
+        let tiles = [
+            display("A", 0, 0, 1920, 1080, true),
+            display("B", 1920, 1000, 1280, 720, false),
+        ];
+        assert!(resize_display(&tiles, 0, 800, 600).is_err());
+        assert!(resize_display(&tiles, 0, u32::MAX, 1080).is_err());
+        assert_eq!(
+            resize_display(&tiles[..1], 0, 1080, 1920).unwrap(),
+            [position("A", 0, 0)]
+        );
     }
 }
