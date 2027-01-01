@@ -2,15 +2,19 @@
 //! Placement is a fresh verified observation from taskbar_anchor; do not
 //! manufacture a taskbar slot or move/reparent any shell HWND.
 use crate::design_tokens as dt;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-// The extra three units fit a visibly marked ~100% estimate.
-pub const WIDTH_DIP: i32 = 31 * dt::UNIT;
+// Compact category + numeric readback. Retain room for the widest ~100%
+// estimate in the system value font; the redundant meter is omitted.
+pub const WIDTH_DIP: i32 = 22 * dt::UNIT;
 pub const MAX_VISIBLE: usize = 4;
 pub const MORE_DIP: i32 = 10 * dt::UNIT;
 pub const HEIGHT_DIP: i32 = 8 * dt::UNIT;
 const READING_MAX_AGE: Duration = Duration::from_secs(180);
 const ANCHOR_MAX_AGE: Duration = Duration::from_millis(2500);
+const FALLBACK_PROBE_INTERVAL: Duration = Duration::from_secs(5);
+const FALLBACK_RETRY_INTERVAL: Duration = Duration::from_secs(2);
+const FALLBACK_RECOVERY_BACKOFF: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct StripLayout {
@@ -68,6 +72,116 @@ fn percent_label(p: Option<u8>, estimated: bool) -> String {
     )
 }
 
+// Native notification-area presentation has one compact level glyph; exact
+// device names/categories and percentages are always in its bounded tooltip.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct FallbackPresentation {
+    level: Option<u8>,
+    tooltip: String,
+}
+
+#[derive(Default)]
+struct FallbackLifecycle {
+    presented: Option<FallbackPresentation>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FallbackAction {
+    Add,
+    Modify,
+    Delete,
+    None,
+}
+
+impl FallbackLifecycle {
+    fn action(&self, desired: Option<&FallbackPresentation>) -> FallbackAction {
+        match (&self.presented, desired) {
+            (None, Some(_)) => FallbackAction::Add,
+            (Some(old), Some(next)) if old != next => FallbackAction::Modify,
+            (Some(_), None) => FallbackAction::Delete,
+            _ => FallbackAction::None,
+        }
+    }
+
+    fn accepted(&mut self, desired: Option<FallbackPresentation>) {
+        self.presented = desired;
+    }
+
+    fn restart(&mut self) {
+        self.presented = None;
+    }
+}
+
+// Require two independent matching shell observations before removing a
+// working fallback. A failed fresh recheck after removal backs off for 30s;
+// routine probes never cause a five-second disappearing/reappearing loop.
+struct FallbackRecovery<T> {
+    previous: Option<(T, Instant)>,
+    confirmed: bool,
+    retry_at: Instant,
+}
+
+impl<T: Copy + Eq> FallbackRecovery<T> {
+    fn new(now: Instant) -> Self {
+        Self {
+            previous: None,
+            confirmed: false,
+            retry_at: now,
+        }
+    }
+
+    fn observe(&mut self, candidate: Option<T>, at: Instant) {
+        self.confirmed = candidate.is_some_and(|next| {
+            self.previous.is_some_and(|(old, earlier)| {
+                old == next
+                    && at > earlier
+                    && at.duration_since(earlier) <= FALLBACK_PROBE_INTERVAL + ANCHOR_MAX_AGE
+            })
+        });
+        self.previous = candidate.map(|value| (value, at));
+    }
+
+    fn may_switch(&self, now: Instant) -> bool {
+        self.confirmed && now >= self.retry_at
+    }
+
+    fn invalidate(&mut self) {
+        self.previous = None;
+        self.confirmed = false;
+    }
+
+    fn backoff(&mut self, now: Instant) {
+        self.invalidate();
+        self.retry_at = now + FALLBACK_RECOVERY_BACKOFF;
+    }
+}
+
+fn utf16_truncate(text: &str, limit: usize) -> String {
+    if limit == 0 {
+        return String::new();
+    }
+    // Do not let an embedded NUL or other control prematurely end a native
+    // Shell tooltip. Production names are normalized earlier too.
+    let cleaned: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    if cleaned.encode_utf16().count() <= limit {
+        return cleaned;
+    }
+    let mut units = 0;
+    let mut result = String::new();
+    for c in cleaned.chars() {
+        if units + c.len_utf16() >= limit {
+            break;
+        }
+        result.push(c);
+        units += c.len_utf16();
+    }
+    result.push('…');
+    result
+}
+
 #[cfg(windows)]
 mod native {
     use super::*;
@@ -80,7 +194,6 @@ mod native {
     use std::ptr::{null, null_mut};
     use std::sync::mpsc::{self, Receiver, SyncSender};
     use std::thread;
-    use std::time::Instant;
     use windows_sys::Win32::{
         Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
         Graphics::Gdi::*,
@@ -89,7 +202,11 @@ mod native {
             Controls::*,
             HiDpi::SystemParametersInfoForDpi,
             Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent},
-            Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+            Shell::{
+                DefSubclassProc, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE,
+                NIM_MODIFY, NIM_SETVERSION, NIN_SELECT, NINF_KEY, NOTIFYICON_VERSION_4,
+                NOTIFYICONDATAW, RemoveWindowSubclass, SetWindowSubclass, Shell_NotifyIconW,
+            },
             WindowsAndMessaging::*,
         },
     };
@@ -97,6 +214,8 @@ mod native {
 
     const CLASS: windows_sys::core::PCWSTR = w!("KaijuBatteryTaskbarWidget");
     const BUTTON_ID: usize = 1;
+    const FALLBACK_ID: u32 = 1;
+    const FALLBACK_MESSAGE: u32 = WM_APP + 0x41;
     const WS_EX: u32 = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
 
     struct Reading {
@@ -141,6 +260,145 @@ mod native {
             .collect::<Vec<_>>()
             .join("; ")
     }
+    fn fallback_presentation(reading: &Reading) -> FallbackPresentation {
+        let expired = reading
+            .source_deadline
+            .is_some_and(|deadline| Instant::now() >= deadline);
+        let age = reading.scanned.map(|time| time.elapsed());
+        let current = |entry: &WidgetEntry| {
+            if expired {
+                None
+            } else {
+                current_percent(entry.percent, age)
+            }
+        };
+        let lowest = reading
+            .entries
+            .iter()
+            .filter_map(|entry| current(entry).map(|n| (n, entry.estimated)))
+            .min();
+        let level = lowest.map(|(n, _)| n);
+        let total = reading.entries.len();
+        let mut tooltip = if total > 1 {
+            match lowest {
+                Some((n, true)) => format!("Kaiju battery, lowest ~{n}% estimated: "),
+                Some((n, false)) => format!("Kaiju battery, lowest {n}%: "),
+                None => "Kaiju battery, all unknown: ".to_owned(),
+            }
+        } else {
+            String::from("Kaiju battery: ")
+        };
+        let mut included = 0;
+        for entry in &reading.entries {
+            let value = match current(entry) {
+                Some(n) if entry.estimated => format!("~{n}% estimated"),
+                Some(n) => format!("{n}%"),
+                None => "unknown".to_owned(),
+            };
+            let piece = format!(
+                "{} {}: {}",
+                entry.category.label(),
+                utf16_truncate(&entry.name, 24),
+                value,
+            );
+            // Keep room for a concise count of the devices not shown.
+            let separator = if included == 0 { "" } else { "; " };
+            if tooltip.encode_utf16().count() + separator.len() + piece.encode_utf16().count() > 108
+            {
+                break;
+            }
+            tooltip.push_str(separator);
+            tooltip.push_str(&piece);
+            included += 1;
+        }
+        if included < total {
+            tooltip.push_str(&format!("; +{} more", total - included));
+        }
+        FallbackPresentation {
+            level,
+            tooltip: utf16_truncate(&tooltip, 127),
+        }
+    }
+
+    // A neutral black/white outlined 16-unit battery glyph remains readable
+    // against light, dark and high contrast shell backgrounds. No number is
+    // invented for unknown data; use an open slash instead. The Shell tooltip
+    // carries exact/estimated percentages and actual device identities.
+    fn fallback_icon(level: Option<u8>) -> HICON {
+        let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.clamp(16, 64);
+        let mut info = BITMAPINFO::default();
+        info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        info.bmiHeader.biWidth = size;
+        info.bmiHeader.biHeight = -size;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        info.bmiHeader.biCompression = BI_RGB;
+        unsafe {
+            let mut bits = null_mut();
+            let color =
+                CreateDIBSection(null_mut(), &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            if color.is_null() || bits.is_null() {
+                if !color.is_null() {
+                    DeleteObject(color);
+                }
+                return null_mut();
+            }
+            let pixels = std::slice::from_raw_parts_mut(bits.cast::<u32>(), (size * size) as usize);
+            pixels.fill(0);
+            let p = |n: i32| n * size / 16;
+            let mut draw = |x: i32, y: i32, right: i32, bottom: i32, argb: u32| {
+                for py in p(y)..p(bottom) {
+                    for px in p(x)..p(right) {
+                        pixels[(py * size + px) as usize] = argb;
+                    }
+                }
+            };
+            draw(0, 3, 14, 13, 0xff000000);
+            draw(1, 4, 13, 12, 0xffffffff);
+            draw(2, 5, 12, 11, 0xff000000);
+            draw(14, 6, 16, 10, 0xff000000);
+            draw(14, 7, 15, 9, 0xffffffff);
+            if let Some(value) = level.filter(|&p| p <= 100) {
+                let units = (8 * i32::from(value) + 50) / 100;
+                if units > 0 {
+                    draw(3, 6, 3 + units, 10, 0xffffffff);
+                }
+            } else {
+                for i in 0..4 {
+                    draw(5 + i, 9 - i, 6 + i, 10 - i, 0xffffffff);
+                }
+            }
+            // Per-pixel alpha is the transparency authority. Initialize a
+            // monochrome AND mask too, including row padding.
+            let mut mask_bits = vec![0_u8; (((size as usize + 15) / 16) * 2) * size as usize];
+            for y in 0..size as usize {
+                for x in 0..size as usize {
+                    if pixels[y * size as usize + x] == 0 {
+                        let stride = ((size as usize + 15) / 16) * 2;
+                        mask_bits[y * stride + x / 8] |= 0x80 >> (x % 8);
+                    }
+                }
+            }
+            let mask = CreateBitmap(size, size, 1, 1, mask_bits.as_ptr().cast());
+            let icon = if mask.is_null() {
+                null_mut()
+            } else {
+                CreateIconIndirect(&ICONINFO {
+                    fIcon: 1,
+                    xHotspot: 0,
+                    yHotspot: 0,
+                    hbmMask: mask,
+                    hbmColor: color,
+                })
+            };
+            DeleteObject(color);
+            if !mask.is_null() {
+                DeleteObject(mask);
+            }
+            icon
+        }
+    }
+
     struct State {
         owner: HWND,
         open_message: u32,
@@ -151,6 +409,8 @@ mod native {
         font: Cell<HFONT>,
         visible: Cell<usize>,
         show_more: Cell<bool>,
+        fallback_active: Cell<bool>,
+        fallback_v4: Cell<bool>,
     }
     impl State {
         fn font(&self) {
@@ -282,6 +542,13 @@ mod native {
         observation: Option<(Anchor, StripLayout, Instant)>,
         placed: Option<(i32, i32, i32, i32, u32, usize)>,
         status: String,
+        fallback: FallbackLifecycle,
+        fallback_icon: HICON,
+        fallback_retry_at: Instant,
+        next_probe_at: Instant,
+        waiting_since: Instant,
+        recovery: FallbackRecovery<(Anchor, StripLayout)>,
+        rechecking_after_delete: bool,
     }
     impl TaskbarWidget {
         pub fn new(owner: HWND, open_message: u32) -> Result<Self, String> {
@@ -306,6 +573,8 @@ mod native {
                 font: Cell::new(null_mut()),
                 visible: Cell::new(1),
                 show_more: Cell::new(false),
+                fallback_active: Cell::new(false),
+                fallback_v4: Cell::new(false),
             });
             let hwnd = unsafe {
                 CreateWindowExW(
@@ -347,6 +616,13 @@ mod native {
                 observation: None,
                 placed: None,
                 status: "Taskbar battery widget off.".into(),
+                fallback: FallbackLifecycle::default(),
+                fallback_icon: null_mut(),
+                fallback_retry_at: Instant::now(),
+                next_probe_at: Instant::now(),
+                waiting_since: Instant::now(),
+                recovery: FallbackRecovery::new(Instant::now()),
+                rechecking_after_delete: false,
             })
         }
 
@@ -381,9 +657,18 @@ mod native {
             }
             if count == 0 {
                 self.withdraw();
-                self.status = strip_status(0, 0);
+                self.state.fallback_active.set(false);
+                self.fallback_retry_at = Instant::now();
+                self.clear_disabled_fallback();
+                if self.fallback.presented.is_none() {
+                    self.status = strip_status(0, 0);
+                }
             }
             self.state.caption();
+            if count > 0 && self.enabled && self.fallback.presented.is_some() {
+                self.fallback_retry_at = Instant::now();
+                self.show_fallback();
+            }
         }
 
         pub fn invalidate_reading(&mut self) {
@@ -408,6 +693,10 @@ mod native {
             );
             drop(reading);
             self.state.caption();
+            if self.enabled && self.fallback.presented.is_some() {
+                self.fallback_retry_at = Instant::now();
+                self.show_fallback();
+            }
         }
 
         pub fn refresh_theme(&self) {
@@ -419,6 +708,116 @@ mod native {
             &self.status
         }
 
+        fn fallback_data(&self) -> NOTIFYICONDATAW {
+            // Use HWND + a stable application ID rather than a GUID whose
+            // Shell registration is bound to the unsigned portable exe path.
+            NOTIFYICONDATAW {
+                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: self.hwnd,
+                uID: FALLBACK_ID,
+                ..Default::default()
+            }
+        }
+
+        fn release_fallback_icon(&mut self) {
+            if !self.fallback_icon.is_null() {
+                unsafe { DestroyIcon(self.fallback_icon) };
+                self.fallback_icon = null_mut();
+            }
+        }
+
+        fn remove_fallback(&mut self) -> bool {
+            if self.fallback.action(None) != FallbackAction::Delete {
+                return true;
+            }
+            // CI owns mock HWNDs only; it never adds or removes a real icon.
+            let removed =
+                !cfg!(test) && unsafe { Shell_NotifyIconW(NIM_DELETE, &self.fallback_data()) != 0 };
+            if removed {
+                self.fallback.accepted(None);
+                self.state.fallback_active.set(false);
+                self.state.fallback_v4.set(false);
+                self.release_fallback_icon();
+            }
+            removed
+        }
+
+        fn show_fallback(&mut self) {
+            let presentation = fallback_presentation(&self.state.reading.borrow());
+            let mut action = self.fallback.action(Some(&presentation));
+            if action == FallbackAction::None && !self.state.fallback_active.get() {
+                action = FallbackAction::Modify;
+            }
+            if action == FallbackAction::None {
+                self.status = "No safe strip; battery icon in notification area. If hidden, drag it from Show hidden icons.".into();
+                return;
+            }
+            if cfg!(test) || Instant::now() < self.fallback_retry_at {
+                return;
+            }
+            self.fallback_retry_at = Instant::now() + FALLBACK_RETRY_INTERVAL;
+            let icon = fallback_icon(presentation.level);
+            if icon.is_null() {
+                self.status = "Battery icon unavailable. Retrying notification area.".into();
+                return;
+            }
+            let mut data = self.fallback_data();
+            data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+            data.uCallbackMessage = FALLBACK_MESSAGE;
+            data.hIcon = icon;
+            for (slot, unit) in data
+                .szTip
+                .iter_mut()
+                .zip(presentation.tooltip.encode_utf16())
+            {
+                *slot = unit;
+            }
+            let operation = if action == FallbackAction::Add {
+                NIM_ADD
+            } else {
+                NIM_MODIFY
+            };
+            if unsafe { Shell_NotifyIconW(operation, &data) } == 0 {
+                unsafe { DestroyIcon(icon) };
+                // A failed modification may mean Explorer has restarted.
+                // Never leave our previously registered icon claiming a stale
+                // percentage: try deleting it; a later add retries normally.
+                let _ = self.remove_fallback();
+                self.status = "Battery icon unavailable. Retrying notification area.".into();
+                return;
+            }
+            if action == FallbackAction::Add {
+                data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+                self.state
+                    .fallback_v4
+                    .set(unsafe { Shell_NotifyIconW(NIM_SETVERSION, &data) } != 0);
+            }
+            self.fallback.accepted(Some(presentation));
+            if self.rechecking_after_delete {
+                self.rechecking_after_delete = false;
+                self.recovery.backoff(Instant::now());
+            }
+            self.state.fallback_active.set(true);
+            self.release_fallback_icon();
+            self.fallback_icon = icon;
+            self.status =
+                "No safe strip; battery icon in notification area. If hidden, drag it from Show hidden icons."
+                    .into();
+        }
+
+        pub fn explorer_restarted(&mut self) {
+            // Explorer destroyed its prior notification-area registration.
+            // Re-add on the next refresh if a safe separate strip is absent.
+            self.fallback.restart();
+            self.state.fallback_active.set(false);
+            self.state.fallback_v4.set(false);
+            self.release_fallback_icon();
+            self.fallback_retry_at = Instant::now();
+            self.recovery = FallbackRecovery::new(Instant::now());
+            self.rechecking_after_delete = false;
+            self.taskbar_created();
+        }
+
         fn withdraw(&mut self) {
             self.placed = None;
             if unsafe { IsWindowVisible(self.hwnd) } != 0 {
@@ -428,18 +827,48 @@ mod native {
             }
         }
 
+        /// A failed NIM_DELETE does not prove the icon is gone. Keep the
+        /// UI timer alive until removal or an actual Explorer restart; this
+        /// never authorizes further battery reads or accessibility probes.
+        pub fn cleanup_pending(&self) -> bool {
+            !self.enabled && self.fallback.presented.is_some()
+        }
+
+        fn clear_disabled_fallback(&mut self) {
+            self.state.fallback_active.set(false);
+            if self.fallback.presented.is_some() && Instant::now() >= self.fallback_retry_at {
+                self.fallback_retry_at = Instant::now() + FALLBACK_RETRY_INTERVAL;
+                let _ = self.remove_fallback();
+            }
+            if self.fallback.presented.is_some() {
+                self.status =
+                    "Battery icon removal pending. Retrying Windows notification area.".into();
+            }
+        }
+
         pub fn hide(&mut self) {
+            if self.enabled {
+                self.fallback_retry_at = Instant::now();
+            }
             self.enabled = false;
             self.epoch = self.epoch.wrapping_add(1);
             self.observation = None;
             self.withdraw();
-            self.status = "Taskbar battery widget off.".into();
+            self.recovery.invalidate();
+            self.rechecking_after_delete = false;
+            self.clear_disabled_fallback();
+            if self.fallback.presented.is_none() {
+                self.status = "Taskbar battery widget off.".into();
+            }
         }
 
         pub fn taskbar_created(&mut self) {
             self.epoch = self.epoch.wrapping_add(1);
             self.observation = None;
             self.withdraw();
+            self.next_probe_at = Instant::now();
+            self.waiting_since = Instant::now();
+            self.recovery.invalidate();
             self.status = "Waiting for a safe taskbar slot.".into();
         }
 
@@ -448,7 +877,7 @@ mod native {
         // by guessed screen-edge geometry. No repeated SetWindowPos if stable.
         pub fn refresh_anchor(&mut self, enabled: bool) {
             if !enabled {
-                if self.enabled {
+                if self.enabled || self.fallback.presented.is_some() {
                     self.hide();
                 }
                 return;
@@ -457,6 +886,9 @@ mod native {
                 self.enabled = true;
                 self.epoch = self.epoch.wrapping_add(1);
                 self.status = "Waiting for a safe taskbar slot.".into();
+                self.waiting_since = Instant::now();
+                self.next_probe_at = Instant::now();
+                self.fallback_retry_at = Instant::now();
             }
             let (count, expired) = {
                 let reading = self.state.reading.borrow();
@@ -471,8 +903,10 @@ mod native {
                 )
             };
             if count == 0 {
-                self.withdraw();
-                self.status = strip_status(0, 0);
+                self.hide();
+                if self.fallback.presented.is_none() {
+                    self.status = strip_status(0, 0);
+                }
                 return;
             }
             if expired {
@@ -502,6 +936,7 @@ mod native {
                     Err(mpsc::TryRecvError::Empty) => None,
                 }
             };
+            let mut placement_failed = ended;
             if ended {
                 self.probe = None;
                 self.inflight = false;
@@ -513,16 +948,22 @@ mod native {
             {
                 match observation.anchor {
                     Ok((anchor, layout)) => {
+                        if self.fallback.presented.is_some() {
+                            self.recovery
+                                .observe(Some((anchor, layout)), observation.at);
+                        }
                         self.observation = Some((anchor, layout, observation.at));
                         self.status = strip_status(layout.visible, count);
                     }
                     Err(failure) => {
+                        placement_failed = true;
+                        self.recovery.invalidate();
                         self.observation = None;
                         self.status = failure.to_string();
                     }
                 }
             }
-            let valid = self.observation.as_ref().filter(|(a, _, at)| {
+            let valid = self.observation.filter(|(a, _, at)| {
                 at.elapsed() < ANCHOR_MAX_AGE && taskbar_anchor::anchor_still_safe(*a)
             });
             let place = valid.map(|(a, _, _)| {
@@ -535,7 +976,25 @@ mod native {
                     a.taskbar_hwnd,
                 )
             });
-            if let Some(place) = place.filter(|p| p.2 > 0 && p.3 > 0) {
+            if place.is_some()
+                && self.fallback.presented.is_some()
+                && self.recovery.may_switch(Instant::now())
+            {
+                // Removing a tray icon can itself move the caret/other
+                // controls. Never reuse the gap captured with the icon
+                // present: withdraw and request a fresh observation.
+                if self.remove_fallback() {
+                    self.taskbar_created();
+                    self.rechecking_after_delete = true;
+                    return;
+                }
+                // Failed deletion cannot authorize a second overlay, and
+                // do not keep retrying the delete every routine second.
+                self.recovery.backoff(Instant::now());
+            }
+            if let Some(place) =
+                place.filter(|p| p.2 > 0 && p.3 > 0 && self.fallback.presented.is_none())
+            {
                 let layout = valid.expect("verified placement").1;
                 let layout_changed = self.state.visible.get() != layout.visible
                     || self.state.show_more.get() != layout.show_more;
@@ -565,21 +1024,32 @@ mod native {
                         ) != 0
                         {
                             self.placed = Some(place);
+                            self.rechecking_after_delete = false;
                             InvalidateRect(self.state.button.get(), null(), 0);
                         } else {
+                            self.observation = None;
                             self.withdraw();
+                            placement_failed = true;
                             self.status = "Taskbar battery could not be placed.".into();
                         }
                     }
                 }
             } else {
-                if self.observation.is_some() {
+                if self.observation.is_some() && place.is_none() {
                     self.observation = None;
+                    placement_failed = true;
                     self.status = "Waiting for a fresh safe taskbar slot.".into();
                 }
                 self.withdraw();
             }
-            if !self.inflight {
+            if self.placed.is_none()
+                && (placement_failed
+                    || self.fallback.presented.is_some()
+                    || self.waiting_since.elapsed() >= ANCHOR_MAX_AGE)
+            {
+                self.show_fallback();
+            }
+            if !self.inflight && Instant::now() >= self.next_probe_at {
                 let options = strip_options(count, self.state.text_scale.get());
                 if let Some(probe) = &self.probe {
                     self.inflight = probe
@@ -589,6 +1059,9 @@ mod native {
                             options,
                         })
                         .is_ok();
+                    if self.inflight && self.fallback.presented.is_some() {
+                        self.next_probe_at = Instant::now() + FALLBACK_PROBE_INTERVAL;
+                    }
                 }
             }
         }
@@ -678,6 +1151,10 @@ mod native {
     impl Drop for TaskbarWidget {
         fn drop(&mut self) {
             self.hide();
+            // Best-effort final removal on normal shutdown, even if the
+            // retry interval has not elapsed.
+            let _ = self.remove_fallback();
+            self.release_fallback_icon();
             self.probe.take();
             unsafe {
                 if IsWindow(self.hwnd) != 0 {
@@ -688,7 +1165,7 @@ mod native {
     }
 
     fn px(dip: i32, dpi: u32) -> i32 {
-        ((i64::from(dip) * i64::from(dpi.max(96)) + 48) / 96) as i32
+        ((i64::from(dip) * i64::from(dpi.clamp(48, 768)) + 48) / 96) as i32
     }
     fn draw(state: &State, dc: HDC, bounds: RECT, pressed: bool) {
         let palette = theme::current();
@@ -760,7 +1237,7 @@ mod native {
             } else {
                 current_percent(entry.percent, reading.scanned.map(|t| t.elapsed()))
             };
-            let glyph_x = left + p(dt::RELATED);
+            let glyph_x = left + p(dt::MICRO);
             let glyph_y = card.top + (card.bottom - card.top - p(dt::PANEL_INSET)) / 2;
             draw_category(
                 dc,
@@ -771,62 +1248,10 @@ mod native {
                 surface,
                 palette.text,
             );
-            let icon_w = p(dt::SECTION_GAP);
-            let icon_h = p(dt::ROW_GAP);
-            let battery_left = glyph_x + p(dt::PANEL_INSET + dt::MICRO);
-            let top = card.top + (card.bottom - card.top - icon_h) / 2;
-            let battery = RECT {
-                left: battery_left,
-                top,
-                right: battery_left + icon_w,
-                bottom: top + icon_h,
-            };
-            rounded(dc, battery, p(dt::MICRO), surface, palette.text, stroke);
-            fill(
-                dc,
-                RECT {
-                    left: battery.right,
-                    top: top + p(dt::MICRO),
-                    right: battery.right + p(dt::FOCUS_BORDER),
-                    bottom: battery.bottom - p(dt::MICRO),
-                },
-                palette.text,
-            );
-            if let Some(n) = percent {
-                let inset = stroke * 2;
-                let w = ((icon_w - 2 * inset).max(0) * i32::from(n)) / 100;
-                if w > 0 {
-                    let meter = if n <= 20 {
-                        palette.danger
-                    } else {
-                        palette.accent_text
-                    };
-                    fill(
-                        dc,
-                        RECT {
-                            left: battery_left + inset,
-                            top: top + inset,
-                            right: battery_left + inset + w,
-                            bottom: top + icon_h - inset,
-                        },
-                        meter,
-                    );
-                }
-            } else {
-                line(
-                    dc,
-                    battery_left + p(dt::MICRO),
-                    battery.bottom - stroke * 2,
-                    battery.right - p(dt::MICRO),
-                    top + stroke * 2,
-                    palette.text,
-                    stroke,
-                );
-            }
             text(
                 dc,
                 RECT {
-                    left: battery.right + p(dt::RELATED),
+                    left: glyph_x + p(dt::PANEL_INSET + dt::MICRO),
                     right: right - p(dt::MICRO),
                     top: card.top,
                     bottom: card.bottom,
@@ -996,6 +1421,76 @@ mod native {
         }
     }
 
+    #[cfg(test)]
+    #[test]
+    fn native_disabled_icon_removal_stays_pending_until_explorer_restart() {
+        // Mock registration only. cfg(test) prevents every shell icon call.
+        let mut widget = TaskbarWidget::new(null_mut(), WM_APP + 0x71).unwrap();
+        widget.enabled = true;
+        widget.fallback.accepted(Some(FallbackPresentation {
+            level: Some(50),
+            tooltip: "50% mock".into(),
+        }));
+        widget.state.fallback_active.set(true);
+        widget.hide();
+        assert!(widget.cleanup_pending());
+        assert!(!widget.state.fallback_active.get());
+        let retry = widget.fallback_retry_at;
+        assert!(widget.availability().contains("removal pending"));
+        widget.refresh_anchor(false);
+        assert!(widget.cleanup_pending());
+        assert_eq!(widget.fallback_retry_at, retry);
+        assert!(widget.probe.is_none());
+        widget.explorer_restarted();
+        widget.refresh_anchor(false);
+        assert!(!widget.cleanup_pending());
+        assert!(widget.fallback.presented.is_none());
+        assert!(widget.probe.is_none());
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn native_fallback_glyph_and_tooltip_report_exact_estimated_and_expired_readings() {
+        let mut reading = Reading {
+            entries: vec![
+                WidgetEntry {
+                    name: "Mouse\0long long long name with 😀 emoji".into(),
+                    category: DeviceCategory::Mouse,
+                    percent: Some(50),
+                    estimated: true,
+                },
+                WidgetEntry {
+                    name: "Headset".into(),
+                    category: DeviceCategory::Headset,
+                    percent: Some(90),
+                    estimated: false,
+                },
+            ],
+            scanned: Some(Instant::now()),
+            source_deadline: None,
+            summary: String::new(),
+        };
+        let first = fallback_presentation(&reading);
+        assert_eq!(first.level, Some(50));
+        assert!(first.tooltip.contains("lowest ~50% estimated"));
+        assert!(first.tooltip.contains("Mouse"));
+        assert!(!first.tooltip.contains('\0'));
+        assert!(first.tooltip.encode_utf16().count() <= 127);
+        reading.entries.remove(0);
+        let exact = fallback_presentation(&reading);
+        assert_eq!(exact.level, Some(90));
+        assert!(exact.tooltip.contains("Headset") && exact.tooltip.contains("90%"));
+        reading.source_deadline = Some(Instant::now());
+        let expired = fallback_presentation(&reading);
+        assert_eq!(expired.level, None);
+        assert!(expired.tooltip.contains("unknown") && !expired.tooltip.contains("90"));
+        for level in [Some(0), Some(50), Some(100), None] {
+            let icon = fallback_icon(level);
+            assert!(!icon.is_null(), "native fallback icon allocation failed");
+            unsafe { DestroyIcon(icon) };
+        }
+    }
+
     // Measure the actual system message font on a memory DC only. At large
     // accessibility scale the anchor may be unavailable (correctly hidden),
     // but the rendered candidate must still accommodate all text if it fits.
@@ -1015,6 +1510,8 @@ mod native {
                     font: Cell::new(null_mut()),
                     visible: Cell::new(1),
                     show_more: Cell::new(false),
+                    fallback_active: Cell::new(false),
+                    fallback_v4: Cell::new(false),
                 };
                 state.font();
                 assert!(
@@ -1055,10 +1552,8 @@ mod native {
                         };
                         let slot = (card_width - more_width) / layout.visible as i32;
                         let content_width = slot
-                            - px(dt::RELATED, dpi)
+                            - px(dt::MICRO, dpi)
                             - px(dt::PANEL_INSET + dt::MICRO, dpi)
-                            - px(dt::SECTION_GAP, dpi)
-                            - px(dt::RELATED, dpi)
                             - px(dt::MICRO, dpi);
                         assert!(
                             percent.cx <= content_width && percent.cy <= card_height,
@@ -1114,6 +1609,22 @@ mod native {
                     }
                     if SetWindowSubclass(state.button.get(), Some(button_proc), 1, 0) == 0 {
                         return -1;
+                    }
+                    0
+                }
+                FALLBACK_MESSAGE => {
+                    if state.fallback_active.get() {
+                        let event = if state.fallback_v4.get() {
+                            lp as u32 & 0xffff
+                        } else {
+                            lp as u32
+                        };
+                        if event == NIN_SELECT
+                            || event == (NIN_SELECT | NINF_KEY)
+                            || (!state.fallback_v4.get() && event == WM_LBUTTONUP)
+                        {
+                            PostMessageW(state.owner, state.open_message, 0, 0);
+                        }
                     }
                     0
                 }
@@ -1215,13 +1726,87 @@ mod tests {
     }
 
     #[test]
+    fn fallback_registration_retries_fails_closed_and_restarts_after_explorer() {
+        let first = FallbackPresentation {
+            level: Some(56),
+            tooltip: "G903: ~56% estimated".into(),
+        };
+        let unknown = FallbackPresentation {
+            level: None,
+            tooltip: "G903: unknown".into(),
+        };
+        let mut lifecycle = FallbackLifecycle::default();
+        assert_eq!(lifecycle.action(None), FallbackAction::None);
+        assert_eq!(lifecycle.action(Some(&first)), FallbackAction::Add);
+        // Failed add is not a claimed registered icon; retry.
+        assert_eq!(lifecycle.action(Some(&first)), FallbackAction::Add);
+        lifecycle.accepted(Some(first.clone()));
+        assert_eq!(lifecycle.action(Some(&first)), FallbackAction::None);
+        assert_eq!(lifecycle.action(Some(&unknown)), FallbackAction::Modify);
+        // Failed modify remains pending. Successful unknown replacement
+        // does not keep the old level or cause repeat modify calls.
+        assert_eq!(lifecycle.action(Some(&unknown)), FallbackAction::Modify);
+        lifecycle.accepted(Some(unknown.clone()));
+        assert_eq!(lifecycle.action(Some(&unknown)), FallbackAction::None);
+        assert_eq!(lifecycle.action(None), FallbackAction::Delete);
+        // Failed delete retains registration and blocks overlay transition.
+        assert_eq!(lifecycle.action(None), FallbackAction::Delete);
+        lifecycle.accepted(None);
+        assert_eq!(lifecycle.action(None), FallbackAction::None);
+        lifecycle.accepted(Some(first.clone()));
+        lifecycle.restart();
+        assert_eq!(lifecycle.action(Some(&first)), FallbackAction::Add);
+        assert_eq!(lifecycle.action(None), FallbackAction::None);
+    }
+
+    #[test]
+    fn recovery_requires_distinct_matching_probes_and_backs_off_after_failed_recheck() {
+        let now = Instant::now();
+        let mut recovery = FallbackRecovery::new(now);
+        recovery.observe(Some(1), now);
+        recovery.observe(Some(1), now);
+        assert!(!recovery.may_switch(now));
+        recovery.observe(Some(1), now + FALLBACK_PROBE_INTERVAL);
+        assert!(recovery.may_switch(now + FALLBACK_PROBE_INTERVAL));
+        recovery.observe(Some(2), now + 2 * FALLBACK_PROBE_INTERVAL);
+        assert!(!recovery.may_switch(now + 2 * FALLBACK_PROBE_INTERVAL));
+        let failed = now + 3 * FALLBACK_PROBE_INTERVAL;
+        recovery.backoff(failed);
+        recovery.observe(Some(2), failed + FALLBACK_PROBE_INTERVAL);
+        recovery.observe(Some(2), failed + 2 * FALLBACK_PROBE_INTERVAL);
+        assert!(!recovery.may_switch(failed + 2 * FALLBACK_PROBE_INTERVAL));
+        recovery.observe(Some(2), failed + FALLBACK_RECOVERY_BACKOFF);
+        assert!(!recovery.may_switch(failed + FALLBACK_RECOVERY_BACKOFF));
+        recovery.observe(
+            Some(2),
+            failed + FALLBACK_RECOVERY_BACKOFF + FALLBACK_PROBE_INTERVAL,
+        );
+        assert!(recovery.may_switch(failed + FALLBACK_RECOVERY_BACKOFF + FALLBACK_PROBE_INTERVAL));
+        recovery.observe(
+            None,
+            failed + FALLBACK_RECOVERY_BACKOFF + 2 * FALLBACK_PROBE_INTERVAL,
+        );
+        assert!(
+            !recovery.may_switch(failed + FALLBACK_RECOVERY_BACKOFF + 2 * FALLBACK_PROBE_INTERVAL)
+        );
+    }
+
+    #[test]
+    fn fallback_tooltip_truncates_without_splitting_utf16_or_embedding_controls() {
+        assert_eq!(utf16_truncate("A\0B\nC", 30), "A B C");
+        assert_eq!(utf16_truncate("😀😀😀", 5), "😀😀…");
+        assert_eq!(utf16_truncate("a", 0), "");
+        assert_eq!(utf16_truncate("😀", 1), "…");
+    }
+
+    #[test]
     fn taskbar_widget_remains_on_shared_grid_at_text_scale() {
         assert_eq!(
             (
                 strip_options(1, 100)[0].width,
                 strip_options(1, 100)[0].height
             ),
-            (124, 32)
+            (88, 32)
         );
         for scale in [100, 125, 150, 175, 200, 225] {
             let layout = strip_options(1, scale)[0];
@@ -1229,6 +1814,6 @@ mod tests {
             assert!(w >= WIDTH_DIP && h >= HEIGHT_DIP && w % dt::UNIT == 0 && h % dt::UNIT == 0);
         }
         let layout = strip_options(1, 225)[0];
-        assert_eq!((layout.width, layout.height), (280, 72));
+        assert_eq!((layout.width, layout.height), (200, 72));
     }
 }

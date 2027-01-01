@@ -257,6 +257,55 @@ fn caret_identity(class: &str, id: &str, name: &str, button: bool, shell_process
     known_class || known_id || name.eq_ignore_ascii_case("Show hidden icons")
 }
 
+// Windows shell's overflow affordance can be exposed as a custom UIA
+// control rather than Button on a provider build. Accept only an interactive
+// custom control with BOTH exact shell identity tokens. A localized name
+// alone, a foreign process, or an arbitrary custom widget is not evidence.
+fn custom_caret_identity(class: &str, id: &str, focusable: bool, shell_process: bool) -> bool {
+    focusable
+        && shell_process
+        && ["ChevronIconView", "SystemTray.ChevronIconView"]
+            .iter()
+            .any(|c| class.eq_ignore_ascii_case(c))
+        && [
+            "ChevronIconView",
+            "SystemTrayOverflowButton",
+            "NotificationOverflowButton",
+            "SystemTrayIcon",
+        ]
+        .iter()
+        .any(|i| id.eq_ignore_ascii_case(i))
+}
+
+/// A caret with adjacent occupied tray controls may leave no free space at
+/// its exact left edge even though a corroborated enclosing notification
+/// region begins farther left. In that case try the verified region edge,
+/// never search arbitrary gaps elsewhere in the taskbar.
+fn layout_preferred_anchors(
+    taskbar: Rect,
+    monitor: Rect,
+    target: Rect,
+    region: Option<Rect>,
+    occupied: &[Rect],
+    sizes_px: &[(i32, i32)],
+    gap_px: i32,
+) -> Result<(Rect, usize), AnchorFailure> {
+    let first = layout_anchor_options(taskbar, monitor, target, occupied, sizes_px, gap_px);
+    if first != Err(AnchorFailure::NoAvailableGap) {
+        return first;
+    }
+    let Some(region) = region.filter(|region| {
+        region.left < target.left
+            && taskbar.contains(*region)
+            && region.contains(target)
+            && region.width() < taskbar.width() / 2
+            && occupied.iter().any(|r| region.contains(*r) && *r != target)
+    }) else {
+        return first;
+    };
+    layout_anchor_options(taskbar, monitor, region, occupied, sizes_px, gap_px)
+}
+
 /// Conservative structural identities observed in Windows 11 UIA trees.
 /// Require a matching shell process and actual cached children before
 /// treating one as a container rather than an interactive custom control.
@@ -570,7 +619,14 @@ mod native {
                     return Err(AnchorFailure::AccessibilityUnavailable);
                 }
                 let element = uia(elements.GetElement(i))?;
-                if uia(element.CachedIsOffscreen())?.as_bool() {
+                // Optional metadata may be unavailable on otherwise valid
+                // Windows 11 provider elements. Missing offscreen proof is
+                // treated conservatively as visible; missing bounds still
+                // invalidate the whole occupancy observation.
+                if element
+                    .CachedIsOffscreen()
+                    .is_ok_and(|hidden| hidden.as_bool())
+                {
                     continue;
                 }
                 let r = uia(element.CachedBoundingRectangle())?;
@@ -583,22 +639,37 @@ mod native {
                 if !bar.rect.intersects(rect) {
                     continue;
                 }
-                let role = uia(element.CachedControlType())?;
-                let class = uia(element.CachedClassName())?.to_string();
-                let id = uia(element.CachedAutomationId())?.to_string();
-                let name = uia(element.CachedName())?.to_string();
-                let pid = uia(element.CachedProcessId())?;
+                let role = element.CachedControlType().ok();
+                let class = element
+                    .CachedClassName()
+                    .map(|s| s.to_string())
+                    .unwrap_or_default();
+                let id = element
+                    .CachedAutomationId()
+                    .map(|s| s.to_string())
+                    .unwrap_or_default();
+                let name = element
+                    .CachedName()
+                    .map(|s| s.to_string())
+                    .unwrap_or_default();
+                let shell_process = element.CachedProcessId().ok() == Some(bar.pid as i32);
+                let focusable = element
+                    .CachedIsKeyboardFocusable()
+                    .ok()
+                    .map(|value| value.as_bool());
                 if caret_identity(
                     &class,
                     &id,
                     &name,
-                    role == UIA_ButtonControlTypeId,
-                    pid == bar.pid as i32,
-                ) {
+                    role == Some(UIA_ButtonControlTypeId),
+                    shell_process,
+                ) || (role == Some(UIA_CustomControlTypeId)
+                    && custom_caret_identity(&class, &id, focusable == Some(true), shell_process))
+                {
                     carets.push(rect);
                 }
-                let focusable = uia(element.CachedIsKeyboardFocusable())?.as_bool();
-                let shell_process = pid == bar.pid as i32;
+                // Missing focus metadata cannot prove noninteractive space.
+                let focusable = focusable.unwrap_or(true);
                 let known_group = structural_identity(&class, &id);
                 let grouping = known_group
                     || [
@@ -611,7 +682,8 @@ mod native {
                         UIA_TabControlTypeId,
                         UIA_MenuControlTypeId,
                     ]
-                    .contains(&role);
+                    .iter()
+                    .any(|value| role == Some(*value));
                 let child_evidence = if !focusable && shell_process && grouping {
                     // Cached children, not another remote provider query.
                     element.GetCachedChildren().ok().is_some_and(|children| {
@@ -746,10 +818,11 @@ mod native {
             .iter()
             .map(|&(w, h)| (dpi_px(w, bar.dpi), dpi_px(h, bar.dpi)))
             .collect();
-        let (rect, index) = layout_anchor_options(
+        let (rect, index) = layout_preferred_anchors(
             bar.rect,
             bar.monitor,
             target,
+            fallback,
             &occupied,
             &sizes_px,
             dpi_px(design_tokens::MICRO, bar.dpi),
@@ -920,6 +993,74 @@ mod tests {
             layout_anchor_options(BAR, MON, caret, &occupied, &[(240, 32), (120, 32)], 4),
             Err(AnchorFailure::NoAvailableGap)
         );
+    }
+
+    #[test]
+    fn caret_can_use_corroborated_enclosing_region_when_adjacent_icons_fill_its_gap() {
+        let caret = r(1590, 1038, 1630, 1074);
+        let region = r(1500, 1032, 1910, 1080);
+        let sibling = r(1530, 1038, 1588, 1074);
+        let occupied = [
+            r(800, 1034, 1400, 1078),
+            sibling,
+            caret,
+            r(1640, 1034, 1900, 1078),
+        ];
+        assert_eq!(
+            layout_preferred_anchors(BAR, MON, caret, Some(region), &occupied, &[(84, 32)], 4),
+            Ok((r(1412, 1040, 1496, 1072), 0))
+        );
+        for invalid in [None, Some(r(1490, 1032, 1550, 1080)), Some(BAR)] {
+            assert_eq!(
+                layout_preferred_anchors(BAR, MON, caret, invalid, &occupied, &[(84, 32)], 4),
+                Err(AnchorFailure::NoAvailableGap)
+            );
+        }
+        let blocked = [
+            occupied[0],
+            occupied[1],
+            occupied[2],
+            occupied[3],
+            r(1450, 1034, 1480, 1078),
+        ];
+        assert_eq!(
+            layout_preferred_anchors(BAR, MON, caret, Some(region), &blocked, &[(84, 32)], 4),
+            Err(AnchorFailure::NoAvailableGap)
+        );
+    }
+
+    #[test]
+    fn custom_caret_requires_two_exact_independent_identity_fields_and_interactive_shell_role() {
+        assert!(custom_caret_identity(
+            "SystemTray.ChevronIconView",
+            "SystemTrayIcon",
+            true,
+            true
+        ));
+        assert!(!custom_caret_identity(
+            "SystemTray.ChevronIconView",
+            "SystemTrayIcon",
+            false,
+            true
+        ));
+        assert!(!custom_caret_identity(
+            "SystemTray.ChevronIconView",
+            "SystemTrayIcon",
+            true,
+            false
+        ));
+        assert!(!custom_caret_identity(
+            "SystemTray.ChevronIconView",
+            "Other",
+            true,
+            true
+        ));
+        assert!(!custom_caret_identity(
+            "Other",
+            "SystemTrayIcon",
+            true,
+            true
+        ));
     }
 
     #[test]

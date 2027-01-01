@@ -78,7 +78,7 @@ jobs:
           retention-days: 14
 
   publish-peripheral-beta:
-    name: Publish the reviewed v0.1.7 beta
+    name: Publish the reviewed v0.1.8 beta
     needs: [checks-linux, checks-windows]
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
@@ -86,11 +86,11 @@ jobs:
     permissions:
       contents: write
     concurrency:
-      group: dashboard-release-v0.1.7-beta.1
+      group: dashboard-release-v0.1.8-beta.1
       cancel-in-progress: false
     env:
       # Intentional one-shot release. Updating this tag is a separate release decision.
-      BETA_TAG: v0.1.7-beta.1
+      BETA_TAG: v0.1.8-beta.1
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -137,5 +137,5 @@ jobs:
 
           gh release create "$BETA_TAG" "$zip" "$zip.sha256" \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" "${verify[@]}" \
-            --title "Kaiju's Dashboard — Display connections and startup (Windows)" --prerelease --latest=false \
-            --notes "Portable v0.1.7 beta for 64-bit Windows 10/11. Includes the third reliability audit, direct Make primary on the display map, per-display Extend, Duplicate from a compatible selected monitor, and Pause, plus PC only, External only and Extend all. Display changes use a temporary 15-second Keep/Revert preview and reject unsupported or unsafe changes. Removed the Windows system Audio page; DDC monitor speaker gain and headset battery readings remain. Right-click the tray icon to opt into Launch at startup (off by default, starts hidden). Retains linked brightness, modes, layouts, hotkeys, presets and taskbar battery picks; Logitech G903/G903 HERO voltage estimates still depend on compatible hardware and firmware. Quit the old tray instance, extract this ZIP and open kaijus-dashboard.exe. Unsigned beta with SHA-256 checksum. Native tests use mock hardware; actual display-driver compatibility, physical G903 readings, Explorer positioning, DDC/CI and Windows sign-in behavior require live testing."
+            --title "Kaiju's Dashboard — Compact battery and smooth window refresh (Windows)" --prerelease --latest=false \
+            --notes "Portable v0.1.8 beta for 64-bit Windows 10/11. The taskbar battery strip is 29% narrower, with category icons and percentage text, and improves verified gap selection. When a safe adjacent gap cannot be established, a normal Windows battery notification icon provides selected-device readings on hover and opens Devices on click. Windows controls its visibility and position; if initially in overflow, move it into the visible notification area. The dashboard refreshes the current page once after a window move, resize, snap or restore settles, protecting staged edits and pending display changes. Preserves the v0.1.7 display topology and primary monitor controls, timed Keep/Revert, optional startup, monitor controls, and selected peripheral battery preferences. Quit the old tray instance, extract this ZIP and open kaijus-dashboard.exe. Unsigned beta with SHA-256 checksum. Automated native tests use mock hardware; actual taskbar placement, G903 reports and monitor-driver compatibility require live testing."

@@ -169,6 +169,15 @@ impl Fixture {
                     return;
                 }
                 assert_ne!(msg.message, WM_QUIT, "unexpected dashboard shutdown");
+                // Geometry-only regression cases deliberately resize hundreds
+                // of times. Test the settle timer explicitly below, with a
+                // deterministic monotonic deadline rather than CI run speed.
+                if msg.hwnd == self.hwnd
+                    && msg.message == WM_TIMER
+                    && msg.wParam == WINDOW_SETTLE_TIMER
+                {
+                    continue;
+                }
                 if IsDialogMessageW(self.hwnd, &msg) == 0 {
                     TranslateMessage(&msg);
                     DispatchMessageW(&msg);
@@ -1138,6 +1147,7 @@ fn native_dashboard_scroll_tabs_focus_and_mock_controls() {
     verify_status_footer_overflow(&f);
     verify_adaptive_design(&f);
     verify_live_resize(&f);
+    verify_window_settle_refresh(&f);
     verify_mock_taskbar_widget(&f);
     verify_multi_widget_preview(&f);
     capture_design_previews(&f);
@@ -4680,6 +4690,275 @@ fn verify_live_resize(f: &Fixture) {
     );
     eprintln!(
         "Native live resize regression: {cases} alternating page/DPI/size transitions, {controls} geometric checks; focus and scroll preserved"
+    );
+}
+
+// Run the real window procedure and native SetWindowPos, with a deterministic
+// monotonic settle deadline rather than sleeping or moving the user's pointer.
+fn verify_window_settle_refresh(f: &Fixture) {
+    use std::time::{Duration, Instant};
+    fn force_due(f: &Fixture) {
+        {
+            let mut d = f.dashboard_mut();
+            assert!(
+                d.window_refresh_due.is_some(),
+                "window settle wasn't scheduled"
+            );
+            d.window_refresh_due = Some((
+                Instant::now() - Duration::from_millis(1),
+                Instant::now() + Duration::from_secs(10),
+            ));
+        }
+        unsafe {
+            SendMessageW(f.hwnd, WM_TIMER, WINDOW_SETTLE_TIMER, 0);
+        }
+        f.pump();
+    }
+    fn complete_refresh(f: &Fixture, monitors: &[Monitor]) {
+        f.events([
+            Event::Topology(Ok(independent_mock_topology(monitors))),
+            Event::DisplayMap(Ok(tiles(monitors))),
+            Event::Monitors(monitors.to_vec()),
+        ]);
+        assert!(!f.dashboard().refreshing);
+    }
+    fn refresh_count(f: &Fixture) -> usize {
+        let commands = f.drain_commands();
+        assert!(
+            commands.iter().all(|c| matches!(
+                c,
+                Command::Refresh | Command::ReadPeripherals { .. } | Command::CancelPeripherals
+            )),
+            "unexpected hardware operation from window settle"
+        );
+        commands
+            .iter()
+            .filter(|c| matches!(c, Command::Refresh))
+            .count()
+    }
+
+    f.tab(Page::Monitors);
+    let monitors: Vec<_> = f
+        .dashboard()
+        .cards
+        .iter()
+        .map(|c| c.monitor.clone())
+        .collect();
+    let refresh = f.dashboard().refresh;
+    f.click(refresh);
+    f.drain_commands();
+    complete_refresh(f, &monitors);
+    f.resize_client(760, 560);
+    {
+        let mut d = f.dashboard_mut();
+        d.cancel_window_refresh();
+        d.window_geometry = d.read_window_geometry();
+    }
+    let track = f.dashboard().cards[0].sliders[0].track;
+    unsafe {
+        SetActiveWindow(f.hwnd);
+        SetFocus(track);
+        SendMessageW(f.hwnd, WM_ENTERSIZEMOVE, 0, 0);
+    }
+    f.pump();
+    f.drain_commands();
+    for size in [(780, 570), (820, 600), (810, 590)] {
+        f.resize_client(size.0, size.1);
+        unsafe {
+            SendMessageW(f.hwnd, WM_TIMER, WINDOW_SETTLE_TIMER, 0);
+        }
+        assert!(f.dashboard().window_refresh_due.is_none());
+        assert_eq!(refresh_count(f), 0, "live dragging submitted a refresh");
+        assert_eq!(unsafe { GetFocus() }, track, "live dragging lost focus");
+    }
+    unsafe {
+        SendMessageW(f.hwnd, WM_EXITSIZEMOVE, 0, 0);
+    }
+    {
+        let mut d = f.dashboard_mut();
+        assert!(d.window_refresh_due.is_some());
+        d.window_refresh_due.as_mut().unwrap().0 = Instant::now() + Duration::from_secs(2);
+    }
+    unsafe {
+        SendMessageW(f.hwnd, WM_TIMER, WINDOW_SETTLE_TIMER, 0);
+    }
+    assert_eq!(
+        refresh_count(f),
+        0,
+        "stale queued timer fired before settlement"
+    );
+    force_due(f);
+    assert_eq!(refresh_count(f), 1);
+    assert!(f.dashboard().refreshing);
+    unsafe {
+        SendMessageW(f.hwnd, WM_TIMER, WINDOW_SETTLE_TIMER, 0);
+    }
+    assert_eq!(
+        refresh_count(f),
+        0,
+        "settled drag submitted duplicate refresh"
+    );
+    complete_refresh(f, &monitors);
+    assert_eq!(
+        unsafe { GetFocus() },
+        track,
+        "settled read lost prior keyboard focus"
+    );
+
+    // A no-op titlebar enter/exit isn't a completed move.
+    unsafe {
+        SendMessageW(f.hwnd, WM_ENTERSIZEMOVE, 0, 0);
+        SendMessageW(f.hwnd, WM_EXITSIZEMOVE, 0, 0);
+        SendMessageW(f.hwnd, WM_TIMER, WINDOW_SETTLE_TIMER, 0);
+    }
+    assert_eq!(refresh_count(f), 0);
+    assert!(f.dashboard().window_refresh_due.is_none());
+
+    // Keyboard snap / maximize / programmatic resizing doesn't necessarily
+    // emit EXITSIZEMOVE. Multiple native geometry notifications still coalesce.
+    f.resize_client(840, 610);
+    f.resize_client(860, 620);
+    force_due(f);
+    assert_eq!(refresh_count(f), 1);
+    complete_refresh(f, &monitors);
+    // Moving (not resizing) alone is detected by WM_MOVE.
+    let rect = screen_rect(f.hwnd);
+    unsafe {
+        assert_ne!(
+            SetWindowPos(
+                f.hwnd,
+                null_mut(),
+                rect.left + 8,
+                rect.top + 8,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
+            ),
+            0
+        );
+    }
+    f.pump();
+    force_due(f);
+    assert_eq!(refresh_count(f), 1);
+    complete_refresh(f, &monitors);
+
+    // Pending slider request: defer without losing or repeating that write.
+    let (id, setting, request, percent) = {
+        let mut d = f.dashboard_mut();
+        let card = &mut d.cards[0];
+        let slider = &mut card.sliders[0];
+        slider.pending = Some((12345, slider.confirmed));
+        (
+            card.monitor.id.clone(),
+            slider.setting,
+            12345,
+            slider.confirmed,
+        )
+    };
+    f.resize_client(850, 600);
+    force_due(f);
+    assert_eq!(refresh_count(f), 0);
+    assert_eq!(
+        f.dashboard().cards[0].sliders[0].pending,
+        Some((request, percent))
+    );
+    f.event(Event::SetResult {
+        id,
+        setting,
+        percent,
+        request,
+        result: Ok(percent),
+    });
+    force_due(f);
+    assert_eq!(refresh_count(f), 1);
+    complete_refresh(f, &monitors);
+
+    // A temporarily busy preview must not get touched; existing preview
+    // confirmation/rollback remains authoritative.
+    {
+        let mut d = f.dashboard_mut();
+        d.layout_state = LayoutState::Applying;
+    }
+    f.resize_client(820, 580);
+    force_due(f);
+    assert_eq!(refresh_count(f), 0);
+    assert!(f.dashboard().layout_state == LayoutState::Applying);
+    {
+        let mut d = f.dashboard_mut();
+        d.layout_state = LayoutState::Idle;
+        d.update_arrangement();
+    }
+    force_due(f);
+    assert_eq!(refresh_count(f), 1);
+    complete_refresh(f, &monitors);
+
+    // A staged topology choice must survive moving the window. A real
+    // selection is cleared only by an explicit refresh or by the user.
+    f.tab(Page::Displays);
+    let mode = f.dashboard().advanced.topology_mode;
+    f.choose(mode, 1);
+    f.resize_client(830, 590);
+    force_due(f);
+    assert_eq!(refresh_count(f), 0);
+    assert_eq!(combo_index(mode), Some(1));
+    unsafe {
+        SendMessageW(mode, CB_SETCURSEL, usize::MAX, 0);
+    }
+    force_due(f);
+    assert_eq!(refresh_count(f), 1);
+    complete_refresh(f, &monitors);
+
+    // Minimize/restore does not read while iconic; restoring settles once.
+    f.resize_client(815, 570);
+    unsafe {
+        ShowWindow(f.hwnd, SW_MINIMIZE);
+        SendMessageW(f.hwnd, WM_TIMER, WINDOW_SETTLE_TIMER, 0);
+    }
+    f.pump();
+    assert_eq!(refresh_count(f), 0);
+    assert!(f.dashboard().window_refresh_due.is_none());
+    unsafe {
+        ShowWindow(f.hwnd, SW_RESTORE);
+    }
+    f.pump();
+    force_due(f);
+    assert_eq!(refresh_count(f), 1);
+    complete_refresh(f, &monitors);
+
+    // Hidden/minimized pending timer must not read monitors or peripherals.
+    f.resize_client(800, 560);
+    assert!(f.dashboard().window_refresh_due.is_some());
+    unsafe {
+        SendMessageW(f.hwnd, WM_CLOSE, 0, 0);
+        SendMessageW(f.hwnd, WM_TIMER, WINDOW_SETTLE_TIMER, 0);
+    }
+    assert_eq!(refresh_count(f), 0);
+    assert!(f.dashboard().window_refresh_due.is_none());
+    unsafe {
+        ShowWindow(f.hwnd, SW_SHOWNORMAL);
+    }
+    f.pump();
+    f.tab(Page::Devices);
+    publish_mock_peripherals(f);
+    f.drain_commands();
+    f.resize_client(780, 540);
+    force_due(f);
+    let commands = f.drain_commands();
+    assert_eq!(
+        commands
+            .iter()
+            .filter(|c| matches!(c, Command::ReadPeripherals { .. }))
+            .count(),
+        1
+    );
+    assert!(!commands.iter().any(|c| matches!(c, Command::Refresh)));
+    // Consume the mocked scan so later device/widget tests begin normally.
+    publish_mock_peripherals(f);
+    f.drain_commands();
+    f.tab(Page::Displays);
+    f.dashboard_mut().cancel_window_refresh();
+    eprintln!(
+        "Native window settle regression: drag, move, resize, stale timer, focus, pending write, preview, hidden window, Devices read"
     );
 }
 
