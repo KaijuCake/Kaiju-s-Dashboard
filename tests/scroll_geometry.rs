@@ -211,3 +211,26 @@ fn stress_rapid_wheel_resize_and_focus_preserve_scroll_invariants() {
         }
     }
 }
+
+#[test]
+fn reflow_retains_visible_keyboard_focus_not_manual_scroll() {
+    let m = ScrollMetrics::new(1200, 180);
+    // Previously revealed focus is retained through breakpoint changes.
+    assert!(m.focus_is_revealed(0, 60));
+    assert!(m.focus_is_revealed(90, 180));
+    // If a user scrolled elsewhere, or clipped an ordinary control while
+    // reading a neighboring card, reflow must not pull them back to focus.
+    assert!(!m.focus_is_revealed(-1, 59));
+    assert!(!m.focus_is_revealed(150, 181));
+    assert!(!m.focus_is_revealed(-60, 0));
+    assert!(!m.focus_is_revealed(180, 220));
+    // Oversized native widgets cannot fit fully. Any intersection is enough
+    // to retain them, but an offscreen oversized widget must remain hidden.
+    assert!(m.focus_is_revealed(-60, 140));
+    assert!(m.focus_is_revealed(20, 380));
+    assert!(!m.focus_is_revealed(-400, 0));
+    assert!(!m.focus_is_revealed(180, 500));
+    assert!(!m.focus_is_revealed(40, 40));
+    assert!(!ScrollMetrics::new(1200, 0).focus_is_revealed(-1, 1));
+    assert!(m.focus_is_revealed(i32::MIN, i32::MAX));
+}

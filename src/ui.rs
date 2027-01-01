@@ -48,6 +48,12 @@ use crate::worker::Worker;
 mod scroll_geometry;
 use scroll_geometry::{ScrollMetrics, WheelAccumulator, dip_to_px, rescale_offset};
 
+#[cfg(test)]
+thread_local! {
+    // Native regression instrumentation only; never present in the app.
+    static CONTENT_PLAN_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 const TITLE: PCWSTR = w!("Kaiju's Dashboard");
 pub const WINDOW_CLASS: PCWSTR = w!("KaijusDashboardWindow");
 pub const SHOW_DASHBOARD: u32 = WM_APP + 3;
@@ -62,6 +68,7 @@ const AUDIO_TIMER: usize = 3;
 const WORKER_RETRY_TIMER: usize = 4;
 const PERIPHERALS_TIMER: usize = 5;
 const WIDGET_TIMER: usize = 6;
+const PERIPHERAL_FRESHNESS_TIMER: usize = 7;
 const WIDGET_POLL_MS: u32 = 1_000;
 const PERIPHERALS_POLL_MS: u32 = 90_000;
 const PERIPHERAL_SOURCE_NOTE: &str = "Uses Windows and supported Logitech battery reports, or a recent local BatteryHub snapshot if BatteryHub is already running. Some devices do not report a level.";
@@ -2042,7 +2049,8 @@ impl Dashboard {
                     id,
                     control,
                     result,
-                } => self.ddc_changed(id, control, result),
+                    readback,
+                } => self.ddc_changed(id, control, result, readback),
                 Event::Notice(result) => {
                     self.advanced.profiles_busy = false;
                     self.set_status(&result.unwrap_or_else(|e| e));
@@ -2305,6 +2313,10 @@ impl Dashboard {
     }
 
     fn reflow(&mut self) {
+        // Preserve a keyboard target that was already visible before its
+        // responsive row moves. Do not snap back to a focused control the
+        // user intentionally scrolled past.
+        let retain_focus = self.revealed_content_focus();
         let mut r = RECT::default();
         unsafe {
             GetClientRect(self.hwnd, &mut r);
@@ -2488,6 +2500,11 @@ impl Dashboard {
         );
         layout.apply();
         self.layout_view();
+        if let Some(focus) = retain_focus
+            && unsafe { GetFocus() } == focus
+        {
+            self.reveal_focus(focus);
+        }
     }
 
     fn layout_view(&mut self) {
@@ -2495,10 +2512,13 @@ impl Dashboard {
         unsafe {
             GetClientRect(self.view, &mut viewport);
         }
-        // Keep the native scrollbar gutter reserved even when the page fits.
-        // Measure again after setting the range so layout cannot oscillate
-        // between two widths near an adaptive breakpoint.
-        let full_height = self.content_plan(viewport.right, viewport.bottom, true).1;
+        // The permanent native scrollbar reserves the gutter even when
+        // the page fits. Build the actual layout once and reuse it unless
+        // SetScrollInfo unexpectedly changes the native client geometry.
+        // Previously every resize measured every caption and row twice.
+        let original = (viewport.right, viewport.bottom);
+        let (mut layout, mut full_height) =
+            self.content_plan(viewport.right, viewport.bottom, false);
         self.last_thumb = None;
         self.scroll_metrics = ScrollMetrics::new(full_height, viewport.bottom);
         self.scroll = self.scroll_metrics.clamp(self.scroll);
@@ -2515,14 +2535,16 @@ impl Dashboard {
             SetScrollInfo(self.view, SB_VERT, &info, 1);
             GetClientRect(self.view, &mut viewport);
         }
-        let (layout, full_height) = self.content_plan(viewport.right, viewport.bottom, false);
-        self.scroll_metrics = ScrollMetrics::new(full_height, viewport.bottom);
-        self.scroll = self.scroll_metrics.clamp(self.scroll);
-        info.nMax = self.scroll_metrics.range_max;
-        info.nPage = self.scroll_metrics.page;
-        info.nPos = self.scroll;
-        unsafe {
-            SetScrollInfo(self.view, SB_VERT, &info, 1);
+        if (viewport.right, viewport.bottom) != original {
+            (layout, full_height) = self.content_plan(viewport.right, viewport.bottom, false);
+            self.scroll_metrics = ScrollMetrics::new(full_height, viewport.bottom);
+            self.scroll = self.scroll_metrics.clamp(self.scroll);
+            info.nMax = self.scroll_metrics.range_max;
+            info.nPage = self.scroll_metrics.page;
+            info.nPos = self.scroll;
+            unsafe {
+                SetScrollInfo(self.view, SB_VERT, &info, 1);
+            }
         }
         self.close_dropdowns();
         let mut canvas = PositionBatch::new(self.view);
@@ -2544,6 +2566,8 @@ impl Dashboard {
         viewport_height: i32,
         measure: bool,
     ) -> (PositionBatch, i32) {
+        #[cfg(test)]
+        CONTENT_PLAN_CALLS.with(|calls| calls.set(calls.get() + 1));
         // Width is bounded so monitor sliders don't become comically long
         // on a large desktop; at compact widths everything remains reachable.
         let shell = Grid::content_width(
@@ -3937,6 +3961,7 @@ impl Dashboard {
 
     fn peripheral_reading_fresh(&self) -> bool {
         matches!(self.devices.snapshot.state, ScanState::Ready)
+            && self.devices.snapshot.source_fresh_at(Instant::now())
             && self
                 .devices
                 .checked_at
@@ -4172,6 +4197,10 @@ impl Dashboard {
             self.devices.polling = true;
             unsafe {
                 SetTimer(self.hwnd, PERIPHERALS_TIMER, PERIPHERALS_POLL_MS, None);
+                // Poll cadence starts before a potentially slow device result.
+                // Expire readbacks independently, including Devices-only use
+                // when the taskbar widget's freshness timer is not running.
+                SetTimer(self.hwnd, PERIPHERAL_FRESHNESS_TIMER, WIDGET_POLL_MS, None);
             }
             if self.advanced.page == Page::Devices && self.devices.dirty {
                 self.rebuild_peripheral_cards();
@@ -4183,6 +4212,7 @@ impl Dashboard {
                 self.devices.polling = false;
                 unsafe {
                     KillTimer(self.hwnd, PERIPHERALS_TIMER);
+                    KillTimer(self.hwnd, PERIPHERAL_FRESHNESS_TIMER);
                 }
                 // A stopped session cannot establish current readings on reopen.
                 // Discard suspended data (distinct from a failed active scan).
@@ -4358,10 +4388,10 @@ impl Dashboard {
             Ok(snapshot) => snapshot,
             Err(e) => PeripheralSnapshot::failed(Some(&self.devices.snapshot), e),
         };
-        if self.devices.snapshot != snapshot {
-            self.devices.snapshot = snapshot;
-            self.devices.dirty = true;
-        }
+        // A renewed source deadline must be stored, but identical visible
+        // content should keep its native card handles and keyboard focus.
+        self.devices.dirty |= !self.devices.snapshot.same_content(&snapshot);
+        self.devices.snapshot = snapshot;
         self.devices.dirty |= self.devices.rendered_fresh != self.peripheral_reading_fresh();
         self.update_peripheral_text();
         self.update_taskbar_widget();
@@ -4681,8 +4711,68 @@ impl Dashboard {
         id: String,
         control: DdcControl,
         result: Result<crate::ddc_controls::Change, String>,
+        readback: Option<Result<Monitor, String>>,
     ) {
         self.advanced.ddc_busy = false;
+        let mut note = result.map(|c| c.message).unwrap_or_else(|e| e);
+        if control == DdcControl::ColorPreset
+            && let Some(readback) = readback
+        {
+            match readback {
+                Ok(updated) if !self.display_dirty => {
+                    // A targeted read is not a new topology snapshot.
+                    // Preserve other monitor cards and apply it only to the
+                    // same exact physical/logical identity and metadata.
+                    let mut monitors: Vec<_> = self
+                        .cards
+                        .iter()
+                        .map(|card| {
+                            // The inventory metadata may predate a confirmed
+                            // slider write; copy current confirmed values for
+                            // unrelated controls, never overwrite them with
+                            // the last inventory's cached percentages.
+                            let mut monitor = card.monitor.clone();
+                            for slider in &card.sliders {
+                                match slider.setting {
+                                    Setting::Brightness => {
+                                        monitor.brightness = Some(slider.confirmed)
+                                    }
+                                    Setting::Volume => monitor.volume = Some(slider.confirmed),
+                                    Setting::Contrast => monitor.contrast = Some(slider.confirmed),
+                                }
+                            }
+                            monitor
+                        })
+                        .collect();
+                    if let Some(previous) = monitors.iter_mut().find(|m| {
+                        m.id == id
+                            && m.id == updated.id
+                            && m.device_name == updated.device_name
+                            && m.connection == updated.connection
+                            && m.name == updated.name
+                            && m.primary == updated.primary
+                    }) {
+                        *previous = updated;
+                        // Reuses HWNDs if capabilities were preserved;
+                        // removes/rebuilds unavailable controls otherwise.
+                        self.update_monitors(monitors);
+                    } else {
+                        self.display_dirty = true;
+                        self.map_fresh = false;
+                        note.push_str(" Display configuration changed; refreshing.");
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    // Do not leave previous values editable when the target
+                    // could no longer be identified / queried. A normal
+                    // deferred refresh will reconcile the topology.
+                    self.display_dirty = true;
+                    self.map_fresh = false;
+                    note.push_str(&format!(" Monitor values could not be refreshed: {error}"));
+                }
+            }
+        }
         if control == DdcControl::InputSource {
             self.suppress_auto_refresh = true;
             self.display_dirty = true;
@@ -4699,10 +4789,7 @@ impl Dashboard {
             self.advanced.ddc = None;
             reset_combo(self.advanced.ddc_input, &[], None);
             reset_combo(self.advanced.ddc_color, &[], None);
-            set_text(
-                self.advanced.ddc_note,
-                &result.map(|c| c.message).unwrap_or_else(|e| e),
-            );
+            set_text(self.advanced.ddc_note, &note);
         }
         self.update_arrangement();
         self.schedule_display_refresh();
@@ -4786,16 +4873,7 @@ impl Dashboard {
                 if list_changed {
                     self.annotate_audio_device();
                 }
-                set_text(
-                    self.advanced.audio_note,
-                    if self.advanced.endpoints.is_empty() {
-                        "No sound outputs found. Connect a device, then refresh."
-                    } else if combo_index(self.advanced.audio_device).is_none() {
-                        "Output disconnected. Choose another device before adjusting volume."
-                    } else {
-                        "Windows volume is separate from monitor speaker level. Default output is unchanged."
-                    },
-                );
+                self.show_audio_context_note();
                 self.show_audio_state();
             }
             Err(e) => {
@@ -4807,11 +4885,26 @@ impl Dashboard {
                     SendMessageW(self.advanced.audio_track, WM_CANCELMODE, 0, 0);
                 }
                 reset_combo(self.advanced.audio_device, &[], None);
+                self.annotate_audio_device();
                 set_text(self.advanced.audio_note, &e);
                 self.show_audio_state();
             }
         }
         self.update_advanced_controls();
+    }
+    fn show_audio_context_note(&self) {
+        let a = &self.advanced;
+        let selected = combo_index(a.audio_device).and_then(|i| a.endpoints.get(i));
+        let note = if a.endpoints.is_empty() {
+            "No sound outputs found. Connect a device, then refresh."
+        } else if selected.is_none() {
+            "Output disconnected. Choose another device before adjusting volume."
+        } else if a.audio_pending.is_some() || a.mute_pending.is_some() {
+            "Applying audio changes…"
+        } else {
+            "Windows volume is separate from monitor speaker level. Default output is unchanged."
+        };
+        set_text(a.audio_note, note);
     }
     fn annotate_audio_device(&self) {
         let name = combo_index(self.advanced.audio_device)
@@ -4876,6 +4969,7 @@ impl Dashboard {
             percent: value,
             request,
         });
+        self.show_audio_context_note();
         self.update_advanced_controls();
     }
     fn audio_volume_result(
@@ -4899,6 +4993,11 @@ impl Dashboard {
             self.advanced.audio_pending = None;
             if let Err(e) = result {
                 set_text(self.advanced.audio_note, &e);
+            } else if read_control_caption(self.advanced.audio_note) == "Applying audio changes…"
+            {
+                // A successful confirmation clears this operation's pending
+                // state, but must not erase an independent write/scan error.
+                self.show_audio_context_note();
             }
             self.show_audio_state();
         }
@@ -4919,6 +5018,11 @@ impl Dashboard {
             self.advanced.mute_pending = None;
             if let Err(e) = result {
                 set_text(self.advanced.audio_note, &e);
+            } else if read_control_caption(self.advanced.audio_note) == "Applying audio changes…"
+            {
+                // A successful confirmation clears this operation's pending
+                // state, but must not erase an independent write/scan error.
+                self.show_audio_context_note();
             }
             self.show_audio_state();
         }
@@ -4993,17 +5097,18 @@ impl Dashboard {
             }
         }
     }
-    fn hotkey(&mut self, wparam: WPARAM) {
+    fn hotkey(&mut self, wparam: WPARAM, lparam: LPARAM) {
         let Some(action) = self
             .advanced
             .hotkeys
             .as_ref()
-            .and_then(|h| h.action(wparam))
+            .and_then(|h| h.action(wparam, lparam))
         else {
             return;
         };
         if self.layout_state != LayoutState::Idle
             || self.refreshing
+            || self.advanced.profiles_busy
             || self.advanced.preset_busy
             || self.advanced.ddc_busy
         {
@@ -5062,6 +5167,7 @@ impl Dashboard {
                 }
                 AUDIO_DEVICE => {
                     self.advanced.audio_needs_selection = false;
+                    self.show_audio_context_note();
                     self.show_audio_state();
                     self.annotate_audio_device();
                 }
@@ -5327,6 +5433,7 @@ impl Dashboard {
                     let muted = !endpoint.muted;
                     self.advanced.mute_pending = Some((id.clone(), muted));
                     self.worker.submit(Command::SetAudioMute { id, muted });
+                    self.show_audio_context_note();
                     self.show_audio_state();
                 }
             }
@@ -5615,6 +5722,30 @@ impl Dashboard {
         self.scroll_to(next);
     }
 
+    fn revealed_content_focus(&self) -> Option<HWND> {
+        if self.scrolling_blocked() {
+            return None;
+        }
+        unsafe {
+            let focus = GetFocus();
+            if focus.is_null()
+                || IsChild(self.content, focus) == 0
+                || IsWindowVisible(focus) == 0
+                || IsWindowEnabled(focus) == 0
+            {
+                return None;
+            }
+            let mut child = RECT::default();
+            if GetWindowRect(focus, &mut child) == 0 {
+                return None;
+            }
+            MapWindowPoints(null_mut(), self.view, (&mut child as *mut RECT).cast(), 2);
+            self.scroll_metrics
+                .focus_is_revealed(child.top, child.bottom)
+                .then_some(focus)
+        }
+    }
+
     fn reveal_focus(&mut self, focus: HWND) {
         if self.scrolling_blocked() {
             return;
@@ -5853,6 +5984,7 @@ unsafe extern "system" fn window_proc(
             WM_DESTROY => {
                 KillTimer(hwnd, WORKER_RETRY_TIMER);
                 KillTimer(hwnd, PERIPHERALS_TIMER);
+                KillTimer(hwnd, PERIPHERAL_FRESHNESS_TIMER);
                 KillTimer(hwnd, WIDGET_TIMER);
                 if dashboard.devices.pending.take().is_some() {
                     dashboard.worker.submit(Command::CancelPeripherals);
@@ -5889,7 +6021,7 @@ unsafe extern "system" fn window_proc(
                 }
                 dashboard.schedule_display_refresh();
             }
-            WM_HOTKEY => dashboard.hotkey(wparam),
+            WM_HOTKEY => dashboard.hotkey(wparam, lparam),
             WM_TIMER if wparam == AUDIO_TIMER => {
                 if dashboard.advanced.page == Page::Audio
                     && dashboard.layout_state == LayoutState::Idle
@@ -5910,6 +6042,12 @@ unsafe extern "system" fn window_proc(
                 // remains pending or the selection was just changed.
                 dashboard.expire_peripheral_readings();
                 dashboard.sync_widget_timer();
+            }
+            WM_TIMER if wparam == PERIPHERAL_FRESHNESS_TIMER => {
+                if dashboard.peripheral_interest() {
+                    // No device request or full reflow on steady ticks.
+                    dashboard.expire_peripheral_readings();
+                }
             }
             WM_TIMER if wparam == PERIPHERALS_TIMER => {
                 dashboard.sync_peripheral_polling();

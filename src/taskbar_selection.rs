@@ -63,7 +63,9 @@ impl Selection {
     }
 
     pub fn entries(&self, snapshot: &PeripheralSnapshot, fresh: bool) -> Vec<WidgetEntry> {
-        let live = fresh && snapshot.state == ScanState::Ready;
+        let live = fresh
+            && snapshot.state == ScanState::Ready
+            && snapshot.source_fresh_at(std::time::Instant::now());
         let entry = |d: &PeripheralDevice| WidgetEntry {
             name: clean_name(&d.name, d.category),
             category: d.category,

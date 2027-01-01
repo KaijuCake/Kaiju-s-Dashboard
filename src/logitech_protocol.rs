@@ -305,17 +305,16 @@ fn voltage_battery(data: [u8; 3]) -> Result<BatteryReading, ProbeError> {
             }
         })
         .ok_or(ProbeError::InvalidResponse)?;
-    // Undefined charge/fault statuses do not establish a reliable charge.
-    // Only report an estimate from an otherwise plausible sample.
-    let percent = charging.map(|_| {
-        if flags & 0x20 != 0 {
-            percent.min(10)
-        } else {
-            percent
-        }
-    });
+    // Charging status and measured voltage are independent fields. An
+    // undefined external-power status cannot assert charging, but does not
+    // invalidate an in-range voltage; the marked estimate remains useful.
+    let percent = if flags & 0x20 != 0 {
+        percent.min(10)
+    } else {
+        percent
+    };
     Ok(BatteryReading {
-        percent,
+        percent: Some(percent),
         charging,
         estimated: true,
     })
@@ -498,7 +497,10 @@ mod tests {
             voltage_battery([0x0e, 0xdd, 0x80]).unwrap().charging,
             Some(true)
         );
-        assert_eq!(voltage_battery([0x0e, 0xdd, 0x83]).unwrap().percent, None);
+        let unknown_charge = voltage_battery([0x0e, 0xdd, 0x83]).unwrap();
+        assert_eq!(unknown_charge.percent, Some(50));
+        assert_eq!(unknown_charge.charging, None);
+        assert!(unknown_charge.estimated);
         assert_eq!(
             voltage_battery([0x0e, 0xdd, 0x20]).unwrap().percent,
             Some(10)

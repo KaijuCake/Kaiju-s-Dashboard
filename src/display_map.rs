@@ -202,6 +202,62 @@ impl State {
         };
     }
 
+    /// Update from a concrete pointer sample. The candidate is derived
+    /// from the frozen drag transform and staged arrangement, never from
+    /// the already-snapped ghost or the most recent WM_MOUSEMOVE alone.
+    fn update_drag(&mut self, point: POINT) -> Option<(bool, bool)> {
+        let drag = self.drag.as_mut()?;
+        let dx = point.x.saturating_sub(drag.start.x);
+        let dy = point.y.saturating_sub(drag.start.y);
+        if !drag.moved && dx.unsigned_abs().max(dy.unsigned_abs()) <= 3 {
+            return None;
+        }
+        drag.moved = true;
+        let x = drag.original.x.saturating_add(drag.transform.delta(dx));
+        let y = drag.original.y.saturating_add(drag.transform.delta(dy));
+        if drag.requested == Some((x, y)) {
+            return None;
+        }
+        drag.requested = Some((x, y));
+        let mut ghost = drag.original.clone();
+        ghost.x = x;
+        ghost.y = y;
+        drag.ghost = Some(ghost);
+        let candidate = snap_move(&self.draft, &drag.device, x, y).ok();
+        let note = if candidate.is_none() {
+            "No valid connected edge here; keep displays touching."
+        } else if drag.original.primary {
+            "Connected. Primary stays the Windows desktop origin."
+        } else {
+            "Snapped to a connected edge. Release to stage."
+        };
+        let redraw = drag.original.primary || candidate.is_none() || drag.candidate != candidate;
+        drag.candidate = candidate;
+        let note_changed = self.note != note;
+        if note_changed {
+            self.note = note.into();
+        }
+        Some((redraw, note_changed))
+    }
+
+    fn finish_drag(&mut self, point: POINT) -> bool {
+        // Windows can coalesce mouse-move messages. WM_LBUTTONUP has the
+        // actual final pointer coordinates, even if no move was delivered
+        // at that position. Stage exactly this endpoint or keep the draft.
+        self.update_drag(point);
+        let Some(drag) = self.drag.take() else {
+            return false;
+        };
+        if drag.moved {
+            if let Some(positions) = drag.candidate {
+                self.stage(&positions);
+            } else {
+                self.note = "No valid placement. Existing staged arrangement kept.".into();
+            }
+        }
+        true
+    }
+
     fn note(&self) -> String {
         if let Some(reason) = &self.disabled_reason {
             return reason.clone();
@@ -614,56 +670,19 @@ unsafe extern "system" fn map_proc(
                 }
             }
             WM_MOUSEMOVE => {
-                let point = coordinates(lparam);
-                if let Some(mut drag) = state.drag.take() {
-                    let dx = point.x.saturating_sub(drag.start.x);
-                    let dy = point.y.saturating_sub(drag.start.y);
-                    if dx.abs().max(dy.abs()) > 3 || drag.moved {
-                        drag.moved = true;
-                        let x = drag.original.x.saturating_add(drag.transform.delta(dx));
-                        let y = drag.original.y.saturating_add(drag.transform.delta(dy));
-                        if drag.requested != Some((x, y)) {
-                            drag.requested = Some((x, y));
-                            let mut ghost = drag.original.clone();
-                            ghost.x = x;
-                            ghost.y = y;
-                            drag.ghost = Some(ghost);
-                            let candidate = snap_move(&state.draft, &drag.device, x, y).ok();
-                            let note = if candidate.is_none() {
-                                "No valid connected edge here; keep displays touching."
-                            } else if drag.original.primary {
-                                "Connected. Primary stays the Windows desktop origin."
-                            } else {
-                                "Snapped to a connected edge. Release to stage."
-                            };
-                            let redraw = drag.original.primary
-                                || candidate.is_none()
-                                || drag.candidate != candidate;
-                            drag.candidate = candidate;
-                            if redraw {
-                                repaint_state(hwnd, &mut state);
-                            }
-                            // The parent need only update text/buttons when the
-                            // note changes, not once per raw pointer sample.
-                            if state.note != note {
-                                state.note = note.into();
-                                notify_parent(hwnd);
-                            }
-                        }
+                if let Some((redraw, note_changed)) = state.update_drag(coordinates(lparam)) {
+                    if redraw {
+                        repaint_state(hwnd, &mut state);
                     }
-                    state.drag = Some(drag);
+                    // The parent need only update text/buttons when the note
+                    // changes, not once per raw pointer sample.
+                    if note_changed {
+                        notify_parent(hwnd);
+                    }
                 }
             }
             WM_LBUTTONUP => {
-                if let Some(drag) = state.drag.take() {
-                    if drag.moved {
-                        if let Some(positions) = drag.candidate {
-                            state.stage(&positions);
-                        } else {
-                            state.note =
-                                "No valid placement. Existing staged arrangement kept.".into();
-                        }
-                    }
+                if state.finish_drag(coordinates(lparam)) {
                     if GetCapture() == hwnd {
                         ReleaseCapture();
                     }
@@ -2001,6 +2020,104 @@ mod tests {
                 assert!(state.note().contains("1080 × 1920"));
             }
         }
+    }
+
+    #[test]
+    fn mouse_up_stages_the_actual_end_point_even_with_coalesced_moves() {
+        let a = tile();
+        let b = DisplayTile {
+            device_name: "DISPLAY2".into(),
+            route_key: "second".into(),
+            x: a.width as i32,
+            y: 0,
+            primary: false,
+            ..a.clone()
+        };
+        let mut state = State {
+            original: vec![a.clone(), b.clone()],
+            draft: vec![a.clone(), b.clone()],
+            enabled: true,
+            drag: Some(Drag {
+                device: b.device_name.clone(),
+                original: b.clone(),
+                start: POINT::default(),
+                transform: Transform {
+                    scale: 1.0,
+                    left: 0.0,
+                    top: 0.0,
+                },
+                candidate: None,
+                ghost: None,
+                moved: false,
+                requested: None,
+            }),
+            ..Default::default()
+        };
+        // A delivered move toward the left stages a possible swap; the
+        // final release is above the main display, with no move in between.
+        state.update_drag(POINT {
+            x: -(b.x + b.width as i32),
+            y: 0,
+        });
+        assert_ne!(
+            state.drag.as_ref().unwrap().candidate.as_ref().unwrap()[1].x,
+            b.x
+        );
+        assert!(state.finish_drag(POINT {
+            x: -b.x,
+            y: -(b.height as i32)
+        }));
+        assert_eq!(
+            (state.draft[1].x, state.draft[1].y),
+            (0, -(b.height as i32))
+        );
+        assert!(state.drag.is_none());
+        assert!(state.is_dirty());
+    }
+
+    #[test]
+    fn mouse_up_can_stage_without_a_move_and_a_click_is_not_a_drag() {
+        let a = tile();
+        let b = DisplayTile {
+            device_name: "DISPLAY2".into(),
+            route_key: "second".into(),
+            x: a.width as i32,
+            y: 0,
+            primary: false,
+            ..a.clone()
+        };
+        let make_drag = || Drag {
+            device: b.device_name.clone(),
+            original: b.clone(),
+            start: POINT::default(),
+            transform: Transform {
+                scale: 1.0,
+                left: 0.0,
+                top: 0.0,
+            },
+            candidate: None,
+            ghost: None,
+            moved: false,
+            requested: None,
+        };
+        let mut state = State {
+            original: vec![a.clone(), b.clone()],
+            draft: vec![a, b.clone()],
+            drag: Some(make_drag()),
+            ..Default::default()
+        };
+        assert!(state.finish_drag(POINT { x: 2, y: 2 }));
+        assert!(!state.is_dirty(), "click must not stage a change");
+        state.drag = Some(make_drag());
+        assert!(state.finish_drag(POINT {
+            x: -b.x,
+            y: -(b.height as i32)
+        }));
+        assert!(state.is_dirty(), "release can be first movement sample");
+        assert_eq!(
+            (state.draft[1].x, state.draft[1].y),
+            (0, -(b.height as i32))
+        );
     }
 
     #[test]

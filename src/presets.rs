@@ -112,7 +112,11 @@ fn validate_monitor_ids(monitors: &[Monitor]) -> Result<(), String> {
     }
     let mut seen = HashSet::new();
     for monitor in monitors {
-        if monitor.id.is_empty() || !seen.insert(monitor.id.to_ascii_uppercase()) {
+        if monitor.id.is_empty()
+            || monitor.id.len() > MAX_ID_BYTES
+            || monitor.id.chars().any(char::is_control)
+            || !seen.insert(monitor.id.to_ascii_uppercase())
+        {
             return Err("Windows reported a missing or duplicate display identity. Refresh displays before using linked controls or presets.".into());
         }
         if settings()
@@ -314,13 +318,14 @@ fn validate_preset(preset: &Preset) -> Result<(), String> {
     Ok(())
 }
 
-/// Revision-checked, bounded binary file, no dependencies or registry
+/// Byte- and revision-checked, bounded binary file, no dependencies or registry
 /// mutation. A corrupt/unknown-version file is never silently replaced.
 /// Users can keep independent layout and setting presets.
 #[derive(Clone, Debug)]
 pub struct PresetStore {
     path: PathBuf,
     revision: u64,
+    loaded_bytes: Option<Vec<u8>>,
     pub presets: Vec<Preset>,
 }
 
@@ -342,10 +347,15 @@ impl PresetStore {
 
     pub fn load_from(path: impl AsRef<Path>) -> Result<Self, String> {
         let path = path.as_ref().to_owned();
-        let (revision, presets) = read_file(&path)?;
+        let loaded_bytes = read_bytes(&path)?;
+        let (revision, presets) = match loaded_bytes.as_deref() {
+            Some(bytes) => decode(bytes)?,
+            None => (0, vec![]),
+        };
         Ok(Self {
             path,
             revision,
+            loaded_bytes,
             presets,
         })
     }
@@ -358,6 +368,18 @@ impl PresetStore {
         self.presets
             .iter()
             .find(|p| same_name(&p.name, name.trim()))
+    }
+
+    /// Refuse a stale saved preset rather than silently applying settings
+    /// from an old in-memory revision or an externally restored backup.
+    pub fn find_current(&self, name: &str) -> Result<&Preset, String> {
+        if read_bytes(&self.path)? != self.loaded_bytes {
+            return Err(
+                "Saved monitor settings have changed. Refresh before applying a preset.".into(),
+            );
+        }
+        self.find(name)
+            .ok_or_else(|| "That monitor preset no longer exists.".into())
     }
 
     /// Create or replace exactly one name after validating the capture.
@@ -389,7 +411,8 @@ impl PresetStore {
             .checked_add(1)
             .ok_or("The settings preset revision is exhausted.")?;
         let bytes = encode(next_revision, &next)?;
-        persist(&self.path, self.revision, &bytes)?;
+        persist(&self.path, self.loaded_bytes.as_deref(), &bytes)?;
+        self.loaded_bytes = Some(bytes);
         self.revision = next_revision;
         self.presets = next;
         Ok(())
@@ -512,22 +535,25 @@ fn io_error(error: io::Error) -> String {
     format!("Could not access saved monitor settings: {error}")
 }
 
-fn read_file(path: &Path) -> Result<(u64, Vec<Preset>), String> {
+fn read_bytes(path: &Path) -> Result<Option<Vec<u8>>, String> {
     let file = match File::open(path) {
         Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((0, vec![])),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(io_error(e)),
     };
     let mut bytes = Vec::new();
     file.take(MAX_FILE_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(io_error)?;
-    decode(&bytes)
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err("The settings preset file is too large.".into());
+    }
+    Ok(Some(bytes))
 }
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-fn persist(path: &Path, expected_revision: u64, bytes: &[u8]) -> Result<(), String> {
+fn persist(path: &Path, expected: Option<&[u8]>, bytes: &[u8]) -> Result<(), String> {
     let directory = path
         .parent()
         .ok_or("Settings preset directory is missing.")?;
@@ -546,9 +572,13 @@ fn persist(path: &Path, expected_revision: u64, bytes: &[u8]) -> Result<(), Stri
     lock.try_lock().map_err(|e| {
         format!("Another dashboard session may be saving presets ({e}). Try again.")
     })?;
-    let current = read_file(path)?.0;
-    if current != expected_revision {
-        return Err("Saved monitor settings have changed. Reload presets before editing.".into());
+    // A revision counter alone misses independently created/restored valid
+    // files at the same revision. Compare the precise loaded bytes instead.
+    if read_bytes(path)?.as_deref() != expected {
+        return Err(
+            "Saved monitor settings have changed. Refresh before editing. Nothing was overwritten."
+                .into(),
+        );
     }
     let temp = path.with_extension(format!(
         "v1.tmp.{}.{}.{}",

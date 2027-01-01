@@ -27,9 +27,13 @@ mod batteryhub {
     };
     pub static SNAPSHOT: Mutex<Option<Vec<PeripheralDevice>>> = Mutex::new(None);
     pub static READS: AtomicUsize = AtomicUsize::new(0);
-    pub fn read_default() -> Option<Vec<PeripheralDevice>> {
+    pub fn read_default() -> Option<crate::peripherals::PeripheralSnapshot> {
         READS.fetch_add(1, SeqCst);
-        SNAPSHOT.lock().unwrap().clone()
+        SNAPSHOT
+            .lock()
+            .unwrap()
+            .clone()
+            .map(crate::peripherals::PeripheralSnapshot::ready)
     }
     pub fn reset() {
         *SNAPSHOT.lock().unwrap() = None;
@@ -45,17 +49,22 @@ mod logitech_windows {
     pub static SCANS: AtomicUsize = AtomicUsize::new(0);
     pub static DEVICES: Mutex<Vec<PeripheralDevice>> = Mutex::new(Vec::new());
     pub static ERROR: Mutex<Option<String>> = Mutex::new(None);
+    pub static NOTE: Mutex<Option<String>> = Mutex::new(None);
     pub fn reset() {
         SCANS.store(0, SeqCst);
         DEVICES.lock().unwrap().clear();
         *ERROR.lock().unwrap() = None;
+        *NOTE.lock().unwrap() = None;
     }
-    pub fn scan(_: &[PeripheralDevice]) -> Result<Vec<PeripheralDevice>, String> {
+    pub fn scan(_: &[PeripheralDevice]) -> Result<(Vec<PeripheralDevice>, Option<String>), String> {
         SCANS.fetch_add(1, SeqCst);
         if let Some(error) = ERROR.lock().unwrap().clone() {
             Err(error)
         } else {
-            Ok(DEVICES.lock().unwrap().clone())
+            Ok((
+                DEVICES.lock().unwrap().clone(),
+                NOTE.lock().unwrap().clone(),
+            ))
         }
     }
 }
@@ -335,9 +344,27 @@ mod monitors {
             },
         })
     }
+    pub fn ddc_readback(id: &str) -> Result<Monitor, String> {
+        LOG.lock().unwrap().push(format!("ddc-readback:{id}"));
+        DEVICES
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|m| m.id == id)
+            .cloned()
+            .ok_or_else(|| "Mock monitor disconnected".into())
+    }
     pub fn set_ddc(id: &str, control: Control, value: u8) -> Result<Change, String> {
         DDC_WRITES.fetch_add(1, SeqCst);
         LOG.lock().unwrap().push(format!("ddc:{id}:{value}"));
+        if control == Control::ColorPreset {
+            let mut devices = DEVICES.lock().unwrap();
+            if let Some(m) = devices.iter_mut().find(|m| m.id == id) {
+                // Simulate a firmware preset changing brightness and locking contrast.
+                m.brightness = Some(85);
+                m.contrast = None;
+            }
+        }
         Ok(Change {
             current: if control == Control::InputSource {
                 None
@@ -812,6 +839,59 @@ mod tests {
         assert_eq!(audio::DEVICES.lock().unwrap()[0].volume, 77);
     }
     #[test]
+    fn audio_read_and_mute_are_ordered_barriers_for_pending_volume() {
+        let _f = Fixture::new();
+        let w = Worker::new(|| {});
+
+        // Hold the first read to queue all requests deterministically before
+        // the audio worker resumes. A read/mute between two slider writes
+        // must observe the earlier requested value, not skip or reorder it.
+        let guard = audio::DEVICES.lock().unwrap();
+        w.submit(Command::ReadAudio);
+        wait_until(|| audio::SCANS.load(SeqCst) == 1);
+        av(&w, "opaque-a", 30, 101);
+        av(&w, "opaque-a", 31, 102);
+        w.submit(Command::ReadAudio);
+        av(&w, "opaque-a", 42, 103);
+        w.submit(Command::SetAudioMute {
+            id: "opaque-a".into(),
+            muted: true,
+        });
+        av(&w, "opaque-a", 43, 104);
+        w.submit(Command::ReadAudio);
+        drop(guard);
+
+        let mut observed = Vec::new();
+        for _ in 0..3 {
+            let event = await_event(&w, 3000, |event| matches!(event, Event::Audio(Ok(_))));
+            if let Event::Audio(Ok(devices)) = event {
+                let a = devices
+                    .iter()
+                    .find(|device| device.id == "opaque-a")
+                    .unwrap();
+                let b = devices
+                    .iter()
+                    .find(|device| device.id == "opaque-b")
+                    .unwrap();
+                observed.push((a.volume, a.muted));
+                assert_eq!(b.volume, 70);
+                assert!(!b.muted);
+                assert!(a.is_default);
+                assert!(!b.is_default);
+            }
+        }
+        assert_eq!(observed, [(50, false), (31, false), (43, true)]);
+        assert_eq!(
+            *audio::MUTATIONS.lock().unwrap(),
+            [
+                audio::Mutation::Volume("opaque-a".into(), 31),
+                audio::Mutation::Volume("opaque-a".into(), 42),
+                audio::Mutation::Mute("opaque-a".into(), true),
+                audio::Mutation::Volume("opaque-a".into(), 43),
+            ]
+        );
+    }
+    #[test]
     fn input_switch_flushes_pending_writes_and_never_scans_afterwards() {
         let _f = Fixture::new();
         let w = Worker::new(|| {});
@@ -826,6 +906,7 @@ mod tests {
                 x,
                 Event::DdcChanged {
                     result: Ok(ddc_controls::Change { current: None, .. }),
+                    readback: None,
                     ..
                 }
             )
@@ -836,6 +917,56 @@ mod tests {
             vec!["write:A:Brightness:50", "ddc:A:15"]
         );
         assert_eq!(monitors::SCANS.load(SeqCst), 0);
+    }
+    #[test]
+    fn color_preset_reads_only_affected_monitor_before_unlocking_controls() {
+        let _f = Fixture::new();
+        let w = Worker::new(|| {});
+        set(&w, "A", 50, 1);
+        w.submit(Command::SetDdc {
+            id: "A".into(),
+            control: ddc_controls::Control::ColorPreset,
+            value: 8,
+        });
+        let changed = await_event(&w, 3000, |event| matches!(event, Event::DdcChanged { .. }));
+        let Event::DdcChanged {
+            result: Ok(_),
+            readback: Some(Ok(monitor)),
+            ..
+        } = changed
+        else {
+            panic!("color mode result must include targeted current readback");
+        };
+        assert_eq!(monitor.id, "A");
+        assert_eq!(
+            (monitor.brightness, monitor.contrast, monitor.volume),
+            (Some(85), None, Some(30))
+        );
+        assert_eq!(monitors::SCANS.load(SeqCst), 0);
+        assert_eq!(
+            *monitors::LOG.lock().unwrap(),
+            vec!["write:A:Brightness:50", "ddc:A:8", "ddc-readback:A"]
+        );
+        assert_eq!(monitors::DEVICES.lock().unwrap()[1].brightness, Some(70));
+        start(&w, arrange());
+        w.submit(Command::SetDdc {
+            id: "A".into(),
+            control: ddc_controls::Control::ColorPreset,
+            value: 5,
+        });
+        let blocked = await_event(&w, 3000, |event| matches!(event, Event::DdcChanged { .. }));
+        assert!(matches!(
+            blocked,
+            Event::DdcChanged {
+                result: Err(_),
+                readback: None,
+                ..
+            }
+        ));
+        assert_eq!(monitors::DDC_WRITES.load(SeqCst), 1);
+        assert_eq!(monitors::SCANS.load(SeqCst), 0);
+        w.submit(Command::RevertLayout);
+        await_event(&w, 3000, |x| matches!(x, Event::LayoutFinished(Ok(()))));
     }
     #[test]
     fn preset_partial_restore_does_not_write_an_unlisted_replacement() {
@@ -864,6 +995,60 @@ mod tests {
         assert_eq!(devices[0].brightness, Some(40));
         assert_eq!(devices[1].brightness, Some(15));
     }
+    #[test]
+    fn stale_external_settings_are_refused_before_hardware_writes() {
+        let _f = Fixture::new();
+        let w = Worker::new(|| {});
+        w.submit(Command::SavePreset("Desk".into()));
+        await_event(&w, 3000, |x| matches!(x, Event::PresetFinished(Ok(_))));
+        await_event(
+            &w,
+            3000,
+            |x| matches!(x, Event::Presets(Ok(names)) if names == &["Desk"]),
+        );
+        let backup = fixture_file("backup.v1");
+        let mut external = crate::preset_impl::PresetStore::load_from(&backup).unwrap();
+        let mut devices = monitors::list().unwrap();
+        devices[0].brightness = Some(85);
+        external.capture("Desk", &devices).unwrap();
+        assert_eq!(external.revision(), 1);
+        let bytes = std::fs::read(&backup).unwrap();
+        std::fs::write(fixture_file("presets.v1"), &bytes).unwrap();
+        let writes_before = monitors::WRITES.load(SeqCst);
+        w.submit(Command::ApplyPreset("Desk".into()));
+        await_event(
+            &w,
+            3000,
+            |x| matches!(x, Event::PresetFinished(Err(msg)) if msg.contains("Refresh")),
+        );
+        assert_eq!(monitors::WRITES.load(SeqCst), writes_before);
+        assert_eq!(std::fs::read(fixture_file("presets.v1")).unwrap(), bytes);
+
+        let tiles = layout::display_map().unwrap();
+        w.submit(Command::SaveLayout {
+            name: "Desk".into(),
+            expected: tiles.clone(),
+        });
+        await_event(&w, 3000, |x| matches!(x, Event::Notice(Ok(_))));
+        await_event(
+            &w,
+            3000,
+            |x| matches!(x, Event::LayoutProfiles(Ok((profiles, _))) if profiles.len() == 1),
+        );
+        let mut external =
+            crate::profile_impl::ProfileStore::load(fixture_file("layouts.v1")).unwrap();
+        external.remove("Desk").unwrap();
+        external.save("Replacement", &tiles).unwrap();
+        w.submit(Command::RestoreLayoutSlot(1));
+        await_event(
+            &w,
+            3000,
+            |x| matches!(x, Event::LayoutFinished(Err(msg)) if msg.contains("Refresh")),
+        );
+        assert_eq!(layout::APPLIED.load(SeqCst), 0);
+        assert_eq!(external.profiles()[0].name, "Replacement");
+    }
+
     fn wait_until(mut predicate: impl FnMut() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(4);
         while !predicate() && Instant::now() < deadline {
@@ -1118,6 +1303,41 @@ mod tests {
             matches!(event, Event::Peripherals { generation:2, result:Ok(ref snapshot) } if snapshot.devices.len()==1 && snapshot.devices[0].battery==Some(12) && snapshot.provider_note.as_deref().is_some_and(|n| n.contains("mock receiver busy")))
         );
         assert_eq!(logitech_windows::SCANS.load(SeqCst), 2);
+    }
+
+    #[test]
+    fn independent_logitech_failure_note_does_not_hide_successful_device() {
+        use peripherals::{
+            BatterySource, ConnectionStatus, DeviceCategory, PeripheralDevice, Transport,
+        };
+        let _f = Fixture::new();
+        let w = Worker::new(|| {});
+        let keyboard = PeripheralDevice {
+            id: "hidpp-keyboard".into(),
+            container_id: None,
+            name: "Fixture keyboard".into(),
+            category: DeviceCategory::Keyboard,
+            transport: Transport::Wireless,
+            connection: ConnectionStatus::Connected,
+            battery: Some(76),
+            source: BatterySource::LogitechHidpp,
+            charging: None,
+        };
+        *logitech_windows::DEVICES.lock().unwrap() = vec![keyboard.clone()];
+        *logitech_windows::NOTE.lock().unwrap() =
+            Some("LIGHTSPEED C539 pairing unavailable.".into());
+        for (generation, fail_windows) in [(1, false), (2, true)] {
+            peripheral_windows::FAIL.store(fail_windows, SeqCst);
+            w.submit(Command::ReadPeripherals { generation });
+            let event = await_event(&w, 3000, |e| matches!(e, Event::Peripherals { .. }));
+            assert!(matches!(
+                event,
+                Event::Peripherals { generation: g, result: Ok(ref snapshot) }
+                    if g == generation && snapshot.devices == vec![keyboard.clone()]
+                    && snapshot.provider_note.as_deref().is_some_and(|note| note.contains("LIGHTSPEED C539")
+                        && (!fail_windows || note.contains("Windows battery inventory unavailable")))
+            ));
+        }
     }
 
     #[test]

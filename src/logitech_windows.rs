@@ -304,6 +304,81 @@ fn compatible_identity(family: ReceiverFamily, slot: u8, response: &[u8]) -> Opt
     }
     Some((Paired { wpid, category }, unit))
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PairingLayout {
+    Standard,
+    Compatible,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PairingIdentity {
+    layout: PairingLayout,
+    paired: Paired,
+    unit: u32,
+}
+
+// Receiver-local reads only, on the already validated collection. The same
+// layout must establish the identity both before and after a battery query.
+fn exact_pairing(
+    layout: PairingLayout,
+    family: ReceiverFamily,
+    slot: u8,
+    mut read: impl FnMut([u8; 7]) -> Option<Vec<u8>>,
+) -> Option<PairingIdentity> {
+    let (paired, unit) = match layout {
+        PairingLayout::Standard => (
+            paired_slot(slot, &read(receiver_read(slot, 0x20)?)?)?,
+            paired_serial(slot, &read(receiver_read(slot, 0x30)?)?)?,
+        ),
+        PairingLayout::Compatible => {
+            compatible_identity(family, slot, &read(compatible_read(family, slot, false)?)?)?
+        }
+    };
+    Some(PairingIdentity {
+        layout,
+        paired,
+        unit,
+    })
+}
+
+// Both standard Unifying records and the newer compatible 0x5N pairing
+// record have public documentation for LIGHTSPEED. C539 prefers the standard
+// records. If those cannot establish identity, try the previously supported
+// read-only 0x5N record once. Never switch layouts after a live battery query,
+// and do not proceed if a partial standard record disagrees on WPID/category.
+fn choose_pairing(
+    pid: u16,
+    family: ReceiverFamily,
+    slot: u8,
+    mut read: impl FnMut([u8; 7]) -> Option<Vec<u8>>,
+) -> Option<PairingIdentity> {
+    if !standard_pairing(pid) {
+        return exact_pairing(PairingLayout::Compatible, family, slot, read);
+    }
+    let paired = receiver_read(slot, 0x20)
+        .and_then(&mut read)
+        .and_then(|response| paired_slot(slot, &response));
+    if let Some(paired) = paired
+        && let Some(unit) = receiver_read(slot, 0x30)
+            .and_then(&mut read)
+            .and_then(|response| paired_serial(slot, &response))
+    {
+        return Some(PairingIdentity {
+            layout: PairingLayout::Standard,
+            paired,
+            unit,
+        });
+    }
+    if pid != 0xc539 {
+        return None;
+    }
+    let alternate = exact_pairing(PairingLayout::Compatible, family, slot, read)?;
+    if paired.is_some_and(|part| part != alternate.paired) {
+        return None;
+    }
+    Some(alternate)
+}
+
 fn bolt_name(slot: u8, response: &[u8]) -> Option<String> {
     if !receiver_reply(
         &compatible_read(ReceiverFamily::Bolt, slot, true)?,
@@ -365,6 +440,45 @@ fn receiver_row(
             BatterySource::LogitechHidpp
         },
         charging: reading.charging,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum LightspeedDiagnostic {
+    #[default]
+    Collection,
+    Access,
+    Pairing,
+    Readout,
+    Revalidate,
+    UnknownLevel,
+}
+impl LightspeedDiagnostic {
+    fn text(self) -> &'static str {
+        match self {
+            Self::Collection => {
+                "LIGHTSPEED C539 found, but the required short/long vendor HID collections were not verified."
+            }
+            Self::Access => {
+                "LIGHTSPEED C539 vendor collections found, but shared query access failed."
+            }
+            Self::Pairing => {
+                "LIGHTSPEED C539 accessible; no verified paired device identity answered."
+            }
+            Self::Readout => {
+                "LIGHTSPEED C539 pairing verified; the device did not return a valid current battery report. Wake the device and refresh."
+            }
+            Self::Revalidate => {
+                "LIGHTSPEED C539 device answered, but pairing identity changed or could not be rechecked."
+            }
+            Self::UnknownLevel => {
+                "LIGHTSPEED C539 returned a current battery response, but the battery level is unavailable."
+            }
+        }
+    }
+
+    fn note(self, receiver_seen: bool, valid_level: bool) -> Option<String> {
+        (receiver_seen && !valid_level).then(|| self.text().into())
     }
 }
 
@@ -912,9 +1026,6 @@ mod native {
             .ok()
             .flatten()
         }
-        fn info(&self, slot: u8, base: u8) -> Option<Vec<u8>> {
-            self.receiver_info(receiver_read(slot, base)?)
-        }
         fn receiver_info(&self, request: [u8; 7]) -> Option<Vec<u8>> {
             let result = self.exchange(&request, |b| {
                 receiver_reply(&request, b)
@@ -923,13 +1034,16 @@ mod native {
             receiver_reply(&request, &result).then_some(result)
         }
     }
-    pub fn scan(existing: &[PeripheralDevice]) -> Result<Vec<PeripheralDevice>, String> {
+    pub fn scan(
+        existing: &[PeripheralDevice],
+    ) -> Result<(Vec<PeripheralDevice>, Option<String>), String> {
         if REAPERS.load(Ordering::Acquire) != 0 {
             return Err("Logitech device is still completing a canceled read".into());
         }
         let deadline = Instant::now() + GLOBAL;
         let (candidates, c539_seen) = enumerate(deadline)?;
-        let mut c539_stage = "LIGHTSPEED C539 found, but the required short/long vendor HID collections were not verified.";
+        let mut c539_stage = LightspeedDiagnostic::default();
+        let mut c539_valid_level = false;
         let mut rows = Vec::new();
         let mut attempted = false;
         for (container, endpoints) in candidates {
@@ -962,13 +1076,13 @@ mod native {
                 }
                 attempted = true;
                 if long.pid == 0xc539 {
-                    c539_stage = "LIGHTSPEED C539 vendor collections found, but shared read-only query access failed.";
+                    c539_stage = c539_stage.max(LightspeedDiagnostic::Access);
                 }
                 let Some(io) = Io::new(short, long, deadline) else {
                     continue;
                 };
                 if long.pid == 0xc539 {
-                    c539_stage = "LIGHTSPEED C539 accessible; no verified paired mouse and serial record answered.";
+                    c539_stage = c539_stage.max(LightspeedDiagnostic::Pairing);
                 }
                 // Six receiver-local pairing records only. No unknown receiver
                 // or unoccupied slot receives any device-targeted command.
@@ -976,62 +1090,50 @@ mod native {
                     if Instant::now() >= deadline {
                         break;
                     }
-                    if !standard_pairing(long.pid) {
-                        let Some(request) = compatible_read(family, slot, false) else {
-                            continue;
-                        };
-                        let Some((paired, unit)) = io
-                            .receiver_info(request)
-                            .and_then(|b| compatible_identity(family, slot, &b))
-                        else {
-                            continue;
-                        };
-                        let name = compatible_read(family, slot, true)
-                            .and_then(|r| io.receiver_info(r))
-                            .and_then(|b| bolt_name(slot, &b));
-                        if let Some(reading) = io.probe(Target::ReceiverSlot(slot), false) {
-                            if io
-                                .receiver_info(request)
-                                .and_then(|b| compatible_identity(family, slot, &b))
-                                != Some((paired, unit))
-                            {
-                                continue;
-                            }
-                            rows.push(receiver_row(
-                                family, &container, slot, paired, unit, name, reading,
-                            ));
-                        }
-                        continue;
-                    }
-                    let Some(paired) = io.info(slot, 0x20).and_then(|b| paired_slot(slot, &b))
-                    else {
-                        continue;
-                    };
-                    let Some(serial) = io.info(slot, 0x30).and_then(|b| paired_serial(slot, &b))
+                    let Some(identity) =
+                        choose_pairing(long.pid, family, slot, |request| io.receiver_info(request))
                     else {
                         continue;
                     };
                     if long.pid == 0xc539 {
-                        c539_stage = "LIGHTSPEED C539 pairing verified; the mouse did not return a valid current battery report. Wake the mouse and refresh.";
+                        c539_stage = c539_stage.max(LightspeedDiagnostic::Readout);
                     }
-                    let name = io.info(slot, 0x40).and_then(|b| paired_name(slot, &b));
-                    if let Some(reading) = io.probe(Target::ReceiverSlot(slot), false) {
-                        if long.pid == 0xc539 {
-                            c539_stage = "LIGHTSPEED C539 mouse answered, but pairing identity changed or could not be rechecked.";
-                        }
-                        // A user could externally re-pair this slot during the
-                        // scan. Revalidate local pairing identity before
-                        // attributing the measured battery to the old device.
-                        if io.info(slot, 0x20).and_then(|b| paired_slot(slot, &b)) != Some(paired)
-                            || io.info(slot, 0x30).and_then(|b| paired_serial(slot, &b))
-                                != Some(serial)
-                        {
-                            continue;
-                        }
-                        rows.push(receiver_row(
-                            family, &container, slot, paired, serial, name, reading,
-                        ));
+                    let name = match identity.layout {
+                        PairingLayout::Standard => receiver_read(slot, 0x40)
+                            .and_then(|request| io.receiver_info(request))
+                            .and_then(|reply| paired_name(slot, &reply)),
+                        PairingLayout::Compatible => compatible_read(family, slot, true)
+                            .and_then(|request| io.receiver_info(request))
+                            .and_then(|reply| bolt_name(slot, &reply)),
+                    };
+                    let Some(reading) = io.probe(Target::ReceiverSlot(slot), false) else {
+                        continue;
+                    };
+                    if long.pid == 0xc539 {
+                        c539_stage = c539_stage.max(LightspeedDiagnostic::Revalidate);
                     }
+                    // Re-pairing can occur from another program during the
+                    // scan. Recheck the very same receiver-local record layout;
+                    // do not reselect an alternate layout after the live read.
+                    if exact_pairing(identity.layout, family, slot, |request| {
+                        io.receiver_info(request)
+                    }) != Some(identity)
+                    {
+                        continue;
+                    }
+                    if long.pid == 0xc539 {
+                        c539_valid_level |= reading.percent.is_some();
+                        c539_stage = c539_stage.max(LightspeedDiagnostic::UnknownLevel);
+                    }
+                    rows.push(receiver_row(
+                        family,
+                        &container,
+                        slot,
+                        identity.paired,
+                        identity.unit,
+                        name,
+                        reading,
+                    ));
                 }
             } else if let Some(existing) =
                 direct_shape_peripheral(existing, &container, long.pid, &long.product, long.shape)
@@ -1059,12 +1161,15 @@ mod native {
                 }
             }
         }
-        if c539_seen && rows.is_empty() {
-            Err(c539_stage.into())
+        let note = c539_stage.note(c539_seen, c539_valid_level);
+        if rows.is_empty() && note.is_some() {
+            Err(note.expect("C539 diagnostic"))
         } else if attempted && rows.is_empty() {
-            Err("Logitech battery query unavailable; device may be asleep, unsupported, or busy in vendor software".into())
+            Err("Device may be asleep, unsupported, or busy in vendor software".into())
         } else {
-            Ok(rows)
+            // A valid Logitech keyboard must not hide a separate C539
+            // failure, and the latter must not erase its good reading.
+            Ok((rows, note))
         }
     }
 }
@@ -1217,6 +1322,106 @@ mod tests {
             assert_eq!(row.source, BatterySource::LogitechVoltageEstimate);
             assert_eq!(row.battery, Some(50));
         }
+    }
+
+    #[test]
+    fn c539_alternate_pairing_is_bounded_and_rechecked_using_same_layout() {
+        let family = ReceiverFamily::Lightspeed;
+        let mut requested = Vec::new();
+        let mut reply = |request: [u8; 7]| {
+            requested.push(request[4]);
+            let mut response = vec![0; 20];
+            response[..5].copy_from_slice(&[0x11, 0xff, 0x83, 0xb5, request[4]]);
+            match request[4] {
+                0x20 => {
+                    response[7..9].copy_from_slice(&0x4087u16.to_be_bytes());
+                    response[11] = 2;
+                }
+                0x51 => {
+                    response[5] = 2;
+                    response[6..8].copy_from_slice(&0x4087u16.to_le_bytes());
+                    response[8..12].copy_from_slice(&12u32.to_be_bytes());
+                }
+                // Standard extended pairing record is unavailable.
+                _ => return None,
+            }
+            Some(response)
+        };
+        let identity = choose_pairing(0xc539, family, 1, &mut reply).unwrap();
+        assert_eq!(identity.layout, PairingLayout::Compatible);
+        assert_eq!(identity.unit, 12);
+        assert_eq!(identity.paired.wpid, 0x4087);
+        assert_eq!(requested, [0x20, 0x30, 0x51]);
+
+        let mut rechecked = Vec::new();
+        let revalidated = exact_pairing(identity.layout, family, 1, |request| {
+            rechecked.push(request[4]);
+            let mut response = vec![0; 20];
+            response[..5].copy_from_slice(&[0x11, 0xff, 0x83, 0xb5, request[4]]);
+            response[5] = 2;
+            response[6..8].copy_from_slice(&0x4087u16.to_le_bytes());
+            response[8..12].copy_from_slice(&13u32.to_be_bytes());
+            Some(response)
+        });
+        assert_eq!(rechecked, [0x51]);
+        assert_ne!(revalidated, Some(identity));
+
+        // A contradictory partial standard record must not authorize a
+        // device-targeted command through the other layout.
+        assert!(
+            choose_pairing(0xc539, family, 1, |request| {
+                let mut response = vec![0; 20];
+                response[..5].copy_from_slice(&[0x11, 0xff, 0x83, 0xb5, request[4]]);
+                match request[4] {
+                    0x20 => {
+                        response[7..9].copy_from_slice(&0x4067u16.to_be_bytes());
+                        response[11] = 2;
+                    }
+                    0x51 => {
+                        response[5] = 2;
+                        response[6..8].copy_from_slice(&0x4087u16.to_le_bytes());
+                        response[8..12].copy_from_slice(&12u32.to_be_bytes());
+                    }
+                    _ => return None,
+                }
+                Some(response)
+            })
+            .is_none()
+        );
+
+        // With a verified standard identity, never query the alternate.
+        let mut requested = Vec::new();
+        let standard = choose_pairing(0xc539, family, 1, |request| {
+            requested.push(request[4]);
+            let mut response = vec![0; 20];
+            response[..5].copy_from_slice(&[0x11, 0xff, 0x83, 0xb5, request[4]]);
+            match request[4] {
+                0x20 => {
+                    response[7..9].copy_from_slice(&0x4087u16.to_be_bytes());
+                    response[11] = 2;
+                }
+                0x30 => response[5..9].copy_from_slice(&12u32.to_be_bytes()),
+                _ => panic!("unexpected alternative request"),
+            }
+            Some(response)
+        })
+        .unwrap();
+        assert_eq!(standard.layout, PairingLayout::Standard);
+        assert_eq!(requested, [0x20, 0x30]);
+    }
+
+    #[test]
+    fn lightspeed_diagnostic_survives_a_less_advanced_slot_failure() {
+        let stage = LightspeedDiagnostic::Readout.max(LightspeedDiagnostic::Pairing);
+        assert_eq!(stage, LightspeedDiagnostic::Readout);
+        assert!(
+            stage
+                .note(true, false)
+                .unwrap()
+                .contains("current battery report")
+        );
+        assert!(stage.note(true, true).is_none());
+        assert!(stage.note(false, false).is_none());
     }
 
     #[test]

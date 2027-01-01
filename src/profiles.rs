@@ -143,6 +143,17 @@ impl HotkeyChord {
         Ok(chord)
     }
 
+    /// Match the actual WM_HOTKEY virtual key and modifier word. An action
+    /// ID may be reused after rebinding, but a queued old chord must not fire.
+    /// https://learn.microsoft.com/windows/win32/inputdev/wm-hotkey
+    fn matches_notification(self, lparam: isize) -> bool {
+        let expected = u16::from(self.alt) | u16::from(self.ctrl) << 1 | u16::from(self.shift) << 2;
+        let packet = lparam as u32;
+        let modifiers = packet as u16;
+        let key = (packet >> 16) as u16;
+        modifiers == expected && key == self.key
+    }
+
     pub fn label(self) -> String {
         let mut text = String::new();
         for (enabled, name) in [
@@ -334,7 +345,15 @@ impl ProfileStore {
         self.commit(self.profiles.clone(), bindings)
     }
 
+    fn ensure_current(&self) -> Result<(), String> {
+        if read_bytes(&self.path)? != self.loaded_bytes {
+            return Err("Saved layouts have changed on disk. Refresh before restoring. Nothing was applied.".into());
+        }
+        Ok(())
+    }
+
     pub fn plan(&self, name: &str, current: &[DisplayTile]) -> Result<ProfilePlan, String> {
+        self.ensure_current()?;
         let profile = self
             .profiles
             .iter()
@@ -345,6 +364,7 @@ impl ProfileStore {
 
     pub fn plan_slot(&self, slot: usize, current: &[DisplayTile]) -> Result<ProfilePlan, String> {
         HotkeyAction::Restore(slot).index()?;
+        self.ensure_current()?;
         let profile = self
             .profiles
             .iter()
@@ -767,7 +787,7 @@ fn decode(data: &str) -> Result<(Vec<LayoutProfile>, HotkeyBindings), String> {
 #[cfg(windows)]
 pub struct Hotkeys {
     window: windows_sys::Win32::Foundation::HWND,
-    registered: Vec<i32>,
+    registered: Vec<(i32, HotkeyChord)>,
     failures: Vec<String>,
 }
 
@@ -809,7 +829,7 @@ impl Hotkeys {
                 | if chord.alt { MOD_ALT } else { 0 }
                 | if chord.shift { MOD_SHIFT } else { 0 };
             if unsafe { RegisterHotKey(window, id, modifiers, u32::from(chord.key)) } != 0 {
-                result.registered.push(id);
+                result.registered.push((id, *chord));
             } else {
                 result.failures.push(format!(
                     "{} is unavailable ({}). Use the dashboard controls instead.",
@@ -821,9 +841,13 @@ impl Hotkeys {
         result
     }
 
-    pub fn action(&self, id: usize) -> Option<HotkeyAction> {
+    pub fn action(&self, id: usize, lparam: isize) -> Option<HotkeyAction> {
         let id = i32::try_from(id).ok()?;
-        if !self.registered.contains(&id) {
+        let (_, chord) = self
+            .registered
+            .iter()
+            .find(|(registered, _)| *registered == id)?;
+        if !chord.matches_notification(lparam) {
             return None;
         }
         Some(HotkeyAction::at((id - Self::BASE) as usize))
@@ -838,7 +862,7 @@ impl Hotkeys {
 impl Drop for Hotkeys {
     fn drop(&mut self) {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::UnregisterHotKey;
-        for id in self.registered.drain(..) {
+        for (id, _) in self.registered.drain(..) {
             unsafe { UnregisterHotKey(self.window, id) };
         }
     }
@@ -1083,6 +1107,49 @@ mod tests {
         );
         assert_eq!(fs::read(tmp.file()).unwrap(), b"UNSUPPORTED PROFILE DATA");
         assert_eq!(writer.profiles().len(), 1);
+    }
+
+    #[test]
+    fn stale_saved_layout_cannot_be_restored_by_name_or_shortcut() {
+        let tmp = TempDir::new();
+        let mut stale = ProfileStore::load(tmp.file()).unwrap();
+        stale.save("Desk", &desktop()).unwrap();
+        assert!(stale.plan_slot(1, &desktop()).is_ok());
+        let mut other = ProfileStore::load(tmp.file()).unwrap();
+        other.remove("Desk").unwrap();
+        other.save("Different setup", &desktop()).unwrap();
+        let replacement = fs::read(tmp.file()).unwrap();
+        assert!(
+            stale
+                .plan("Desk", &desktop())
+                .unwrap_err()
+                .contains("Refresh")
+        );
+        assert!(
+            stale
+                .plan_slot(1, &desktop())
+                .unwrap_err()
+                .contains("Refresh")
+        );
+        assert_eq!(fs::read(tmp.file()).unwrap(), replacement);
+        assert!(other.plan_slot(1, &desktop()).is_ok());
+    }
+
+    #[test]
+    fn rebound_hotkey_rejects_old_or_mismatched_message_chord() {
+        let previous = HotkeyChord::parse("Ctrl+Shift+F2").unwrap();
+        let changed = HotkeyChord::parse("Alt+Shift+F4").unwrap();
+        let packet = |mods: u16, key: u16| ((u32::from(key) << 16) | u32::from(mods)) as isize;
+        let old_event = packet(0x0006, 0x71);
+        let new_event = packet(0x0005, 0x73);
+        assert!(previous.matches_notification(old_event));
+        assert!(changed.matches_notification(new_event));
+        assert!(!changed.matches_notification(old_event));
+        assert!(!previous.matches_notification(new_event));
+        assert!(!changed.matches_notification(packet(0x000d, 0x73))); // WIN added
+        assert!(!changed.matches_notification(packet(0x0005, 0x71))); // old key
+        assert!(!changed.matches_notification(packet(0x0006, 0x73))); // old modifiers
+        assert!(!changed.matches_notification(0));
     }
 
     #[test]

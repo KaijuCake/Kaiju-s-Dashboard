@@ -158,9 +158,8 @@ impl Drop for Worker {
 // empty, and therefore fall back to the existing local Windows enumeration.
 fn read_peripheral_snapshot() -> Result<crate::peripherals::PeripheralSnapshot, String> {
     use crate::peripherals::PeripheralSnapshot;
-    if let Some(snapshot) = crate::batteryhub::read_default()
-        .map(PeripheralSnapshot::ready)
-        .filter(|snapshot| !snapshot.devices.is_empty())
+    if let Some(snapshot) =
+        crate::batteryhub::read_default().filter(|snapshot| !snapshot.devices.is_empty())
     {
         return Ok(snapshot);
     }
@@ -172,15 +171,22 @@ fn read_peripheral_snapshot() -> Result<crate::peripherals::PeripheralSnapshot, 
     let native = crate::peripheral_windows::scan();
     let direct = crate::logitech_windows::scan(native.as_deref().unwrap_or(&[]));
     match (native, direct) {
-        (Ok(mut windows), Ok(logitech)) => {
+        (Ok(mut windows), Ok((logitech, note))) => {
             windows.extend(logitech);
-            Ok(PeripheralSnapshot::ready(windows))
+            let snapshot = PeripheralSnapshot::ready(windows);
+            Ok(match note {
+                Some(note) => snapshot.with_provider_note(note),
+                None => snapshot,
+            })
         }
         (Ok(windows), Err(error)) => Ok(PeripheralSnapshot::ready(windows)
             .with_provider_note(format!("Logitech battery query unavailable: {error}"))),
-        (Err(error), Ok(logitech)) if !logitech.is_empty() => {
-            Ok(PeripheralSnapshot::ready(logitech)
-                .with_provider_note(format!("Windows battery inventory unavailable: {error}")))
+        (Err(error), Ok((logitech, note))) if !logitech.is_empty() => {
+            let note = match note {
+                Some(note) => format!("{note} Windows battery inventory unavailable: {error}"),
+                None => format!("Windows battery inventory unavailable: {error}"),
+            };
+            Ok(PeripheralSnapshot::ready(logitech).with_provider_note(note))
         }
         (Err(error), Ok(_)) => Err(error),
         (Err(windows), Err(logitech)) => Err(format!(
@@ -777,9 +783,7 @@ fn run(commands: Receiver<Command>, stopping: &AtomicBool, publish: impl Fn(Even
                         apply_write(write, &publish);
                     }
                     let current = monitors::list()?;
-                    let preset = preset_store(&mut presets)?
-                        .find(&name)
-                        .ok_or("That monitor preset no longer exists.")?;
+                    let preset = preset_store(&mut presets)?.find_current(&name)?;
                     let batch = preset.plan(&current)?.execute(monitors::set);
                     let count = batch.successful_count();
                     let total = batch.results.len();
@@ -815,6 +819,11 @@ fn run(commands: Receiver<Command>, stopping: &AtomicBool, publish: impl Fn(Even
             Ok(Command::ReadPeripherals { .. } | Command::CancelPeripherals) => {}
             Ok(Command::ReadAudio) => {
                 if trial.is_none() {
+                    // An explicit read after a slider change must observe the
+                    // queued write before it snapshots the endpoint state.
+                    for write in audio_writes.drain(..) {
+                        audio_write(write, &mut audio, &publish);
+                    }
                     publish_audio(&mut audio, &publish);
                 } else {
                     publish(Event::Audio(
@@ -856,6 +865,12 @@ fn run(commands: Receiver<Command>, stopping: &AtomicBool, publish: impl Fn(Even
                 let result = if trial.is_some() {
                     Err("Finish the display preview first.".into())
                 } else {
+                    // Preserve the user's explicit action order. Do not let
+                    // mute overtake a queued volume change or combine slider
+                    // requests from opposite sides of this action.
+                    for write in audio_writes.drain(..) {
+                        audio_write(write, &mut audio, &publish);
+                    }
                     audio_controller(&mut audio).and_then(|a| {
                         a.set_mute(&id, muted)?;
                         a.read_state(&id).map(|(_, mute)| mute)
@@ -880,10 +895,19 @@ fn run(commands: Receiver<Command>, stopping: &AtomicBool, publish: impl Fn(Even
                     }
                     monitors::set_ddc(&id, control, value)
                 };
+                // Color mode can change continuous settings or lock them.
+                // Snapshot the affected monitor's values while controls are
+                // still marked busy, even if the color request returned an
+                // error after doing work. Never scan after an input switch
+                // or during an active display trial.
+                let readback = (trial.is_none()
+                    && control == crate::ddc_controls::Control::ColorPreset)
+                    .then(|| monitors::ddc_readback(&id));
                 publish(Event::DdcChanged {
                     id,
                     control,
                     result,
+                    readback,
                 });
             }
             Ok(Command::KeepLayout) => {

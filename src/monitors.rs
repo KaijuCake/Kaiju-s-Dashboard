@@ -31,6 +31,9 @@ use windows_sys::Win32::{
 use crate::ddc_controls::{self, Change, Control, Controls, Device, MAX_CAPABILITIES};
 use crate::model::{Monitor, Setting};
 
+#[path = "panel_brightness.rs"]
+mod panel_brightness;
+
 const BRIGHTNESS: u8 = 0x10;
 const CONTRAST: u8 = 0x12;
 const VOLUME: u8 = 0x62;
@@ -62,10 +65,12 @@ pub fn list() -> Result<Vec<Monitor>, String> {
                 return monitor;
             }
             if target.internal {
-                monitor.brightness = panel_brightness
-                    .iter()
-                    .find(|(instance, _)| panel::matches(&monitor.id, instance))
-                    .map(|(_, brightness)| *brightness);
+                monitor.brightness =
+                    panel_brightness::unique_match(&monitor.id, panel_brightness.iter().cloned())
+                        .ok()
+                        .flatten()
+                        .and_then(|(_, brightness)| u8::try_from(brightness).ok())
+                        .filter(|&brightness| brightness <= 100);
             } else if let Some(physical) = target.ddc_handle.and_then(PhysicalMonitor::open) {
                 monitor.brightness = physical.read(BRIGHTNESS).map(DdcValue::percent);
                 monitor.volume = physical.read(VOLUME).map(DdcValue::percent);
@@ -85,7 +90,9 @@ pub fn set(id: &str, setting: Setting, percent: u8) -> Result<u8, String> {
 
     if target.internal {
         return match setting {
-            Setting::Brightness => panel::set_brightness(&target.monitor.id, percent),
+            Setting::Brightness => {
+                panel::set_brightness(&target.monitor.id, &target.monitor.device_name, percent)
+            }
             _ => Err("This control is unavailable on the built-in display.".into()),
         };
     }
@@ -105,14 +112,17 @@ pub fn set(id: &str, setting: Setting, percent: u8) -> Result<u8, String> {
         .read(code)
         .ok_or("This monitor did not return a value for that control.")?;
     let new_value = value.raw_from_percent(percent);
+    // Even a no-op must still refer to the same live target when a slow
+    // driver finishes its read; never return a stale confirmed readback.
+    ensure_same_route(&target.monitor.id, &target.monitor.device_name, logical)?;
     if new_value == value.current {
         return Ok(value.percent());
     }
-    ensure_same_route(&target.monitor.id, &target.monitor.device_name, logical)?;
     physical.write(code, new_value)?;
     // Some firmware acknowledges a write while in a locked color mode, or
     // rounds the request. Keep the optimistic slider tied to a real readback.
     let observed = physical.read(code);
+    ensure_same_route(&target.monitor.id, &target.monitor.device_name, logical)?;
     if observed
         .as_ref()
         .is_some_and(|value| value.current == new_value)
@@ -122,6 +132,7 @@ pub fn set(id: &str, setting: Setting, percent: u8) -> Result<u8, String> {
     std::thread::sleep(std::time::Duration::from_millis(75));
     let actual = physical.read(code)
         .ok_or("The monitor accepted the request but did not confirm its value. Refresh the display to check.")?;
+    ensure_same_route(&target.monitor.id, &target.monitor.device_name, logical)?;
     actual.confirmed_percent(value.current, new_value)
 }
 
@@ -138,6 +149,27 @@ pub fn ddc_controls(id: &str) -> Result<Controls, String> {
 pub fn set_ddc(id: &str, control: Control, value: u8) -> Result<Change, String> {
     let device = DdcDevice::open(id)?;
     ddc_controls::change(&device, control, value)
+}
+
+/// A color-mode change can alter brightness, contrast and speaker gain,
+/// including whether the monitor allows those controls at all. Refresh only
+/// the affected hardware; this is never used after an input switch.
+pub fn ddc_readback(id: &str) -> Result<Monitor, String> {
+    let target = target_by_id(id)?;
+    if target.internal {
+        return Err("Hardware color presets are unavailable on this built-in display.".into());
+    }
+    let logical = target
+        .ddc_handle
+        .ok_or("Monitor controls are unavailable for this display configuration.")?;
+    let physical = PhysicalMonitor::open(logical)
+        .ok_or("Monitor controls are unavailable for this display configuration.")?;
+    let mut monitor = target.monitor;
+    monitor.brightness = physical.read(BRIGHTNESS).map(DdcValue::percent);
+    monitor.volume = physical.read(VOLUME).map(DdcValue::percent);
+    monitor.contrast = physical.read(CONTRAST).map(DdcValue::percent);
+    ensure_same_route(&monitor.id, &monitor.device_name, logical)?;
+    Ok(monitor)
 }
 
 fn target_by_id(id: &str) -> Result<ActiveTarget, String> {
@@ -206,9 +238,12 @@ impl Device for DdcDevice {
     fn read(&self, control: Control) -> Option<u8> {
         // The maximum field is undefined for a non-continuous VCP code.
         // Do not treat an input/preset enumeration as a percentage.
-        self.physical
+        let current = self
+            .physical
             .raw_read(control.code())
-            .and_then(|(current, _)| u8::try_from(current).ok())
+            .and_then(|(current, _)| u8::try_from(current).ok())?;
+        ensure_same_route(&self.id, &self.device_name, self.logical).ok()?;
+        Some(current)
     }
 
     fn write(&self, control: Control, value: u8) -> Result<(), String> {
@@ -544,6 +579,7 @@ impl DdcValue {
 }
 
 mod panel {
+    use super::{panel_brightness, target_by_id};
     use std::{mem::ManuallyDrop, ptr::null_mut};
 
     use windows::{
@@ -569,27 +605,11 @@ mod panel {
     const RPC_C_AUTHN_WINNT: u32 = 10;
     const RPC_C_AUTHZ_NONE: u32 = 0;
 
-    pub(super) fn matches(device_path: &str, instance: &str) -> bool {
-        let Some(interface) = device_path.strip_prefix(r"\\?\") else {
-            return false;
-        };
-        let Some((pnp_path, _)) = interface.rsplit_once("#{") else {
-            return false;
-        };
-        let instance_name = instance
-            .rsplit_once('_')
-            .filter(|(_, suffix)| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
-            .map_or(instance, |(name, _)| name);
-        pnp_path
-            .replace('#', "\\")
-            .eq_ignore_ascii_case(instance_name)
-    }
-
-    pub(super) fn read_all() -> Result<Vec<(String, u8)>, String> {
+    pub(super) fn read_all() -> Result<Vec<(String, u32)>, String> {
         with_service(read_brightness)
     }
 
-    fn read_brightness(service: &IWbemServices) -> Result<Vec<(String, u8)>, String> {
+    fn read_brightness(service: &IWbemServices) -> Result<Vec<(String, u32)>, String> {
         let displays = query(
             service,
             "SELECT InstanceName, CurrentBrightness FROM WmiMonitorBrightness WHERE Active = TRUE",
@@ -598,50 +618,90 @@ mod panel {
         while let Some(display) = next(&displays)? {
             let instance = Property::get(&display, w!("InstanceName"))?.string()?;
             let current = Property::get(&display, w!("CurrentBrightness"))?.number()?;
-            if current <= 100 {
-                result.push((instance, current as u8));
-            }
+            // Preserve invalid rows too: a second record must prevent a
+            // first-match write even if that second value is malformed.
+            result.push((instance, current));
         }
         Ok(result)
     }
 
-    pub(super) fn set_brightness(device_path: &str, percent: u8) -> Result<u8, String> {
+    fn read_matching_objects(
+        service: &IWbemServices,
+        query_text: &str,
+        device_path: &str,
+    ) -> Result<(String, IWbemClassObject), String> {
+        let objects = query(service, query_text)?;
+        let mut matches = Vec::new();
+        while let Some(object) = next(&objects)? {
+            let instance = Property::get(&object, w!("InstanceName"))?.string()?;
+            if panel_brightness::matches(device_path, &instance) {
+                matches.push((instance, object));
+            }
+        }
+        panel_brightness::unique_match(device_path, matches)?
+            .ok_or_else(|| "Windows could not find the brightness control for this panel.".into())
+    }
+
+    fn ensure_same_panel(device_path: &str, device_name: &str) -> Result<(), String> {
+        let current = target_by_id(device_path)?;
+        if !current.internal
+            || !current
+                .monitor
+                .device_name
+                .eq_ignore_ascii_case(device_name)
+        {
+            return Err(
+                "The built-in display configuration changed. Refresh before making a change."
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn set_brightness(
+        device_path: &str,
+        device_name: &str,
+        percent: u8,
+    ) -> Result<u8, String> {
         with_service(|service| {
-            let displays = query(
+            let (instance, display) = read_matching_objects(
                 service,
                 "SELECT InstanceName, CurrentBrightness, Level FROM WmiMonitorBrightness WHERE Active = TRUE",
+                device_path,
             )?;
-            let mut brightness = None;
-            while let Some(display) = next(&displays)? {
-                let instance = Property::get(&display, w!("InstanceName"))?.string()?;
-                if matches(device_path, &instance) {
-                    let current = Property::get(&display, w!("CurrentBrightness"))?.number()?;
-                    let levels = Property::get(&display, w!("Level"))?;
-                    brightness = levels.closest_level(percent)?;
-                    if let Some(level) = brightness
-                        && u32::from(level) == current
-                    {
-                        return Ok(level);
-                    }
-                    break;
-                }
+            let current = Property::get(&display, w!("CurrentBrightness"))?.number()?;
+            let levels = Property::get(&display, w!("Level"))?.levels()?;
+            let brightness = panel_brightness::choose_level(&levels, current, percent)?;
+            ensure_same_panel(device_path, device_name)?;
+            if u32::from(brightness) == current {
+                return Ok(brightness);
             }
-            let brightness =
-                brightness.ok_or("Windows could not find a brightness level for this panel.")?;
 
-            let methods = query(
+            let (method_instance, method) = read_matching_objects(
                 service,
                 "SELECT * FROM WmiMonitorBrightnessMethods WHERE Active = TRUE",
+                device_path,
             )?;
-            while let Some(method) = next(&methods)? {
-                let instance = Property::get(&method, w!("InstanceName"))?.string()?;
-                if matches(device_path, &instance) {
-                    let path = Property::get(&method, w!("__RELPATH"))?.string()?;
-                    apply_brightness(service, &path, device_path, brightness)?;
-                    return Ok(brightness);
-                }
+            // Both WMI classes identify the specific instance. Do not
+            // translate an ambiguous provider suffix into a write target.
+            if !instance.eq_ignore_ascii_case(&method_instance) {
+                return Err("Windows reported a different panel brightness control instance. No change was made.".into());
             }
-            Err("Windows could not find the brightness control for this panel.".into())
+            let path = Property::get(&method, w!("__RELPATH"))?.string()?;
+            apply_brightness(service, &path, device_path, device_name, brightness)?;
+            // Even ReturnValue 0 only indicates that the request succeeded;
+            // read CurrentBrightness for this exact instance to report it.
+            panel_brightness::confirm_brightness(
+                device_path,
+                &instance,
+                brightness,
+                || {
+                    let rows = read_brightness(service)?;
+                    ensure_same_panel(device_path, device_name)?;
+                    Ok(rows)
+                },
+                || std::thread::sleep(std::time::Duration::from_millis(125)),
+            )
         })
     }
 
@@ -649,6 +709,7 @@ mod panel {
         service: &IWbemServices,
         path: &str,
         device_path: &str,
+        device_name: &str,
         brightness: u8,
     ) -> Result<(), String> {
         let mut class = None;
@@ -697,6 +758,9 @@ mod panel {
             params
                 .Put(w!("Brightness"), 0, &level, 0)
                 .map_err(wmi_error)?;
+            // Class/method lookup may be slow. Recheck the display route
+            // immediately before executing the brightness control method.
+            ensure_same_panel(device_path, device_name)?;
             service
                 .ExecMethod(
                     &BSTR::from(path),
@@ -712,27 +776,15 @@ mod panel {
 
         if let Some(result) = result {
             let status = Property::get(&result, w!("ReturnValue"))?.number()?;
-            return if status == 0 {
-                Ok(())
-            } else {
-                Err(format!(
+            if status != 0 {
+                return Err(format!(
                     "Windows rejected the panel brightness change (code {status})."
-                ))
-            };
-        }
-
-        // Some WMI providers apply this method asynchronously and omit its output object.
-        // Confirm the requested level before updating the slider in that case.
-        for _ in 0..8 {
-            std::thread::sleep(std::time::Duration::from_millis(125));
-            if read_brightness(service)?
-                .iter()
-                .any(|(instance, value)| *value == brightness && matches(device_path, instance))
-            {
-                return Ok(());
+                ));
             }
         }
-        Err("Windows did not confirm the panel brightness change.".into())
+        // Some WMI providers apply the method asynchronously and omit its
+        // output object. Explicit readback is required in either case.
+        Ok(())
     }
 
     fn with_service<T>(
@@ -823,18 +875,17 @@ mod panel {
             unsafe { VariantToUInt32(&self.0) }.map_err(wmi_error)
         }
 
-        fn closest_level(&self, percent: u8) -> Result<Option<u8>, String> {
+        fn levels(&self) -> Result<Vec<u8>, String> {
             let count = unsafe { VariantGetElementCount(&self.0) };
-            if count == 0 {
-                return Ok(None);
+            // A percentage has at most 101 distinct levels. Bound a
+            // malformed provider's reported count before allocating.
+            if !(1..=101).contains(&count) {
+                return Err("Windows returned an invalid panel brightness level count.".into());
             }
             let mut levels = vec![0u8; count as usize];
             unsafe { VariantToBuffer(&self.0, levels.as_mut_ptr().cast(), count) }
                 .map_err(wmi_error)?;
-            Ok(levels
-                .into_iter()
-                .filter(|&level| level <= 100)
-                .min_by_key(|level| level.abs_diff(percent)))
+            Ok(levels)
         }
     }
 
@@ -896,7 +947,13 @@ mod tests {
     #[test]
     fn matches_panel_instance_by_full_pnp_identity() {
         let device = r"\\?\DISPLAY#AUO1234#4&1&0&UID7#{address}";
-        assert!(panel::matches(device, r"Display\AUO1234\4&1&0&UID7_0"));
-        assert!(!panel::matches(device, r"Display\AUO1234\4&1&0&UID70_0"));
+        assert!(panel_brightness::matches(
+            device,
+            r"Display\AUO1234\4&1&0&UID7_0"
+        ));
+        assert!(!panel_brightness::matches(
+            device,
+            r"Display\AUO1234\4&1&0&UID70_0"
+        ));
     }
 }

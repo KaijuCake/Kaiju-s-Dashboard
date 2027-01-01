@@ -273,6 +273,7 @@ fn direct_or_disconnected_companion_readings_cannot_enter_numeric_summary() {
         devices: vec![stale.clone()],
         state: ScanState::Ready,
         provider_note: None,
+        source_deadline: None,
     };
     assert!(raw.lowest_connected().is_none());
     assert!(!raw.summary().contains("1%"));
@@ -336,4 +337,23 @@ fn voltage_estimates_never_override_verified_exact_values() {
     let estimate = PeripheralSnapshot::ready(vec![measured]);
     assert!(estimate.lowest_connected().unwrap().source.is_estimate());
     assert!(estimate.summary().contains("~50%"));
+}
+
+#[test]
+fn upstream_expired_snapshot_never_exposes_current_battery() {
+    use std::time::{Duration, Instant};
+    let now = Instant::now();
+    let mut mouse = device("batteryhub:mouse", None, "Mouse", true, Some(44));
+    mouse.source = BatterySource::BatteryHubSnapshot;
+    let data = PeripheralSnapshot::ready(vec![mouse]);
+    let expired = data.clone().with_source_deadline(now);
+    let renewed = data
+        .clone()
+        .with_source_deadline(now + Duration::from_secs(60));
+    assert!(expired.same_content(&renewed));
+    assert!(!expired.source_fresh_at(now));
+    assert!(renewed.source_fresh_at(now));
+    assert!(expired.lowest_connected().is_none());
+    assert!(expired.summary().contains("out of date"));
+    assert!(!expired.summary().contains("44%"));
 }

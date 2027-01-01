@@ -102,6 +102,7 @@ mod native {
     struct Reading {
         entries: Vec<WidgetEntry>,
         scanned: Option<Instant>,
+        source_deadline: Option<Instant>,
         summary: String,
     }
     impl Default for Reading {
@@ -114,6 +115,7 @@ mod native {
                     estimated: false,
                 }],
                 scanned: None,
+                source_deadline: None,
                 summary: "Peripheral batteries not checked".into(),
             }
         }
@@ -365,6 +367,7 @@ mod native {
             self.state.reading.replace(Reading {
                 entries,
                 scanned: fresh.then(Instant::now),
+                source_deadline: snapshot.source_deadline,
                 summary,
             });
             if old_count != count {
@@ -390,6 +393,7 @@ mod native {
                 return;
             }
             reading.scanned = None;
+            reading.source_deadline = None;
             for entry in &mut reading.entries {
                 entry.percent = None;
                 entry.estimated = false;
@@ -454,9 +458,12 @@ mod native {
                 let reading = self.state.reading.borrow();
                 (
                     reading.entries.len(),
-                    reading
-                        .scanned
-                        .is_some_and(|t| t.elapsed() >= READING_MAX_AGE),
+                    reading.scanned.is_some_and(|t| {
+                        t.elapsed() >= READING_MAX_AGE
+                            || reading
+                                .source_deadline
+                                .is_some_and(|deadline| Instant::now() >= deadline)
+                    }),
                 )
             };
             if count == 0 {
@@ -741,7 +748,14 @@ mod native {
                     palette.separator,
                 );
             }
-            let percent = current_percent(entry.percent, reading.scanned.map(|t| t.elapsed()));
+            let percent = if reading
+                .source_deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
+            {
+                None
+            } else {
+                current_percent(entry.percent, reading.scanned.map(|t| t.elapsed()))
+            };
             let glyph_x = left + p(dt::RELATED);
             let glyph_y = card.top + (card.bottom - card.top - p(dt::PANEL_INSET)) / 2;
             draw_category(

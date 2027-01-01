@@ -1043,6 +1043,7 @@ fn native_dashboard_scroll_tabs_focus_and_mock_controls() {
         })
         .expect("native audio slider made no command");
     assert_eq!((&audio.0[..], audio.1), ("mock-b", 70));
+    assert!(full_control_text(f.dashboard().advanced.audio_note).contains("Applying"));
     assert_eq!(
         unsafe { IsWindowEnabled(audio_combo) },
         0,
@@ -1055,6 +1056,7 @@ fn native_dashboard_scroll_tabs_focus_and_mock_controls() {
         result: Ok(69),
     });
     assert_eq!(track_value(audio_track), 69);
+    assert!(!full_control_text(f.dashboard().advanced.audio_note).contains("Applying"));
     f.event(Event::Audio(Ok(vec![audio_endpoints().remove(0)])));
     assert!(
         combo_index(audio_combo).is_none(),
@@ -1064,6 +1066,27 @@ fn native_dashboard_scroll_tabs_focus_and_mock_controls() {
     f.choose(audio_combo, 0);
     assert_eq!(track_value(audio_track), 35);
     assert_ne!(unsafe { IsWindowEnabled(audio_track) }, 0);
+    assert!(
+        full_control_text(f.dashboard().advanced.audio_note)
+            .contains("Default output is unchanged")
+    );
+    // A failed scan must remove the disconnected device from the slider's
+    // accessible name just as the visible selection and value disappear.
+    f.event(Event::Audio(Err("Mock output enumeration failed".into())));
+    assert!(combo_index(audio_combo).is_none());
+    assert_eq!(unsafe { IsWindowEnabled(audio_track) }, 0);
+    assert!(msaa_name(audio_track).contains("no output selected"));
+    assert!(full_control_text(f.dashboard().advanced.audio_note).contains("enumeration failed"));
+    f.event(Event::Audio(Ok(audio_endpoints())));
+    assert!(combo_index(audio_combo).is_none());
+    f.choose(audio_combo, 0);
+    assert_eq!(track_value(audio_track), 35);
+    assert_ne!(unsafe { IsWindowEnabled(audio_track) }, 0);
+    assert!(msaa_name(audio_track).contains("Audio output A"));
+    assert!(
+        full_control_text(f.dashboard().advanced.audio_note)
+            .contains("Default output is unchanged")
+    );
 
     // Repeat responsive layouts at a narrow client width and a 150%-DPI
     // proxy. Check native option row containment and no hidden-tab leakage.
@@ -1195,6 +1218,7 @@ fn native_dashboard_scroll_tabs_focus_and_mock_controls() {
     assert_eq!(f.dashboard().cards[0].sliders[0].track, first_slider);
     assert!(unsafe { IsWindow(first_slider) } != 0);
     // Design-only checks run through the same real fixture and mocked worker.
+    verify_color_readback(&f);
     verify_device_page(&f);
     verify_batteryhub_page(&f);
     verify_logitech_page(&f);
@@ -1232,6 +1256,87 @@ fn native_dashboard_scroll_tabs_focus_and_mock_controls() {
         )),
         "smoke test attempted an unintended hardware action"
     );
+}
+
+// A color preset may change both percentages and available hardware
+// controls. Through the actual native event path, verify the targeted
+// readback updates that card without rolling back unrelated slider writes.
+fn verify_color_readback(f: &Fixture) {
+    f.tab(Page::Monitors);
+    let originals: Vec<_> = f
+        .dashboard()
+        .cards
+        .iter()
+        .map(|card| card.monitor.clone())
+        .collect();
+    let mut changed = originals[1].clone();
+    let target = changed.id.clone();
+    let other = originals[2].id.clone();
+    let old_track = f.dashboard().cards[1].sliders[0].track;
+    let other_track = f.dashboard().cards[2].sliders[0].track;
+    {
+        let mut d = f.dashboard_mut();
+        let slider = &mut d.cards[2].sliders[0];
+        slider.pending = Some((999, 61));
+        unsafe { SendMessageW(other_track, TBM_SETPOS, 1, 61) };
+        slider.show_value(61);
+    }
+    f.event(Event::SetResult {
+        id: other,
+        setting: Setting::Brightness,
+        percent: 61,
+        request: 999,
+        result: Ok(61),
+    });
+    assert_eq!(track_value(other_track), 61);
+    changed.brightness = Some(85);
+    let send = |updated: Monitor| {
+        f.dashboard_mut().advanced.ddc_busy = true;
+        f.event(Event::DdcChanged {
+            id: target.clone(),
+            control: DdcControl::ColorPreset,
+            result: Ok(crate::ddc_controls::Change {
+                current: Some(5),
+                message: "Color preset confirmed.".into(),
+            }),
+            readback: Some(Ok(updated)),
+        });
+    };
+    send(changed.clone());
+    {
+        let d = f.dashboard();
+        assert!(!d.advanced.ddc_busy);
+        assert_eq!(
+            d.cards[1].sliders[0].track, old_track,
+            "unchanged capability churned HWND"
+        );
+        assert_eq!(track_value(old_track), 85);
+        assert_eq!(
+            track_value(other_track),
+            61,
+            "color mode readback reverted unrelated slider"
+        );
+    }
+    changed.contrast = None;
+    send(changed);
+    {
+        let d = f.dashboard();
+        assert!(
+            !d.cards[1]
+                .sliders
+                .iter()
+                .any(|slider| slider.setting == Setting::Contrast),
+            "color mode locked contrast but stale control remained available"
+        );
+        assert_eq!(d.cards[1].monitor.brightness, Some(85));
+        assert_eq!(track_value(d.cards[2].sliders[0].track), 61);
+        assert_eq!(d.cards.len(), originals.len());
+    }
+    f.events([
+        Event::DisplayMap(Ok(tiles(&originals))),
+        Event::Monitors(originals),
+    ]);
+    f.tab(Page::Displays);
 }
 
 // Design acceptance checks use actual HWND bounds and GDI font metrics.
@@ -1874,6 +1979,48 @@ fn verify_batteryhub_page(f: &Fixture) {
         }
         verify_fields(&d, d.dpi);
     }
+    // A deadline-only renewal does not re-create cards. A freshness-only
+    // timer then expires a stalled scan without submitting more device I/O.
+    use std::time::{Duration, Instant};
+    let battery = f.dashboard().devices.cards[0].battery;
+    let generation = refresh_mock_peripheral_read(f);
+    let renewed = snapshot
+        .clone()
+        .with_source_deadline(Instant::now() + Duration::from_secs(45));
+    f.event(Event::Peripherals {
+        generation,
+        result: Ok(renewed.clone()),
+    });
+    assert_eq!(f.dashboard().devices.snapshot, renewed);
+    assert_eq!(f.dashboard().devices.cards[0].battery, battery);
+    let pending = refresh_mock_peripheral_read(f);
+    f.dashboard_mut().devices.snapshot.source_deadline = Some(Instant::now());
+    unsafe {
+        SendMessageW(f.hwnd, WM_TIMER, PERIPHERAL_FRESHNESS_TIMER, 0);
+    }
+    f.pump();
+    assert_eq!(f.dashboard().devices.pending, Some(pending));
+    assert!(
+        f.drain_commands()
+            .iter()
+            .all(|command| !matches!(command, Command::ReadPeripherals { .. }))
+    );
+    {
+        let d = f.dashboard();
+        assert!(d.devices.cards.iter().all(|card| card.bar.is_none()));
+        for (card, device) in d.devices.cards.iter().zip(&d.devices.snapshot.devices) {
+            if device.source.is_batteryhub() {
+                let caption = full_control_text(card.battery);
+                assert!(caption.contains("Out of date"));
+                assert!(!caption.contains('%'));
+            }
+        }
+        verify_fields(&d, d.dpi);
+    }
+    f.event(Event::Peripherals {
+        generation: pending,
+        result: Ok(snapshot.clone()),
+    });
     let generation = refresh_mock_peripheral_read(f);
     f.event(Event::Peripherals {
         generation,
@@ -3146,6 +3293,15 @@ fn verify_live_resize(f: &Fixture) {
                     "live resize {}: requested {width}×{height} DIP, {dpi} DPI, text {scale}%",
                     page_trace(page),
                 ));
+                // Reveal before changing the viewport, the same state as a
+                // keyboard user already interacting with the focused field.
+                // The resize itself must keep it visible, with NO explicit
+                // reveal after SetWindowPos to mask clipping.
+                f.dashboard_mut().reveal_focus(focus);
+                f.pump();
+                let before = relative_rect(focus, f.dashboard().view);
+                let before_h = client_rect(f.dashboard().view).bottom;
+                assert!(before.3 > 0 && before.1 < before_h);
                 f.resize_client(px(width), px(height));
                 {
                     let actual = client_rect(f.hwnd);
@@ -3187,10 +3343,8 @@ fn verify_live_resize(f: &Fixture) {
                     assert_visible(focus);
                     assert_eq!(unsafe { GetFocus() }, focus, "resize lost keyboard focus");
                 }
-                // A focused native control must remain reachable after a
-                // breakpoint or short-window transition, even if scrolled.
-                f.dashboard_mut().reveal_focus(focus);
-                f.pump();
+                // No manual revelation after reflow: inspect the actual
+                // keyboard focus target's position after the native resize.
                 let view = f.dashboard().view;
                 let r = relative_rect(focus, view);
                 let h = client_rect(view).bottom;
@@ -3206,6 +3360,28 @@ fn verify_live_resize(f: &Fixture) {
                 }
                 f.scroll_message(SB_BOTTOM);
                 assert_eq!(f.dashboard().scroll, max_scroll(&scroll_info(view)));
+                let offscreen = relative_rect(focus, view);
+                let manual_bottom = f.dashboard().scroll;
+                // The reserved scroll gutter means an identical native
+                // viewport must not remeasure all text/control rows twice.
+                let before_client = client_rect(view);
+                CONTENT_PLAN_CALLS.with(|calls| calls.set(0));
+                f.dashboard_mut().reflow();
+                let plans = CONTENT_PLAN_CALLS.with(|calls| calls.get());
+                f.pump();
+                let after_client = client_rect(view);
+                assert_eq!(
+                    (before_client.right, before_client.bottom),
+                    (after_client.right, after_client.bottom)
+                );
+                assert_eq!(plans, 1, "unchanged client geometry measured twice");
+                if offscreen.3 <= 0 {
+                    assert_eq!(
+                        f.dashboard().scroll,
+                        manual_bottom,
+                        "background reflow reset deliberate manual scroll to old focus"
+                    );
+                }
                 f.scroll_message(SB_TOP);
                 assert_eq!(f.dashboard().scroll, 0);
                 assert_eq!(unsafe { GetFocus() }, focus);

@@ -27,6 +27,9 @@ pub struct Layout {
     original: Snapshot,
     trial: Snapshot,
     mode: Option<modes::ModeChange>,
+    // If Windows reported failure and recapture was inconclusive, a guarded
+    // trial survives only to permit rollback. It may never be persisted.
+    apply_error: Option<String>,
 }
 
 impl Layout {
@@ -67,45 +70,56 @@ impl Layout {
     }
 
     fn apply(original: Snapshot, trial: Snapshot, action: &str) -> Result<Self, String> {
-        trial.set(SDC_APPLY, action)?;
-        // Drivers may reorder mode tables, and another program or hotplug
-        // may also change the topology during the native call. Confirm the
-        // observed arrangement before adopting it as our rollback target.
+        // A failed native status does not prove that no screen was moved.
+        // Recapture even on error: a partial driver apply must still have an
+        // original snapshot and a guarded rollback path.
+        let applied = trial.set(SDC_APPLY, action);
         if let Ok(observed) = Snapshot::capture() {
-            match observed.matches(&trial) {
-                Ok(true) => {
+            match classify_arrangement_apply(applied.is_ok(), &original, &trial, &observed) {
+                ArrangementAfterApply::Adopt => {
                     return Ok(Self {
                         original,
                         trial: observed,
                         mode: None,
+                        apply_error: None,
                     });
                 }
-                Ok(false) => {
-                    match observed.matches(&original) {
-                        Ok(true) => return Err(
-                            "Windows did not change the display arrangement. Nothing was saved."
-                                .into(),
-                        ),
-                        Ok(false) => {
-                            // If Windows applied only some of our exact positions,
-                            // undo them immediately. If another program changed an
-                            // unrelated arrangement or display, do not overwrite it.
-                            if observed
-                                .positions_at_known_locations(&original, &trial)
-                                .unwrap_or(false)
-                            {
-                                let restored = Self::restore_positions(observed, &original);
-                                return Err(match restored {
-                                Ok(()) => "Windows applied only part of the arrangement. The previous arrangement was restored.".into(),
-                                Err(error) => format!("Windows applied only part of the arrangement. Nothing was saved. {error}"),
-                            });
-                            }
-                            return Err("Windows reported a different arrangement after preview. Nothing was saved by the dashboard. Review Windows Display settings before arranging the displays again.".into());
-                        }
-                        Err(_) => {}
-                    }
+                ArrangementAfterApply::Unchanged => {
+                    return Err(applied.err().unwrap_or_else(|| {
+                        "Windows did not change the display arrangement. Nothing was saved.".into()
+                    }));
                 }
-                Err(_) => {}
+                ArrangementAfterApply::Restore => {
+                    let message = applied.err().unwrap_or_else(|| {
+                        "Windows applied only part of the display arrangement.".into()
+                    });
+                    return match Self::restore_positions(observed, &original) {
+                        Ok(()) => Err(format!("{message} The previous arrangement was restored.")),
+                        Err(error) => {
+                            // This partial arrangement was attributable to our
+                            // attempt. Keep a guarded rollback-only transaction
+                            // if the immediate repair failed. A fresh capture
+                            // will still reject unrelated/hotplug changes.
+                            Ok(Self {
+                                original,
+                                trial,
+                                mode: None,
+                                apply_error: Some(format!(
+                                    "{message} Immediate rollback failed. {error}"
+                                )),
+                            })
+                        }
+                    };
+                }
+                ArrangementAfterApply::Unrelated => {
+                    let message = applied.err().unwrap_or_else(|| {
+                        "Windows reported a different arrangement after preview.".into()
+                    });
+                    return Err(format!(
+                        "{message} Nothing was saved by the dashboard. Review Windows Display settings before arranging the displays again."
+                    ));
+                }
+                ArrangementAfterApply::Unverified => {}
             }
         }
         // If a transient query failure prevented verification, retain the
@@ -115,10 +129,19 @@ impl Layout {
             original,
             trial,
             mode: None,
+            apply_error: applied.err(),
         })
     }
 
     pub fn preview_map(&self) -> Result<Vec<DisplayTile>, String> {
+        if let Some(error) = &self.apply_error {
+            // The existing DisplayMap error path leaves map_fresh false,
+            // disables Keep, and displays our message with the countdown.
+            // Revert remains available; the worker retains its timeout.
+            return Err(format!(
+                "{error} This preview cannot be kept. Rollback is pending."
+            ));
+        }
         let current = Snapshot::capture()?;
         if !self.matches_trial(&current)? {
             return Err("Windows changed the arrangement during preview. The dashboard cannot safely save or restore an unrelated layout.".into());
@@ -174,7 +197,15 @@ impl Layout {
         Ok(())
     }
 
+    fn check_persistable(&self) -> Result<(), String> {
+        match &self.apply_error {
+            None => Ok(()),
+            Some(error) => Err(format!("{error} This unverified preview cannot be saved.")),
+        }
+    }
+
     pub fn save_trial(&self) -> Result<(), String> {
+        self.check_persistable()?;
         let current = Snapshot::capture()?;
         if !self.matches_trial(&current)? {
             return Err("The display arrangement changed during the trial. Open Windows Display settings to review it.".into());
@@ -183,6 +214,36 @@ impl Layout {
             SDC_APPLY | SDC_SAVE_TO_DATABASE,
             "save the display arrangement",
         )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ArrangementAfterApply {
+    Adopt,
+    Unchanged,
+    Restore,
+    Unrelated,
+    Unverified,
+}
+
+fn classify_arrangement_apply(
+    applied: bool,
+    original: &Snapshot,
+    trial: &Snapshot,
+    observed: &Snapshot,
+) -> ArrangementAfterApply {
+    // Never adopt a trial when SetDisplayConfig reported failure, even if
+    // the positions happen to be what we requested. If the observed change
+    // is attributable to this attempt, restore it instead.
+    match (observed.matches(original), observed.matches(trial)) {
+        (Ok(true), _) => ArrangementAfterApply::Unchanged,
+        (Ok(false), Ok(true)) if applied => ArrangementAfterApply::Adopt,
+        (Ok(false), Ok(_)) => match observed.positions_at_known_locations(original, trial) {
+            Ok(true) => ArrangementAfterApply::Restore,
+            Ok(false) => ArrangementAfterApply::Unrelated,
+            Err(_) => ArrangementAfterApply::Unverified,
+        },
+        _ => ArrangementAfterApply::Unverified,
     }
 }
 

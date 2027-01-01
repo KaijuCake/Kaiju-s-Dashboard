@@ -1,5 +1,5 @@
 //! Read-only peripheral battery data. Voltage-derived estimates are explicitly identified; unknown is never a synthetic percentage.
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum DeviceCategory {
@@ -140,6 +140,9 @@ pub struct PeripheralSnapshot {
     pub state: ScanState,
     /// Nonfatal provider issue, separate from the valid inventory state.
     pub provider_note: Option<String>,
+    /// Optional upstream authority deadline. A companion export is older
+    /// than the local scan; its remaining validity cannot be reset by reread.
+    pub source_deadline: Option<Instant>,
 }
 impl PeripheralSnapshot {
     pub fn ready(devices: Vec<PeripheralDevice>) -> Self {
@@ -147,6 +150,7 @@ impl PeripheralSnapshot {
             devices: normalize_devices(devices),
             state: ScanState::Ready,
             provider_note: None,
+            source_deadline: None,
         }
     }
     pub fn unsupported() -> Self {
@@ -154,6 +158,7 @@ impl PeripheralSnapshot {
             devices: Vec::new(),
             state: ScanState::Unsupported,
             provider_note: None,
+            source_deadline: None,
         }
     }
     pub fn failed(previous: Option<&Self>, error: impl Into<String>) -> Self {
@@ -171,12 +176,14 @@ impl PeripheralSnapshot {
                 devices: previous.devices.clone(),
                 state: ScanState::Stale(error),
                 provider_note: None,
+                source_deadline: None,
             }
         } else {
             Self {
                 devices: Vec::new(),
                 state: ScanState::Error(error),
                 provider_note: None,
+                source_deadline: None,
             }
         }
     }
@@ -185,8 +192,20 @@ impl PeripheralSnapshot {
         self.provider_note = (!clean.is_empty()).then_some(clean);
         self
     }
+    pub fn with_source_deadline(mut self, deadline: Instant) -> Self {
+        self.source_deadline = Some(deadline);
+        self
+    }
+    pub fn source_fresh_at(&self, now: Instant) -> bool {
+        self.source_deadline.is_none_or(|deadline| now < deadline)
+    }
+    pub fn same_content(&self, other: &Self) -> bool {
+        self.devices == other.devices
+            && self.state == other.state
+            && self.provider_note == other.provider_note
+    }
     pub fn lowest_connected(&self) -> Option<&PeripheralDevice> {
-        if self.state != ScanState::Ready {
+        if self.state != ScanState::Ready || !self.source_fresh_at(Instant::now()) {
             return None;
         }
         self.devices
@@ -200,6 +219,9 @@ impl PeripheralSnapshot {
             ScanState::Unsupported => "Peripheral battery reporting unavailable".into(),
             ScanState::Error(_) => "Peripheral battery scan failed".into(),
             ScanState::Stale(_) => "Peripheral batteries: last scan failed (outdated)".into(),
+            ScanState::Ready if !self.source_fresh_at(Instant::now()) => {
+                "Peripheral batteries: source reading out of date".into()
+            }
             ScanState::Ready => {
                 if let Some(d) = self.lowest_connected() {
                     let unknown = self

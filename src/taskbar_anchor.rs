@@ -79,6 +79,20 @@ pub struct Anchor {
     pub rect: Rect,
     pub dpi: u32,
     pub taskbar_hwnd: usize,
+    // Store the actual window (not its clipped/corroborated intersection)
+    // and monitor observed alongside the accessibility snapshot. Geometry
+    // changes invalidate occupancy evidence even if the old gap still lies
+    // wholly inside a resized bar's bounds.
+    taskbar_window: Rect,
+    monitor: Rect,
+}
+impl Anchor {
+    fn same_geometry(self, taskbar_window: Rect, monitor: Rect) -> bool {
+        self.taskbar_window == taskbar_window
+            && self.monitor == monitor
+            && taskbar_window.contains(self.rect)
+            && monitor.contains(self.rect)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -355,6 +369,7 @@ mod native {
         hwnd: HWND,
         pid: u32,
         rect: Rect,
+        window: Rect,
         monitor: Rect,
         dpi: u32,
     }
@@ -472,6 +487,7 @@ mod native {
             hwnd,
             pid,
             rect,
+            window: actual,
             monitor,
             dpi,
         })
@@ -634,10 +650,12 @@ mod native {
             || window_pid(hwnd) != window_pid(shell)
             || unsafe { IsWindowVisible(hwnd) } == 0
             || unsafe { GetDpiForWindow(hwnd) } != anchor.dpi
-            || !window_rect(hwnd).is_some_and(|r| r.contains(anchor.rect))
         {
             return false;
         }
+        let Some(window) = window_rect(hwnd) else {
+            return false;
+        };
         let mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) };
         let mut info = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
@@ -646,7 +664,7 @@ mod native {
         if mon.is_null()
             || unsafe { GetMonitorInfoW(mon, &mut info) } == 0
             || info.dwFlags & MONITORINFOF_PRIMARY == 0
-            || !win_rect(info.rcMonitor).contains(anchor.rect)
+            || !anchor.same_geometry(window, win_rect(info.rcMonitor))
         {
             return false;
         }
@@ -723,6 +741,8 @@ mod native {
                 rect,
                 dpi: bar.dpi,
                 taskbar_hwnd: bar.hwnd as usize,
+                taskbar_window: bar.window,
+                monitor: bar.monitor,
             },
             index,
         ))
@@ -771,6 +791,30 @@ mod tests {
         assert!(structural_identity("Taskbar.TaskbarFrame", ""));
         assert!(region_identity("", "SystemTrayFrame"));
         assert!(!structural_identity("Custom", "OverflowButton"));
+    }
+
+    #[test]
+    fn a_moved_or_resized_bar_invalidates_cached_gap_even_when_it_contains_it() {
+        let anchor = Anchor {
+            rect: r(1498, 1040, 1586, 1072),
+            dpi: 96,
+            taskbar_hwnd: 1,
+            taskbar_window: BAR,
+            monitor: MON,
+        };
+        assert!(anchor.same_geometry(BAR, MON));
+        // All three changed geometries still contain the old overlay.
+        for changed in [
+            r(0, 1024, 1920, 1080),
+            r(8, 1032, 1920, 1080),
+            r(0, 1032, 1916, 1080),
+        ] {
+            assert!(changed.contains(anchor.rect));
+            assert!(!anchor.same_geometry(changed, MON));
+        }
+        let larger_monitor = r(0, 0, 1920, 1200);
+        assert!(larger_monitor.contains(anchor.rect));
+        assert!(!anchor.same_geometry(BAR, larger_monitor));
     }
 
     #[test]
