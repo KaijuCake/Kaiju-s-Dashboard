@@ -1095,6 +1095,11 @@ fn native_dashboard_scroll_tabs_focus_and_mock_controls() {
     f.resize_client(480, 440);
     for page in [Page::Displays, Page::Monitors, Page::Audio, Page::Devices] {
         f.tab(page);
+        if page == Page::Audio && f.dashboard().advanced.audio_loading {
+            // A real worker finishes the dedicated request even if the
+            // user switches pages. Keep the mock request lifecycle intact.
+            f.event(Event::Audio(Ok(audio_endpoints())));
+        }
         let d = f.dashboard();
         for nav in d.advanced.nav {
             let r = relative_rect(nav, f.hwnd);
@@ -1329,6 +1334,10 @@ fn verify_deferred_window_actions(f: &Fixture) {
 
 fn verify_audio_visibility_polling(f: &Fixture) {
     f.tab(Page::Displays);
+    if f.dashboard().advanced.audio_loading {
+        f.event(Event::Audio(Ok(audio_endpoints())));
+    }
+    assert!(!f.dashboard().advanced.audio_loading && !f.dashboard().audio_polling);
     f.drain_commands();
     f.tab(Page::Audio);
     let reads = |commands: Vec<Command>| {
