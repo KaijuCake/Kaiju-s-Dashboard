@@ -6,13 +6,13 @@ use std::sync::{
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::audio::AudioController;
 use crate::commands::{Command, Event};
 use crate::layout::{self, Layout};
 use crate::model::Setting;
 use crate::monitors;
 use crate::presets::PresetStore;
 use crate::profiles::ProfileStore;
+use crate::topology_windows::{self, TopologyPreview};
 
 // Sliders update optimistically in the UI, while the worker coalesces a burst
 // into one hardware write. Bound the delay even during a long continuous
@@ -89,7 +89,7 @@ impl Worker {
 
     pub fn submit(&self, command: Command) {
         // Peripheral enumeration is read-only and may stall inside an OS
-        // driver. It never shares the timed rollback/display/audio queue.
+        // driver. It never shares the timed rollback/display queue.
         // The mock channel intentionally bypasses this routing.
         if let Some(scanner) = &self.peripheral_scanner {
             match command {
@@ -360,15 +360,34 @@ fn publish_map(publish: &impl Fn(Event)) {
     publish(Event::DisplayMap(layout::display_map()));
 }
 
-fn publish_finished(result: Result<(), String>, stopping: &AtomicBool, publish: &impl Fn(Event)) {
+fn publish_topology(publish: &impl Fn(Event)) {
+    publish(Event::Topology(topology_windows::read_inventory()));
+}
+
+fn publish_finished(
+    result: Result<(), String>,
+    topology_trial: bool,
+    stopping: &AtomicBool,
+    publish: &impl Fn(Event),
+) {
     publish(Event::LayoutFinished(result));
-    // Rollback is mandatory even on shutdown; a fresh map for the UI is not.
+    // Rollback is mandatory even on shutdown; fresh UI inventory is not.
     if !stopping.load(Ordering::Acquire) {
         publish_map(publish);
+    }
+    // A successful clone intentionally may not have an extended-desktop map.
+    // Always independently refresh the physical targets after a topology
+    // operation, including failed/rolled-back operations.
+    if topology_trial && !stopping.load(Ordering::Acquire) {
+        publish_topology(publish);
     }
 }
 
 fn publish_refresh(stopping: &AtomicBool, publish: &impl Fn(Event)) {
+    if stopping.load(Ordering::Acquire) {
+        return;
+    }
+    publish_topology(publish);
     if stopping.load(Ordering::Acquire) {
         return;
     }
@@ -394,35 +413,39 @@ fn flush_pending<T>(pending: &mut Vec<T>, stopping: &AtomicBool, mut apply: impl
     !stopping.load(Ordering::Acquire)
 }
 
-fn timeout(saved: &Layout) -> Result<(), String> {
+// Exactly one native display transaction may be live. Both kinds own
+// their original/current topology and reverify Keep/rollback independently.
+enum DisplayTrial {
+    Arrangement(Layout),
+    Topology(TopologyPreview),
+}
+
+impl DisplayTrial {
+    fn topology_trial(&self) -> bool {
+        matches!(self, Self::Topology(_))
+    }
+
+    fn restore(&self) -> Result<(), String> {
+        match self {
+            Self::Arrangement(saved) => saved.restore(),
+            Self::Topology(saved) => saved.restore(),
+        }
+    }
+
+    fn save_trial(&self, deadline: Instant, stopping: &AtomicBool) -> Result<(), String> {
+        match self {
+            Self::Arrangement(saved) => saved.save_trial(deadline, stopping),
+            Self::Topology(saved) => saved.save_trial(deadline, stopping),
+        }
+    }
+}
+
+fn timeout(saved: &DisplayTrial) -> Result<(), String> {
     saved.restore().and(Err(
         "Previous arrangement restored. The confirmation timed out.".into(),
     ))
 }
 
-struct PendingAudio {
-    id: String,
-    percent: u8,
-    request: u64,
-    first_queued: Instant,
-    deadline: Instant,
-}
-fn with_audio_controller<T>(
-    controller: &mut Option<AudioController>,
-    operate: impl FnOnce(&AudioController) -> Result<T, String>,
-) -> Result<T, String> {
-    if controller.is_none() {
-        *controller = Some(AudioController::new()?);
-    }
-    let result = operate(controller.as_ref().expect("initialized"));
-    if result.is_err() {
-        // An unplugged endpoint or restarted audio service can invalidate
-        // the cached COM enumerator. Reopen it for the next explicit request.
-        // Never retry a mutation: it may have succeeded before readback failed.
-        *controller = None;
-    }
-    result
-}
 fn profile_store(store: &mut Option<ProfileStore>) -> Result<&mut ProfileStore, String> {
     if store.is_none() {
         *store = Some(ProfileStore::load_default()?);
@@ -445,27 +468,6 @@ fn publish_presets(store: &mut Option<PresetStore>, publish: &impl Fn(Event)) {
         preset_store(store).map(|s| s.presets.iter().map(|p| p.name.clone()).collect()),
     ));
 }
-fn read_audio(
-    controller: &mut Option<AudioController>,
-) -> Result<Vec<crate::audio::AudioEndpoint>, String> {
-    with_audio_controller(controller, AudioController::enumerate)
-}
-fn audio_write(
-    write: PendingAudio,
-    controller: &mut Option<AudioController>,
-    stopping: &AtomicBool,
-    publish: &impl Fn(Event),
-) {
-    let result = with_audio_controller(controller, |a| {
-        a.set_volume(&write.id, write.percent, stopping)
-    });
-    publish(Event::AudioVolume {
-        id: write.id,
-        percent: write.percent,
-        request: write.request,
-        result,
-    });
-}
 /// Only equivalent adjacent reads can share a result. Never move a read
 /// past a mutation, preview/confirmation, explicit input switch, or another
 /// different command. When a scan stalls on a driver, this caps the subsequent
@@ -473,13 +475,13 @@ fn audio_write(
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum CoalescedRead {
     Refresh,
-    Audio,
+    Topology,
 }
 
 fn coalesced_read(command: &Command) -> Option<CoalescedRead> {
     match command {
         Command::Refresh => Some(CoalescedRead::Refresh),
-        Command::ReadAudio => Some(CoalescedRead::Audio),
+        Command::ReadTopology => Some(CoalescedRead::Topology),
         _ => None,
     }
 }
@@ -507,12 +509,10 @@ fn coalesce_adjacent_reads(
 }
 
 fn run(commands: Receiver<Command>, stopping: &AtomicBool, publish: impl Fn(Event)) {
-    let mut audio = None;
     let mut profiles = None;
     let mut presets = None;
-    let mut audio_writes: Vec<PendingAudio> = Vec::new();
     let mut writes: Vec<PendingWrite> = Vec::new();
-    let mut trial: Option<(Layout, Instant)> = None;
+    let mut trial: Option<(DisplayTrial, Instant)> = None;
     let mut deferred_refresh = false;
     let mut lookahead: Option<Command> = None;
     loop {
@@ -525,20 +525,12 @@ fn run(commands: Receiver<Command>, stopping: &AtomicBool, publish: impl Fn(Even
         let now = Instant::now();
         if trial.as_ref().is_some_and(|(_, deadline)| *deadline <= now) {
             let (saved, _) = trial.take().expect("trial is pending");
-            publish_finished(timeout(&saved), stopping, &publish);
+            publish_finished(timeout(&saved), saved.topology_trial(), stopping, &publish);
             continue;
         }
         if deferred_refresh && trial.is_none() {
             deferred_refresh = false;
-            if !flush_pending(&mut writes, stopping, |write| apply_write(write, &publish))
-                || !flush_pending(&mut audio_writes, stopping, |write| {
-                    audio_write(write, &mut audio, stopping, &publish)
-                })
-            {
-                continue;
-            }
-            publish(Event::AudioFromRefresh(read_audio(&mut audio)));
-            if stopping.load(Ordering::Acquire) {
+            if !flush_pending(&mut writes, stopping, |write| apply_write(write, &publish)) {
                 continue;
             }
             publish_refresh(stopping, &publish);
@@ -553,10 +545,6 @@ fn run(commands: Receiver<Command>, stopping: &AtomicBool, publish: impl Fn(Even
             }
             continue;
         }
-        if let Some(index) = audio_writes.iter().position(|write| write.deadline <= now) {
-            audio_write(audio_writes.remove(index), &mut audio, stopping, &publish);
-            continue;
-        }
         if let Some(index) = writes.iter().position(|write| write.deadline <= now) {
             apply_write(writes.remove(index), &publish);
             continue;
@@ -565,7 +553,6 @@ fn run(commands: Receiver<Command>, stopping: &AtomicBool, publish: impl Fn(Even
         let next_deadline = writes
             .iter()
             .map(|write| write.deadline)
-            .chain(audio_writes.iter().map(|write| write.deadline))
             .chain(trial.iter().map(|(_, deadline)| *deadline))
             .min();
         let command = if let Some(next) = lookahead.take() {
@@ -593,15 +580,7 @@ fn run(commands: Receiver<Command>, stopping: &AtomicBool, publish: impl Fn(Even
                     deferred_refresh = true;
                     continue;
                 }
-                if !flush_pending(&mut writes, stopping, |write| apply_write(write, &publish))
-                    || !flush_pending(&mut audio_writes, stopping, |write| {
-                        audio_write(write, &mut audio, stopping, &publish)
-                    })
-                {
-                    continue;
-                }
-                publish(Event::AudioFromRefresh(read_audio(&mut audio)));
-                if stopping.load(Ordering::Acquire) {
+                if !flush_pending(&mut writes, stopping, |write| apply_write(write, &publish)) {
                     continue;
                 }
                 publish_refresh(stopping, &publish);
@@ -660,38 +639,43 @@ fn run(commands: Receiver<Command>, stopping: &AtomicBool, publish: impl Fn(Even
                 | Command::PreviewMode { .. }
                 | Command::MakePrimary { .. }
                 | Command::RestoreLayout(_)
-                | Command::RestoreLayoutSlot(_)),
+                | Command::RestoreLayoutSlot(_)
+                | Command::PreviewTopology { .. }),
             ) => {
                 if trial.is_some() {
                     continue;
                 }
-                if !flush_pending(&mut writes, stopping, |write| apply_write(write, &publish))
-                    || !flush_pending(&mut audio_writes, stopping, |write| {
-                        audio_write(write, &mut audio, stopping, &publish)
-                    })
-                {
+                if !flush_pending(&mut writes, stopping, |write| apply_write(write, &publish)) {
                     continue;
                 }
+                let topology_trial = matches!(&command, Command::PreviewTopology { .. });
                 let applied = match command {
+                    Command::PreviewTopology { expected, action } => {
+                        topology_windows::preview(&expected, &action).map(DisplayTrial::Topology)
+                    }
                     Command::Swap {
                         expected,
                         first,
                         second,
-                    } => layout::swap_expected(&expected, &first, &second),
+                    } => layout::swap_expected(&expected, &first, &second)
+                        .map(DisplayTrial::Arrangement),
                     Command::Arrange {
                         expected,
                         positions,
-                    } => layout::arrange(&expected, &positions),
+                    } => layout::arrange(&expected, &positions).map(DisplayTrial::Arrangement),
                     Command::PreviewMode {
                         expected,
                         device_name,
                         original,
                         mode,
-                    } => layout::preview_mode(&expected, &device_name, original, mode),
+                    } => layout::preview_mode(&expected, &device_name, original, mode)
+                        .map(DisplayTrial::Arrangement),
                     Command::MakePrimary {
                         expected,
                         device_name,
-                    } => layout::make_primary(&expected, &device_name),
+                    } => {
+                        layout::make_primary(&expected, &device_name).map(DisplayTrial::Arrangement)
+                    }
                     Command::RestoreLayout(name) => {
                         profile_store(&mut profiles).and_then(|store| {
                             let current = layout::display_map()?;
@@ -704,6 +688,7 @@ fn run(commands: Receiver<Command>, stopping: &AtomicBool, publish: impl Fn(Even
                                 &plan.positions,
                                 &plan.primary,
                             )
+                            .map(DisplayTrial::Arrangement)
                         })
                     }
                     Command::RestoreLayoutSlot(slot) => {
@@ -718,6 +703,7 @@ fn run(commands: Receiver<Command>, stopping: &AtomicBool, publish: impl Fn(Even
                                 &plan.positions,
                                 &plan.primary,
                             )
+                            .map(DisplayTrial::Arrangement)
                         })
                     }
                     _ => unreachable!("matched a layout command"),
@@ -731,14 +717,26 @@ fn run(commands: Receiver<Command>, stopping: &AtomicBool, publish: impl Fn(Even
                         if stopping.load(Ordering::Acquire) {
                             continue;
                         }
-                        publish(Event::LayoutPending { deadline });
-                        if !stopping.load(Ordering::Acquire)
-                            && let Some((saved, _)) = &mut trial
-                        {
-                            publish(Event::DisplayMap(saved.preview_map()));
+                        match &mut trial {
+                            Some((DisplayTrial::Arrangement(saved), _)) => {
+                                publish(Event::LayoutPending { deadline });
+                                if !stopping.load(Ordering::Acquire) {
+                                    publish(Event::DisplayMap(saved.preview_map()));
+                                }
+                            }
+                            Some((DisplayTrial::Topology(saved), _)) => {
+                                // The extended-desktop map cannot represent a
+                                // clone, so certify this transaction using the
+                                // physical target/source inventory instead.
+                                let result = saved.verified_inventory();
+                                if !stopping.load(Ordering::Acquire) {
+                                    publish(Event::TopologyPending { deadline, result });
+                                }
+                            }
+                            None => unreachable!("native preview retained"),
                         }
                     }
-                    Err(error) => publish_finished(Err(error), stopping, &publish),
+                    Err(error) => publish_finished(Err(error), topology_trial, stopping, &publish),
                 }
             }
             Ok(Command::ReadModes {
@@ -989,69 +987,16 @@ fn run(commands: Receiver<Command>, stopping: &AtomicBool, publish: impl Fn(Even
                 publish(Event::PresetFinished(result));
             }
             // Production submits these directly to the dedicated scanner,
-            // never through the display/audio queue.
+            // never through the display queue.
             Ok(Command::ReadPeripherals { .. } | Command::CancelPeripherals) => {}
-            Ok(Command::ReadAudio) => {
+            Ok(Command::ReadTopology) => {
                 if trial.is_none() {
-                    // An explicit read after a slider change must observe the
-                    // queued write before it snapshots the endpoint state.
-                    if !flush_pending(&mut audio_writes, stopping, |write| {
-                        audio_write(write, &mut audio, stopping, &publish)
-                    }) {
-                        continue;
-                    }
-                    publish(Event::Audio(read_audio(&mut audio)));
+                    publish_topology(&publish);
                 } else {
-                    publish(Event::Audio(
-                        Err("Finish the display preview first.".into()),
-                    ));
+                    publish(Event::Topology(Err(
+                        "Finish the display preview first.".into()
+                    )));
                 }
-            }
-            Ok(Command::SetAudioVolume {
-                id,
-                percent,
-                request,
-            }) => {
-                if trial.is_some() {
-                    publish(Event::AudioVolume {
-                        id,
-                        percent,
-                        request,
-                        result: Err("Finish the display preview first.".into()),
-                    });
-                    continue;
-                }
-                let now = Instant::now();
-                if let Some(write) = audio_writes.iter_mut().find(|write| write.id == id) {
-                    write.percent = percent;
-                    write.request = request;
-                    write.deadline =
-                        (now + WRITE_DELAY).min(write.first_queued + WRITE_MAX_LATENCY);
-                } else {
-                    audio_writes.push(PendingAudio {
-                        id,
-                        percent,
-                        request,
-                        first_queued: now,
-                        deadline: now + WRITE_DELAY,
-                    });
-                }
-            }
-            Ok(Command::SetAudioMute { id, muted }) => {
-                let result = if trial.is_some() {
-                    Err("Finish the display preview first.".into())
-                } else {
-                    // Preserve the user's explicit action order. Do not let
-                    // mute overtake a queued volume change or combine slider
-                    // requests from opposite sides of this action.
-                    if !flush_pending(&mut audio_writes, stopping, |write| {
-                        audio_write(write, &mut audio, stopping, &publish)
-                    }) {
-                        continue;
-                    }
-                    with_audio_controller(&mut audio, |a| a.set_mute(&id, muted, stopping))
-                };
-                publish(Event::AudioMute { id, muted, result });
             }
             Ok(Command::ReadDdc { id }) => {
                 let result = if trial.is_some() {
@@ -1100,12 +1045,12 @@ fn run(commands: Receiver<Command>, stopping: &AtomicBool, publish: impl Fn(Even
                             }
                         })
                     };
-                    publish_finished(result, stopping, &publish);
+                    publish_finished(result, saved.topology_trial(), stopping, &publish);
                 }
             }
             Ok(Command::RevertLayout) => {
                 if let Some((saved, _)) = trial.take() {
-                    publish_finished(saved.restore(), stopping, &publish);
+                    publish_finished(saved.restore(), saved.topology_trial(), stopping, &publish);
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}

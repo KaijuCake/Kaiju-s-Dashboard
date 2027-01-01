@@ -1,4 +1,5 @@
 use crate::model::{DisplayPosition, DisplayTile, Monitor, Setting};
+use crate::topology_plan::{TopologyAction, TopologyInventory};
 
 pub enum Command {
     Refresh,
@@ -51,7 +52,14 @@ pub enum Command {
     SavePreset(String),
     RemovePreset(String),
     ApplyPreset(String),
-    ReadAudio,
+    /// Explicit display target/source inventory; global Refresh also reads it.
+    ReadTopology,
+    /// Preview an exact operation from a verified physical target inventory.
+    /// Uses the same exclusive Keep/Revert timer as ordinary arrangements.
+    PreviewTopology {
+        expected: TopologyInventory,
+        action: TopologyAction,
+    },
     /// Explicit read request from an active Devices page or enabled tray.
     /// Generations are monotonically advanced by the UI.
     ReadPeripherals {
@@ -59,15 +67,6 @@ pub enum Command {
     },
     /// Drop queued scans and suppress any active request's result.
     CancelPeripherals,
-    SetAudioVolume {
-        id: String,
-        percent: u8,
-        request: u64,
-    },
-    SetAudioMute {
-        id: String,
-        muted: bool,
-    },
     ReadDdc {
         id: String,
     },
@@ -107,25 +106,18 @@ pub enum Event {
     PresetFinished(Result<String, String>),
     /// Fresh brightness-only inventory and actual individual write readbacks.
     LinkedBrightness(Result<(Vec<Monitor>, crate::presets::BatchResult), String>),
-    /// Completes a dedicated Command::ReadAudio request.
-    Audio(Result<Vec<crate::audio::AudioEndpoint>, String>),
-    /// Incidental inventory from a global Refresh. It must not retire a
-    /// newer dedicated audio read that's already queued by the Audio page.
-    AudioFromRefresh(Result<Vec<crate::audio::AudioEndpoint>, String>),
+    /// Connected physical targets, including inactive and cloned targets.
+    /// Independent of whether the extended-desktop map can be displayed.
+    Topology(Result<TopologyInventory, String>),
+    /// A native topology trial is retained for rollback even if verification
+    /// fails. Keep is only available for a verified result.
+    TopologyPending {
+        deadline: std::time::Instant,
+        result: Result<TopologyInventory, String>,
+    },
     Peripherals {
         generation: u64,
         result: Result<crate::peripherals::PeripheralSnapshot, String>,
-    },
-    AudioVolume {
-        id: String,
-        percent: u8,
-        request: u64,
-        result: Result<u8, String>,
-    },
-    AudioMute {
-        id: String,
-        muted: bool,
-        result: Result<bool, String>,
     },
     Ddc {
         id: String,

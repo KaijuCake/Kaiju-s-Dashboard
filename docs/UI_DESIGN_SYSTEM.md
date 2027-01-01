@@ -177,8 +177,9 @@ native control semantics and keyboard interaction.
   track is a slim 4 DIP, the native thumb requests 40 DIP length, and the visible
   neutral raised thumb is up to 24 DIP within Windows-reported hit geometry,
   with a semantic outline and distinct focus/disabled states. The value
-  stays adjacent to the track; mute is a distinct action. Use standard
-  keyboard adjustment behavior, including Home/End and practical
+  stays adjacent to the track. Monitor speaker gain is distinct from system
+  audio and remains a hardware monitor control; headphone battery status
+  belongs in Devices. Use standard keyboard adjustment behavior, including Home/End and practical
   incremental steps, native accessibility values, and pointer/wheel
   isolation. Distinguish requested pending state from confirmed hardware
   value; confirm no unexpected writes when the user scrolls.
@@ -189,8 +190,11 @@ native control semantics and keyboard interaction.
 - Primary display and selected display are separate states, both legible in
   the map and accessible description. Physical screen rectangles, adjacency
   and constraints must retain their true meaning. Cancel and rollback
-  arrangements/modes safely. Never silently apply a preview, register test
-  hotkeys, or make changes to real hardware in UI automation.
+  arrangements, modes and topology safely. Paused targets are not independent
+  desktop rectangles; cloned targets share a desktop source and do not imply
+  independent control routes. Each topology action names its selected physical
+  target/source, exposes an honest supported or unavailable state, and uses the
+  same timed Keep/Revert flow. Never silently apply a preview, register test hotkeys, or make changes to real hardware in UI automation.
 - Use actual Windows names and values; explicitly mark unsupported,
   unavailable, pending or failed hardware settings. Show partial success
   honestly. Keep confirmation for input changes that can disconnect control.
@@ -201,7 +205,7 @@ native control semantics and keyboard interaction.
 The shared tokens have pure tests for one metric lattice, component
 floors and typography roles. Responsive layout tests should exercise actual
 24-span width allocation and stack decisions rather than visual guesswork.
-Existing native Win32 smoke tests must keep mocking display/audio/worker
+Existing native Win32 smoke tests must keep mocking display/monitor/worker
 commands while creating real application HWNDs. Preserve checks for 200
 rapid scroll reversals with no per-child placement churn; mouse wheel,
 focus, viewport clipping/hit tests, popup scroll, resize and page selection;

@@ -203,8 +203,7 @@ impl Fixture {
         let i = match page {
             Page::Displays => 0,
             Page::Monitors => 1,
-            Page::Audio => 2,
-            Page::Devices => 3,
+            Page::Devices => 2,
         };
         let button = self.dashboard().advanced.nav[i];
         self.click(button);
@@ -624,25 +623,6 @@ fn tiles(monitors: &[Monitor]) -> Vec<DisplayTile> {
         .collect()
 }
 
-fn audio_endpoints() -> Vec<AudioEndpoint> {
-    vec![
-        AudioEndpoint {
-            id: "mock-a".into(),
-            name: "Audio output A".into(),
-            volume: 35,
-            muted: false,
-            is_default: true,
-        },
-        AudioEndpoint {
-            id: "mock-b".into(),
-            name: "Audio output B".into(),
-            volume: 65,
-            muted: false,
-            is_default: false,
-        },
-    ]
-}
-
 struct Counts {
     layout: Cell<u32>,
     positions: Cell<u32>,
@@ -710,26 +690,24 @@ fn native_dashboard_scroll_tabs_focus_and_mock_controls() {
     let f = Fixture::new();
     let monitors: Vec<_> = (0..8).map(monitor).collect();
     f.events([
+        Event::Topology(Ok(independent_mock_topology(&monitors))),
         Event::DisplayMap(Ok(tiles(&monitors))),
         Event::Monitors(monitors.clone()),
         Event::Presets(Ok(vec!["Desk".into(), "Travel".into()])),
-        Event::Audio(Ok(audio_endpoints())),
     ]);
 
     // Initial page has only the display controls, and both native map and
     // first/second selection combos respond to their real parents.
-    let (map, mode_combo, audio_track, first_slider, last_slider, view, content) = {
+    let (map, mode_combo, first_slider, last_slider, view, content) = {
         let d = f.dashboard();
         assert_eq!(d.cards.len(), 8);
         assert!(d.advanced.page == Page::Displays);
         assert_visible(d.map.hwnd);
         assert_visible(d.advanced.mode_display);
-        assert_hidden(d.advanced.audio_track);
         assert_hidden(d.cards[0].sliders[0].track);
         (
             d.map.hwnd,
             d.advanced.mode_display,
-            d.advanced.audio_track,
             d.cards[0].sliders[0].track,
             d.cards[6].sliders[0].track,
             d.view,
@@ -739,7 +717,6 @@ fn native_dashboard_scroll_tabs_focus_and_mock_controls() {
     assert_eq!(unsafe { GetParent(content) }, view);
     assert_eq!(unsafe { GetParent(map) }, content);
     assert_eq!(unsafe { GetParent(first_slider) }, content);
-    assert_eq!(unsafe { GetParent(audio_track) }, content);
     assert_eq!(unsafe { SendMessageW(mode_combo, CB_GETCOUNT, 0, 0) }, 8);
 
     // Scrolling moves the parent content surface exactly once, not each
@@ -748,7 +725,6 @@ fn native_dashboard_scroll_tabs_focus_and_mock_controls() {
     f.tab(Page::Monitors);
     assert_hidden(map);
     assert_visible(first_slider);
-    assert_hidden(audio_track);
     assert_eq!(track_value(first_slider), 20);
     let initial_child = relative_rect(first_slider, content);
     let initial_content = relative_rect(content, view);
@@ -1017,89 +993,11 @@ fn native_dashboard_scroll_tabs_focus_and_mock_controls() {
     );
 
     verify_native_slider_keyboard(&f, first_slider, &monitors[0].id);
-    // The actual playback UI keeps monitor sliders distinct, blocks device
-    // selector while a write is pending, and requires explicit re-selection
-    // when a speaker is disconnected.
-    f.tab(Page::Audio);
-    assert_hidden(first_slider);
-    assert_visible(audio_track);
-    assert_eq!(f.dashboard().scroll, 0);
-    let audio_combo = f.dashboard().advanced.audio_device;
-    // Tab entry requests a fresh mock list; consume the command and publish it.
-    f.drain_commands();
-    f.event(Event::Audio(Ok(audio_endpoints())));
-    assert_eq!(track_value(audio_track), 35);
-    f.choose(audio_combo, 1);
-    assert_eq!(track_value(audio_track), 65);
-    f.track_to(audio_track, 70);
-    let audio = f
-        .drain_commands()
-        .into_iter()
-        .find_map(|c| match c {
-            Command::SetAudioVolume {
-                id,
-                percent,
-                request,
-            } => Some((id, percent, request)),
-            _ => None,
-        })
-        .expect("native audio slider made no command");
-    assert_eq!((&audio.0[..], audio.1), ("mock-b", 70));
-    assert!(full_control_text(f.dashboard().advanced.audio_note).contains("Applying"));
-    assert_eq!(
-        unsafe { IsWindowEnabled(audio_combo) },
-        0,
-        "device selector enabled during an outstanding volume write"
-    );
-    f.event(Event::AudioVolume {
-        id: audio.0,
-        percent: audio.1,
-        request: audio.2,
-        result: Ok(69),
-    });
-    assert_eq!(track_value(audio_track), 69);
-    assert!(!full_control_text(f.dashboard().advanced.audio_note).contains("Applying"));
-    f.event(Event::Audio(Ok(vec![audio_endpoints().remove(0)])));
-    assert!(
-        combo_index(audio_combo).is_none(),
-        "disconnected endpoint silently selected another device"
-    );
-    assert_eq!(unsafe { IsWindowEnabled(audio_track) }, 0);
-    f.choose(audio_combo, 0);
-    assert_eq!(track_value(audio_track), 35);
-    assert_ne!(unsafe { IsWindowEnabled(audio_track) }, 0);
-    assert!(
-        full_control_text(f.dashboard().advanced.audio_note)
-            .contains("Default output is unchanged")
-    );
-    // A failed scan must remove the disconnected device from the slider's
-    // accessible name just as the visible selection and value disappear.
-    f.event(Event::Audio(Err("Mock output enumeration failed".into())));
-    assert!(combo_index(audio_combo).is_none());
-    assert_eq!(unsafe { IsWindowEnabled(audio_track) }, 0);
-    assert!(msaa_name(audio_track).contains("no output selected"));
-    assert!(full_control_text(f.dashboard().advanced.audio_note).contains("enumeration failed"));
-    f.event(Event::Audio(Ok(audio_endpoints())));
-    assert!(combo_index(audio_combo).is_none());
-    f.choose(audio_combo, 0);
-    assert_eq!(track_value(audio_track), 35);
-    assert_ne!(unsafe { IsWindowEnabled(audio_track) }, 0);
-    assert!(msaa_name(audio_track).contains("Audio output A"));
-    assert!(
-        full_control_text(f.dashboard().advanced.audio_note)
-            .contains("Default output is unchanged")
-    );
-
     // Repeat responsive layouts at a narrow client width and a 150%-DPI
     // proxy. Check native option row containment and no hidden-tab leakage.
     f.resize_client(480, 440);
-    for page in [Page::Displays, Page::Monitors, Page::Audio, Page::Devices] {
+    for page in [Page::Displays, Page::Monitors, Page::Devices] {
         f.tab(page);
-        if page == Page::Audio && f.dashboard().advanced.audio_loading {
-            // A real worker finishes the dedicated request even if the
-            // user switches pages. Keep the mock request lifecycle intact.
-            f.event(Event::Audio(Ok(audio_endpoints())));
-        }
         let d = f.dashboard();
         for nav in d.advanced.nav {
             let r = relative_rect(nav, f.hwnd);
@@ -1133,7 +1031,6 @@ fn native_dashboard_scroll_tabs_focus_and_mock_controls() {
     f.tab(Page::Displays);
     assert_visible(map);
     assert_hidden(first_slider);
-    assert_hidden(audio_track);
     assert_eq!(f.dashboard().scroll, 0);
 
     // Real native closed and open combo wheel routing; when closed the wheel
@@ -1204,7 +1101,6 @@ fn native_dashboard_scroll_tabs_focus_and_mock_controls() {
     );
     assert_eq!(f.dashboard().cards[0].sliders[0].track, original_card_track);
     assert_visible(preset_edit);
-    assert_hidden(audio_track);
     assert_hidden(map);
     for card in &f.dashboard().cards {
         for slider in &card.sliders {
@@ -1227,6 +1123,7 @@ fn native_dashboard_scroll_tabs_focus_and_mock_controls() {
     // Design-only checks run through the same real fixture and mocked worker.
     verify_settings_name_entry(&f);
     verify_map_primary_preview(&f);
+    verify_topology_preview(&f);
     verify_color_readback(&f);
     verify_linked_brightness(&f);
     verify_monitor_inventory_failure(&f);
@@ -1237,7 +1134,6 @@ fn native_dashboard_scroll_tabs_focus_and_mock_controls() {
     verify_logitech_page(&f);
     verify_native_device_selection(&f);
     verify_device_rebuild_focus(&f);
-    verify_audio_visibility_polling(&f);
     verify_status_footer_overflow(&f);
     verify_adaptive_design(&f);
     verify_live_resize(&f);
@@ -1268,7 +1164,7 @@ fn native_dashboard_scroll_tabs_focus_and_mock_controls() {
                 | Command::Swap { .. }
                 | Command::MakePrimary { .. }
                 | Command::SetDdc { .. }
-                | Command::SetAudioMute { .. }
+                | Command::PreviewTopology { .. }
         )),
         "smoke test attempted an unintended hardware action"
     );
@@ -1331,92 +1227,6 @@ fn verify_deferred_window_actions(f: &Fixture) {
         );
         assert_eq!(msg.message, WM_QUIT);
     }
-}
-
-fn verify_audio_visibility_polling(f: &Fixture) {
-    f.tab(Page::Displays);
-    if f.dashboard().advanced.audio_loading {
-        f.event(Event::Audio(Ok(audio_endpoints())));
-    }
-    assert!(!f.dashboard().advanced.audio_loading && !f.dashboard().audio_polling);
-    f.drain_commands();
-    f.tab(Page::Audio);
-    let reads = |commands: Vec<Command>| {
-        commands
-            .iter()
-            .filter(|c| matches!(c, Command::ReadAudio))
-            .count()
-    };
-    assert_eq!(
-        reads(f.drain_commands()),
-        1,
-        "Audio entry did not request fresh outputs"
-    );
-    assert!(f.dashboard().audio_polling && f.dashboard().advanced.audio_loading);
-    let before = f.dashboard().advanced.endpoints.clone();
-    // A delayed global inventory event is not the dedicated read completion.
-    f.event(Event::AudioFromRefresh(Err(
-        "Mock old global audio failure".into(),
-    )));
-    assert!(f.dashboard().advanced.audio_loading);
-    assert_eq!(f.dashboard().advanced.endpoints, before);
-    f.event(Event::Audio(Ok(audio_endpoints())));
-    assert!(!f.dashboard().advanced.audio_loading);
-
-    unsafe {
-        SendMessageW(f.hwnd, WM_CLOSE, 0, 0);
-    }
-    f.pump();
-    assert!(!f.dashboard().audio_polling);
-    f.drain_commands();
-    unsafe {
-        SendMessageW(f.hwnd, WM_TIMER, AUDIO_TIMER, 0);
-    }
-    f.pump();
-    assert_eq!(
-        reads(f.drain_commands()),
-        0,
-        "hidden Audio fired a hardware read"
-    );
-    unsafe {
-        SendMessageW(f.hwnd, SHOW_DASHBOARD, 0, 0);
-    }
-    f.pump();
-    assert!(f.dashboard().audio_polling && f.dashboard().advanced.audio_loading);
-    assert_eq!(
-        reads(f.drain_commands()),
-        1,
-        "reopened Audio kept stale outputs instead of checking"
-    );
-    assert!(full_control_text(f.dashboard().advanced.audio_note).contains("Previous readings"));
-    f.event(Event::Audio(Ok(audio_endpoints())));
-
-    // Minimize/restore only the fixture's own window, no system input.
-    unsafe {
-        ShowWindow(f.hwnd, SW_MINIMIZE);
-    }
-    f.pump();
-    assert_ne!(unsafe { IsIconic(f.hwnd) }, 0);
-    assert!(!f.dashboard().audio_polling);
-    f.drain_commands();
-    unsafe {
-        SendMessageW(f.hwnd, WM_TIMER, AUDIO_TIMER, 0);
-    }
-    f.pump();
-    assert_eq!(reads(f.drain_commands()), 0);
-    unsafe {
-        SendMessageW(f.hwnd, SHOW_DASHBOARD, 0, 0);
-    }
-    f.pump();
-    assert!(f.dashboard().audio_polling && f.dashboard().advanced.audio_loading);
-    assert_eq!(reads(f.drain_commands()), 1);
-    f.event(Event::Audio(Ok(audio_endpoints())));
-    f.tab(Page::Displays);
-    assert!(
-        !f.dashboard().audio_polling,
-        "other page retained Audio timer"
-    );
-    f.drain_commands();
 }
 
 fn verify_status_footer_overflow(f: &Fixture) {
@@ -1924,6 +1734,394 @@ fn verify_map_primary_preview(f: &Fixture) {
     f.drain_commands();
 }
 
+// Independent fixture screens remain valid for all pre-existing native
+// arrangement, responsive layout and profile regression tests.
+fn independent_mock_topology(monitors: &[Monitor]) -> crate::topology_plan::TopologyInventory {
+    use crate::topology_plan::{RouteId, TopologyDevice, TopologyInventory};
+    let route = |id| RouteId {
+        adapter_high: 0,
+        adapter_low: 1,
+        id,
+    };
+    let routes: Vec<_> = (0..monitors.len() as u32).map(route).collect();
+    TopologyInventory {
+        devices: monitors
+            .iter()
+            .enumerate()
+            .map(|(i, monitor)| TopologyDevice {
+                id: monitor.id.clone(),
+                name: monitor.name.clone(),
+                internal: i == 0,
+                target: route(100 + i as u32),
+                active_source: Some(route(i as u32)),
+                possible_sources: routes.clone(),
+            })
+            .collect(),
+    }
+}
+
+// Synthetic target IDs are distinct from source routes. The paused display
+// can mirror source 2 but not source 1; selecting a duplicate source by
+// index alone (or by DISPLAYn) would configure the wrong physical target.
+fn mock_topology() -> crate::topology_plan::TopologyInventory {
+    use crate::topology_plan::{RouteId, TopologyDevice, TopologyInventory};
+    let route = |id| RouteId {
+        adapter_high: 0,
+        adapter_low: 1,
+        id,
+    };
+    TopologyInventory {
+        devices: vec![
+            TopologyDevice {
+                id: "mock-target-0".into(),
+                name: "Built-in display".into(),
+                internal: true,
+                target: route(100),
+                active_source: Some(route(1)),
+                possible_sources: vec![route(1), route(2), route(3)],
+            },
+            TopologyDevice {
+                id: "mock-target-1".into(),
+                name: "Mock panel 1".into(),
+                internal: false,
+                target: route(101),
+                active_source: Some(route(2)),
+                possible_sources: vec![route(1), route(2), route(3)],
+            },
+            TopologyDevice {
+                id: "mock-target-2".into(),
+                name: "Paused mock panel".into(),
+                internal: false,
+                target: route(102),
+                active_source: None,
+                possible_sources: vec![route(2), route(3)],
+            },
+        ],
+    }
+}
+
+fn verify_topology_preview(f: &Fixture) {
+    use crate::topology_plan::{TopologyAction, TopologyInventory};
+    use std::time::{Duration, Instant};
+    f.tab(Page::Displays);
+    let (original_tiles, original_cards) = {
+        let d = f.dashboard();
+        (
+            d.advanced.tiles.clone(),
+            d.cards
+                .iter()
+                .map(|c| c.monitor.clone())
+                .collect::<Vec<_>>(),
+        )
+    };
+    let inventory = mock_topology();
+    // Exercise the same freshness boundary as real refresh, including any
+    // display-change invalidation left by the earlier primary-preview tests.
+    let refresh = f.dashboard().refresh;
+    f.click(refresh);
+    assert!(f.dashboard().refreshing);
+    f.drain_commands();
+    let current_monitors = vec![monitor(0), monitor(1)];
+    let current_tiles = tiles(&current_monitors);
+    f.events([
+        Event::Topology(Ok(inventory.clone())),
+        Event::DisplayMap(Ok(current_tiles.clone())),
+        Event::Monitors(current_monitors.clone()),
+    ]);
+    let (display, mode, source, preview, pc, external, extend_all) = {
+        let d = f.dashboard();
+        let a = &d.advanced;
+        (
+            a.topology_display,
+            a.topology_mode,
+            a.topology_source,
+            a.topology_preview,
+            a.topology_pc_only,
+            a.topology_external_only,
+            a.topology_extend_all,
+        )
+    };
+    let enabled = |h| unsafe { IsWindowEnabled(h) } != 0;
+    let click = |h| {
+        f.dashboard_mut().reveal_focus(h);
+        f.click(h);
+    };
+    let submit = |target: HWND, expected: &TopologyInventory, action: TopologyAction| {
+        f.drain_commands();
+        click(target);
+        let commands = f.drain_commands();
+        assert_eq!(
+            commands
+                .iter()
+                .filter(|c| matches!(c,
+                    Command::PreviewTopology { expected: actual, action: actual_action }
+                        if actual == expected && actual_action == &action
+                ))
+                .count(),
+            1,
+            "topology preview lost selected physical identities: {action:?}"
+        );
+        assert!(!commands.iter().any(|c| matches!(c, Command::KeepLayout)));
+        assert!(f.dashboard().layout_state == LayoutState::Applying);
+        for button in [display, mode, source, preview, pc, external, extend_all] {
+            assert!(!enabled(button), "topology control enabled during preview");
+        }
+        // Send a native command directly: the app must guard stale posted
+        // messages as well as disabling the controls themselves.
+        unsafe {
+            SendMessageW(
+                GetParent(extend_all),
+                WM_COMMAND,
+                GetDlgCtrlID(extend_all) as usize,
+                extend_all as isize,
+            );
+        }
+        f.pump();
+        assert!(
+            !f.drain_commands()
+                .iter()
+                .any(|c| matches!(c, Command::PreviewTopology { .. }))
+        );
+    };
+    let pending = |result| {
+        f.event(Event::TopologyPending {
+            deadline: Instant::now() + Duration::from_secs(15),
+            result,
+        });
+        assert!(f.dashboard().layout_state == LayoutState::Previewing);
+        assert!(!f.dashboard().map_fresh);
+        assert!(enabled(f.dashboard().revert));
+    };
+    let finish =
+        |keep: bool, next: &TopologyInventory, logical_map: Result<Vec<DisplayTile>, String>| {
+            let button = if keep {
+                f.dashboard().keep
+            } else {
+                f.dashboard().revert
+            };
+            click(button);
+            let commands = f.drain_commands();
+            assert!(commands.iter().any(|c| if keep {
+                matches!(c, Command::KeepLayout)
+            } else {
+                matches!(c, Command::RevertLayout)
+            }));
+            assert!(f.dashboard().layout_state == LayoutState::Finishing);
+            f.events([
+                Event::LayoutFinished(Ok(())),
+                Event::DisplayMap(logical_map.clone()),
+                Event::Topology(Ok(next.clone())),
+            ]);
+            if !f.dashboard().refreshing {
+                unsafe { SendMessageW(f.hwnd, WM_TIMER, DISPLAY_REFRESH_TIMER, 0) };
+            }
+            assert!(f.dashboard().refreshing);
+            f.events([
+                Event::Topology(Ok(next.clone())),
+                Event::DisplayMap(logical_map),
+                Event::Monitors(
+                    next.devices
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, d)| d.active_source.is_some())
+                        .map(|(i, _)| monitor(i))
+                        .collect(),
+                ),
+            ]);
+            assert!(f.dashboard().layout_state == LayoutState::Idle);
+            assert_eq!(f.dashboard().advanced.topology.as_ref(), Some(next));
+            assert!(
+                enabled(display),
+                "topology selection did not recover after refresh"
+            );
+            f.drain_commands();
+        };
+
+    // Paused target offered alongside live targets, with deliberately no
+    // automatic duplicate-source choice. Only compatible active route is shown.
+    assert_eq!(unsafe { SendMessageW(display, CB_GETCOUNT, 0, 0) }, 3);
+    f.choose(display, 2);
+    assert!(full_control_text(f.dashboard().advanced.topology_note).contains("paused"));
+    f.choose(mode, 1);
+    assert_visible(source);
+    assert_eq!(unsafe { SendMessageW(source, CB_GETCOUNT, 0, 0) }, 1);
+    f.choose(source, 0);
+    assert!(enabled(preview));
+    submit(
+        preview,
+        &inventory,
+        TopologyAction::Duplicate {
+            target: "mock-target-2".into(),
+            from: "mock-target-1".into(),
+        },
+    );
+    let mut cloned = inventory.clone();
+    cloned.devices[2].active_source = cloned.devices[1].active_source;
+    pending(Ok(cloned.clone()));
+    assert!(
+        enabled(f.dashboard().keep),
+        "verified clone preview cannot be kept without a logical map"
+    );
+    finish(true, &cloned, Err("Mock clone map unavailable".into()));
+    // Arrangements/profiles/modes need independent physical routes, not the
+    // stale map or a synthetic duplicate tile.
+    for h in [
+        f.dashboard().map_primary,
+        f.dashboard().advanced.profile_save,
+        f.dashboard().advanced.profile_restore,
+        f.dashboard().advanced.mode_read,
+    ] {
+        assert!(
+            !enabled(h),
+            "non-independent topology allowed a layout operation"
+        );
+    }
+    f.drain_commands();
+    let stale_layout_buttons = {
+        let d = f.dashboard();
+        [
+            d.advanced.profile_save,
+            d.advanced.profile_restore,
+            d.map_primary,
+        ]
+    };
+    for button in stale_layout_buttons {
+        unsafe {
+            SendMessageW(
+                GetParent(button),
+                WM_COMMAND,
+                GetDlgCtrlID(button) as usize,
+                button as isize,
+            );
+        }
+    }
+    f.pump();
+    assert!(
+        !f.drain_commands().iter().any(|c| matches!(
+            c,
+            Command::SaveLayout { .. }
+                | Command::RestoreLayout(_)
+                | Command::RestoreLayoutSlot(_)
+                | Command::MakePrimary { .. }
+        )),
+        "stale layout action escaped clone group guard"
+    );
+    // Clone member can return to independent Extend even when map unavailable.
+    f.choose(display, 2);
+    f.choose(mode, 0);
+    submit(
+        preview,
+        &cloned,
+        TopologyAction::Extend {
+            target: "mock-target-2".into(),
+        },
+    );
+    pending(Err("Mock topology readback failed".into()));
+    assert!(
+        !enabled(f.dashboard().keep),
+        "unverified topology preview allowed Keep"
+    );
+    let keep = f.dashboard().keep;
+    unsafe {
+        SendMessageW(
+            GetParent(keep),
+            WM_COMMAND,
+            GetDlgCtrlID(keep) as usize,
+            keep as isize,
+        );
+    }
+    f.pump();
+    assert!(
+        !f.drain_commands()
+            .iter()
+            .any(|c| matches!(c, Command::KeepLayout))
+    );
+    finish(false, &cloned, Err("Mock clone map unavailable".into()));
+
+    // A confirmed Extend preview can be kept; now the previously paused
+    // target has its own source, and all three logical tiles are independent.
+    let projection = |prior: &TopologyInventory, action: &TopologyAction| {
+        let plan = crate::topology_plan::plan(prior, action).expect("mock action must be legal");
+        let mut next = prior.clone();
+        for device in &mut next.devices {
+            device.active_source = plan
+                .active
+                .iter()
+                .find(|(id, _)| id == &device.id)
+                .map(|(_, source)| *source);
+        }
+        next
+    };
+    let extend = TopologyAction::Extend {
+        target: "mock-target-2".into(),
+    };
+    f.choose(display, 2);
+    f.choose(mode, 0);
+    submit(preview, &cloned, extend.clone());
+    let extended = projection(&cloned, &extend);
+    pending(Ok(extended.clone()));
+    assert!(enabled(f.dashboard().keep));
+    finish(
+        true,
+        &extended,
+        Ok(tiles(&[monitor(0), monitor(1), monitor(2)])),
+    );
+
+    let pause = TopologyAction::Pause {
+        target: "mock-target-2".into(),
+    };
+    f.choose(display, 2);
+    f.choose(mode, 2);
+    submit(preview, &extended, pause.clone());
+    let paused = projection(&extended, &pause);
+    pending(Ok(paused.clone()));
+    finish(true, &paused, Ok(current_tiles.clone()));
+
+    for (button, action) in [
+        (pc, TopologyAction::PcOnly),
+        (external, TopologyAction::ExternalOnly),
+        (extend_all, TopologyAction::ExtendAll),
+    ] {
+        let result = projection(&paused, &action);
+        submit(button, &paused, action);
+        pending(Ok(result));
+        finish(false, &paused, Ok(current_tiles.clone()));
+    }
+    let mut single = inventory.clone();
+    single.devices[1].active_source = None;
+    f.events([
+        Event::Topology(Ok(single)),
+        Event::DisplayMap(Ok(tiles(&[monitor(0)]))),
+        Event::Monitors(vec![monitor(0)]),
+    ]);
+    f.choose(display, 0);
+    f.choose(mode, 2);
+    assert!(!enabled(preview), "last active screen may not be paused");
+    f.drain_commands();
+    unsafe {
+        SendMessageW(
+            GetParent(preview),
+            WM_COMMAND,
+            GetDlgCtrlID(preview) as usize,
+            preview as isize,
+        );
+    }
+    f.pump();
+    assert!(
+        !f.drain_commands()
+            .iter()
+            .any(|c| matches!(c, Command::PreviewTopology { .. }))
+    );
+
+    // Restore original mock fixture; no hardware, preferences or hotkeys touched.
+    f.events([
+        Event::Topology(Ok(independent_mock_topology(&original_cards))),
+        Event::DisplayMap(Ok(original_tiles)),
+        Event::Monitors(original_cards),
+    ]);
+    f.drain_commands();
+}
+
 // A color preset may change both percentages and available hardware
 // controls. Through the actual native event path, verify the targeted
 // readback updates that card without rolling back unrelated slider writes.
@@ -2239,9 +2437,9 @@ fn verify_fields(d: &Dashboard, dpi: u32) {
         a.ddc_display_label,
         a.ddc_input_label,
         a.ddc_color_label,
-        a.audio_device_label,
-        a.audio_label,
-        a.audio_value,
+        a.topology_display_label,
+        a.topology_mode_label,
+        a.topology_source_label,
     ] {
         verify_wrapping_note(field, dpi);
     }
@@ -2299,14 +2497,6 @@ fn verify_fields(d: &Dashboard, dpi: u32) {
                     .contains("taskbar")
             );
         }
-    }
-    if unsafe { IsWindowVisible(a.audio_track) } != 0
-        && unsafe { IsWindowEnabled(a.audio_track) } != 0
-    {
-        assert_eq!(
-            full_control_text(a.audio_value),
-            format!("{}%", track_value(a.audio_track))
-        );
     }
 }
 
@@ -3299,7 +3489,7 @@ fn verify_native_device_selection(f: &Fixture) {
             Command::ReadPeripherals { .. }
                 | Command::CancelPeripherals
                 | Command::Refresh
-                | Command::ReadAudio
+                | Command::ReadTopology
                 | Command::ReadModes { .. }
                 | Command::ReadDdc { .. }
         )),
@@ -3341,7 +3531,7 @@ fn verify_device_rebuild_focus(f: &Fixture) {
     };
     let focus_mouse = || {
         let focus = mouse_button();
-        let nav = f.dashboard().advanced.nav[3];
+        let nav = f.dashboard().advanced.nav[2];
         unsafe {
             SetActiveWindow(f.hwnd);
             // Model a new keyboard focus gesture even if the same button
@@ -3413,7 +3603,7 @@ fn verify_device_rebuild_focus(f: &Fixture) {
     });
     assert_eq!(
         unsafe { GetFocus() },
-        f.dashboard().advanced.nav[3],
+        f.dashboard().advanced.nav[2],
         "removed device focus moved to an unrelated row instead of page navigation"
     );
     f.tab(Page::Displays);
@@ -3443,7 +3633,6 @@ fn verify_device_page(f: &Fixture) {
     let first = pending_peripheral_read(f);
     assert_visible(f.dashboard().devices.refresh);
     assert_hidden(f.dashboard().map.hwnd);
-    assert_hidden(f.dashboard().advanced.audio_track);
     assert_eq!(unsafe { IsWindowEnabled(f.dashboard().devices.refresh) }, 0);
     // Duplicate timer/read requests are ignored while the first is in flight.
     for _ in 0..3 {
@@ -4057,11 +4246,9 @@ fn verify_adaptive_design(f: &Fixture) {
         let w = (logical_w * dpi / 96) as i32;
         let h = (logical_h * dpi / 96) as i32;
         dpi_proxy(f, dpi, w, h);
-        for page in [Page::Displays, Page::Monitors, Page::Audio, Page::Devices] {
+        for page in [Page::Displays, Page::Monitors, Page::Devices] {
             f.tab(page);
-            if page == Page::Audio {
-                f.event(Event::Audio(Ok(audio_endpoints())));
-            } else if page == Page::Devices {
+            if page == Page::Devices {
                 {
                     let d = f.dashboard();
                     verify_wrapping_note(d.devices.summary, d.dpi);
@@ -4087,7 +4274,7 @@ fn verify_adaptive_design(f: &Fixture) {
                 d.advanced.linked_note,
                 d.advanced.preset_note,
                 d.advanced.ddc_note,
-                d.advanced.audio_note,
+                d.advanced.topology_note,
             ] {
                 verify_wrapping_note(note, dpi);
             }
@@ -4101,8 +4288,7 @@ fn verify_adaptive_design(f: &Fixture) {
             let current = match page {
                 Page::Displays => 0,
                 Page::Monitors => 1,
-                Page::Audio => 2,
-                Page::Devices => 3,
+                Page::Devices => 2,
             };
             for (i, nav) in d.advanced.nav.into_iter().enumerate() {
                 assert_visible(nav);
@@ -4146,11 +4332,9 @@ fn verify_adaptive_design(f: &Fixture) {
     for (scale, width, height) in [(150, 480, 440), (225, 480, 600), (225, 900, 720)] {
         crate::theme::set_text_scale_for_test(scale);
         dpi_proxy(f, 96, width, height);
-        for page in [Page::Displays, Page::Monitors, Page::Audio, Page::Devices] {
+        for page in [Page::Displays, Page::Monitors, Page::Devices] {
             f.tab(page);
-            if page == Page::Audio {
-                f.event(Event::Audio(Ok(audio_endpoints())));
-            } else if page == Page::Devices {
+            if page == Page::Devices {
                 {
                     let d = f.dashboard();
                     verify_wrapping_note(d.devices.summary, d.dpi);
@@ -4173,7 +4357,6 @@ fn verify_adaptive_design(f: &Fixture) {
             let body = match page {
                 Page::Displays => d.advanced.mode_read,
                 Page::Monitors => d.advanced.dim_all,
-                Page::Audio => d.advanced.audio_read,
                 Page::Devices => d.devices.refresh,
             };
             let logical = logical_font_height(body, 96);
@@ -4188,7 +4371,7 @@ fn verify_adaptive_design(f: &Fixture) {
                 d.advanced.linked_note,
                 d.advanced.preset_note,
                 d.advanced.ddc_note,
-                d.advanced.audio_note,
+                d.advanced.topology_note,
             ] {
                 verify_wrapping_note(note, 96);
             }
@@ -4237,7 +4420,7 @@ fn verify_adaptive_design(f: &Fixture) {
                         f.drain_commands().iter().all(|command| matches!(
                             command,
                             Command::Refresh
-                                | Command::ReadAudio
+                                | Command::ReadTopology
                                 | Command::ReadModes { .. }
                                 | Command::ReadDdc { .. }
                                 | Command::ReadPeripherals { .. }
@@ -4261,15 +4444,6 @@ fn verify_adaptive_design(f: &Fixture) {
         assert!(
             name.contains("brightness") && name.contains("built-in"),
             "brightness accessibility label lacks monitor context: {name}"
-        );
-    }
-    f.tab(Page::Audio);
-    {
-        let d = f.dashboard();
-        let name = msaa_name(d.advanced.audio_track).to_lowercase();
-        assert!(
-            name.contains("volume") || name.contains("audio"),
-            "audio slider missing its semantic label: {name}"
         );
     }
     f.tab(Page::Displays);
@@ -4302,7 +4476,6 @@ fn page_trace(page: Page) -> &'static str {
     match page {
         Page::Displays => "Displays",
         Page::Monitors => "Monitors",
-        Page::Audio => "Audio",
         Page::Devices => "Devices",
     }
 }
@@ -4320,11 +4493,10 @@ fn verify_live_resize(f: &Fixture) {
         let px = |dip| (dip * dpi / 96) as i32;
         dpi_proxy(f, dpi, px(900), px(720));
         assert!(f.dashboard().text_scale >= scale);
-        for page in [Page::Displays, Page::Monitors, Page::Audio, Page::Devices] {
+        for page in [Page::Displays, Page::Monitors, Page::Devices] {
             f.resize_client(px(900), px(720));
             f.tab(page);
             match page {
-                Page::Audio => f.event(Event::Audio(Ok(audio_endpoints()))),
                 Page::Devices => publish_mock_peripherals(f),
                 _ => {}
             }
@@ -4333,7 +4505,6 @@ fn verify_live_resize(f: &Fixture) {
                 match page {
                     Page::Displays => d.map.hwnd,
                     Page::Monitors => d.cards[0].sliders[0].track,
-                    Page::Audio => d.advanced.audio_track,
                     Page::Devices => d.devices.refresh,
                 }
             };
@@ -4399,7 +4570,7 @@ fn verify_live_resize(f: &Fixture) {
                         d.advanced.linked_note,
                         d.advanced.preset_note,
                         d.advanced.ddc_note,
-                        d.advanced.audio_note,
+                        d.advanced.topology_note,
                     ] {
                         verify_wrapping_note(text, dpi);
                     }
@@ -4470,7 +4641,7 @@ fn verify_live_resize(f: &Fixture) {
                 f.drain_commands().iter().all(|command| matches!(
                     command,
                     Command::Refresh
-                        | Command::ReadAudio
+                        | Command::ReadTopology
                         | Command::ReadModes { .. }
                         | Command::ReadDdc { .. }
                         | Command::ReadPeripherals { .. }
@@ -4712,7 +4883,7 @@ fn verify_mock_taskbar_widget(f: &Fixture) {
             Command::Set { .. }
                 | Command::Arrange { .. }
                 | Command::SetDdc { .. }
-                | Command::SetAudioMute { .. }
+                | Command::PreviewTopology { .. }
                 | Command::ReadPeripherals { .. }
         )),
         "mock widget painting/activation submitted an actual device request"
@@ -5090,12 +5261,23 @@ fn capture_design_previews(f: &Fixture) {
     preview_tiles[2].width = 1080;
     preview_tiles[2].height = 1920;
     let (mock_profiles, disabled_shortcuts) = crate::profiles::mock_profiles_for_ui(&preview_tiles);
+    f.tab(Page::Displays);
+    if !f.dashboard().refreshing {
+        let refresh = f.dashboard().refresh;
+        f.click(refresh);
+    }
     f.events([
+        Event::Topology(Ok({
+            let mut topology = mock_topology();
+            topology.devices[2].name = "Mock panel 2".into();
+            topology.devices[2].active_source =
+                topology.devices[2].possible_sources.last().copied();
+            topology
+        })),
         Event::DisplayMap(Ok(preview_tiles)),
         Event::Monitors(preview_monitors),
         Event::LayoutProfiles(Ok((mock_profiles, disabled_shortcuts))),
         Event::Presets(Ok(vec!["Desk".into(), "Travel".into()])),
-        Event::Audio(Ok(audio_endpoints())),
     ]);
     set_text(f.dashboard().advanced.preset_name, "");
     let palettes = [
@@ -5125,23 +5307,18 @@ fn capture_design_previews(f: &Fixture) {
         for (page, layout, width, height) in [
             (Page::Displays, "regular", 900, 760),
             (Page::Monitors, "compact", 480, 600),
-            (Page::Audio, "compact", 480, 440),
             (Page::Displays, "compact", 480, 600),
             (Page::Monitors, "wide", 1200, 760),
-            (Page::Audio, "wide", 1200, 760),
             (Page::Devices, "compact", 480, 600),
             (Page::Devices, "wide", 1200, 760),
             (Page::Displays, "wide", 1200, 760),
             (Page::Displays, "short", 360, 320),
             (Page::Monitors, "short", 360, 320),
-            (Page::Audio, "short", 360, 320),
             (Page::Devices, "short", 360, 320),
         ] {
             dpi_proxy(f, 96, width, height);
             f.tab(page);
-            if page == Page::Audio {
-                f.event(Event::Audio(Ok(audio_endpoints())));
-            } else if page == Page::Devices {
+            if page == Page::Devices {
                 publish_mock_peripherals(f);
             }
             f.scroll_message(SB_TOP);
@@ -5162,7 +5339,6 @@ fn capture_design_previews(f: &Fixture) {
             }
             let track = match page {
                 Page::Monitors => Some(d.cards[0].sliders[0].track),
-                Page::Audio => Some(d.advanced.audio_track),
                 Page::Displays | Page::Devices => None,
             };
             drop(d);
@@ -5180,11 +5356,7 @@ fn capture_design_previews(f: &Fixture) {
                         msaa_assertion(track, Some(track_value(track)));
                         if layout == "compact" {
                             if let Some(dir) = &screenshot_dir {
-                                let name = if page == Page::Audio {
-                                    "audio"
-                                } else {
-                                    "monitors"
-                                };
+                                let name = "monitors";
                                 save_mock_preview(
                                     f,
                                     dir,
@@ -5202,11 +5374,7 @@ fn capture_design_previews(f: &Fixture) {
                         msaa_assertion(track, Some(track_value(track)));
                         if layout == "compact" {
                             if let Some(dir) = &screenshot_dir {
-                                let name = if page == Page::Audio {
-                                    "audio"
-                                } else {
-                                    "monitors"
-                                };
+                                let name = "monitors";
                                 save_mock_preview(
                                     f,
                                     dir,
@@ -5228,7 +5396,6 @@ fn capture_design_previews(f: &Fixture) {
                 let page_name = match page {
                     Page::Displays => "displays",
                     Page::Monitors => "monitors",
-                    Page::Audio => "audio",
                     Page::Devices => "devices",
                 };
                 let path = dir.join(format!("dashboard-{page_name}-{layout}-{mode}.bmp"));
@@ -5241,6 +5408,31 @@ fn capture_design_previews(f: &Fixture) {
                         unsupported += 1;
                         eprintln!("CAPTURE_UNAVAILABLE {mode} {page_name}: {error}");
                     }
+                }
+                if page == Page::Displays && (layout == "wide" || layout == "compact") {
+                    let (display, mode_picker, frame, source) = {
+                        let d = f.dashboard();
+                        let a = &d.advanced;
+                        (
+                            a.topology_display,
+                            a.topology_mode,
+                            a.topology_frame,
+                            a.topology_source,
+                        )
+                    };
+                    f.choose(display, 2);
+                    f.choose(mode_picker, 1);
+                    assert_visible(source);
+                    f.choose(source, 0);
+                    scroll_panel_into_preview(f, frame);
+                    save_mock_preview(
+                        f,
+                        dir,
+                        &format!("dashboard-topology-duplicate-{layout}-{mode}.bmp"),
+                        &mut captured,
+                        &mut unsupported,
+                    );
+                    f.scroll_message(SB_TOP);
                 }
                 if page == Page::Devices && layout == "wide" {
                     let generation = refresh_mock_peripheral_read(f);

@@ -1,7 +1,5 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-#[cfg(windows)]
-mod audio;
 #[cfg(any(windows, test))]
 mod batteryhub;
 #[cfg(windows)]
@@ -50,6 +48,10 @@ mod taskbar_selection;
 mod taskbar_widget;
 #[cfg(windows)]
 mod theme;
+#[cfg(any(windows, test))]
+mod topology_plan;
+#[cfg(windows)]
+mod topology_windows;
 #[cfg(windows)]
 mod ui;
 #[cfg(windows)]

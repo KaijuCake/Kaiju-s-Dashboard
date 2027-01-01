@@ -4,7 +4,7 @@ use windows_sys::Win32::{
     Foundation::{POINT, RECT},
     Graphics::Gdi::{
         CreatePen, CreateSolidBrush, DeleteObject, Ellipse, GetStockObject, HDC, HGDIOBJ,
-        IntersectClipRect, NULL_BRUSH, PS_SOLID, Polygon, Polyline, RestoreDC, RoundRect, SaveDC,
+        IntersectClipRect, NULL_BRUSH, PS_SOLID, Polyline, RestoreDC, RoundRect, SaveDC,
         SelectObject,
     },
 };
@@ -13,7 +13,6 @@ use windows_sys::Win32::{
 pub enum NavGlyph {
     Displays,
     Monitors,
-    Audio,
     Devices,
 }
 
@@ -51,10 +50,6 @@ impl Grid {
     fn line<const N: usize>(&self, dc: HDC, coords: [(i32, i32); N]) {
         let points = coords.map(|(x, y)| self.point(x, y));
         unsafe { Polyline(dc, points.as_ptr(), N as i32) };
-    }
-    fn polygon<const N: usize>(&self, dc: HDC, coords: [(i32, i32); N]) {
-        let points = coords.map(|(x, y)| self.point(x, y));
-        unsafe { Polygon(dc, points.as_ptr(), N as i32) };
     }
     fn rounded(&self, dc: HDC, [x0, y0, x1, y1]: [i32; 4], corner: i32) {
         let a = self.point(x0, y0);
@@ -110,11 +105,6 @@ pub fn draw(dc: HDC, glyph: NavGlyph, bounds: RECT, foreground: u32, background:
                         grid.circle(dc, [x - 2, y - 2, x + 3, y + 3]);
                         SelectObject(dc, GetStockObject(NULL_BRUSH));
                     }
-                }
-                NavGlyph::Audio => {
-                    grid.polygon(dc, [(2, 7), (6, 7), (10, 3), (10, 17), (6, 13), (2, 13)]);
-                    grid.line(dc, [(13, 6), (15, 8), (15, 12), (13, 14)]);
-                    grid.line(dc, [(16, 3), (18, 6), (19, 10), (18, 14), (16, 17)]);
                 }
                 NavGlyph::Devices => {
                     // A mouse and a small upright battery; distinct from
