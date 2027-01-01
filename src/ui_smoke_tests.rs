@@ -2488,6 +2488,15 @@ fn verify_fields(d: &Dashboard, dpi: u32) {
             }
         }
     }
+    if d.advanced.page == Page::Devices {
+        // Essential opt-in stays above explanatory and diagnostic material,
+        // including at a narrow viewport or large independent text scale.
+        assert!(
+            screen_rect(d.devices.taskbar_toggle).bottom
+                <= screen_rect(d.devices.native_diagnostic).top,
+            "battery opt-in must precede diagnostic detail"
+        );
+    }
     for field in [
         d.devices.summary,
         d.devices.last_checked,

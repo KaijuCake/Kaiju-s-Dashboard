@@ -4960,12 +4960,6 @@ impl Dashboard {
             );
         l.place(d.last_checked, inside, y, w, checked_h);
         y += checked_h + self.px(dt::RELATED);
-        let note_h = self.v(dt::META.line).max(
-            self.text_size(d.note, &read_control_caption(d.note), Some(w))
-                .cy,
-        );
-        l.place(d.note, inside, y, w, note_h);
-        y += note_h + self.px(dt::RELATED);
         let widget_h = self
             .v(dt::META.line)
             .max(
@@ -4986,31 +4980,6 @@ impl Dashboard {
             );
         l.place(d.widget_status, inside, y, w, widget_h);
         y += widget_h + self.px(dt::RELATED);
-        for (handle, longest) in [
-            (
-                d.native_diagnostic,
-                "Native icon: Windows accepted notification icon; location not reported (check hidden icons). Strip: no confirmed free space.",
-            ),
-            (
-                d.battery_diagnostic,
-                "Battery diagnostic: enabled · custom 64 · previous readings / scan pending",
-            ),
-            (
-                d.window_diagnostic,
-                "Window refresh: deferred · display settings or preview in progress",
-            ),
-        ] {
-            let h = self
-                .v(dt::META.line)
-                .max(self.text_size(handle, longest, Some(w)).cy)
-                .max(
-                    self.text_size(handle, &read_control_caption(handle), Some(w))
-                        .cy,
-                );
-            l.place(handle, inside, y, w, h);
-            y += h + self.px(dt::MICRO);
-        }
-        y += self.px(dt::RELATED);
         // Three explicit local preference actions, with measured compact
         // stacking rather than truncating captions at large system text.
         let selection_buttons = [d.taskbar_toggle, d.selection_auto, d.selection_clear];
@@ -5057,7 +5026,38 @@ impl Dashboard {
                 .cy,
             );
         l.place(d.selection_status, inside, y, w, selection_h);
-        y += selection_h + self.px(dt::PANEL_INSET);
+        y += selection_h + self.px(dt::RELATED);
+        let note_h = self.v(dt::META.line).max(
+            self.text_size(d.note, &read_control_caption(d.note), Some(w))
+                .cy,
+        );
+        l.place(d.note, inside, y, w, note_h);
+        y += note_h + self.px(dt::RELATED);
+        for (handle, longest) in [
+            (
+                d.native_diagnostic,
+                "Native icon: Windows accepted notification icon; location not reported (check hidden icons). Strip: no confirmed free space.",
+            ),
+            (
+                d.battery_diagnostic,
+                "Battery diagnostic: enabled · custom 64 · previous readings / scan pending",
+            ),
+            (
+                d.window_diagnostic,
+                "Window refresh: deferred · display settings or preview in progress",
+            ),
+        ] {
+            let h = self
+                .v(dt::META.line)
+                .max(self.text_size(handle, longest, Some(w)).cy)
+                .max(
+                    self.text_size(handle, &read_control_caption(handle), Some(w))
+                        .cy,
+                );
+            l.place(handle, inside, y, w, h);
+            y += h + self.px(dt::MICRO);
+        }
+        y += self.px(dt::PANEL_INSET);
         l.place(d.frame, x, top, width, y - top);
         y += self.px(dt::SECTION_GAP);
         let columns = if width >= self.px(840) {
