@@ -1226,6 +1226,7 @@ fn native_dashboard_scroll_tabs_focus_and_mock_controls() {
     assert!(unsafe { IsWindow(first_slider) } != 0);
     // Design-only checks run through the same real fixture and mocked worker.
     verify_settings_name_entry(&f);
+    verify_map_primary_preview(&f);
     verify_color_readback(&f);
     verify_linked_brightness(&f);
     verify_monitor_inventory_failure(&f);
@@ -1829,6 +1830,98 @@ fn verify_linked_brightness(f: &Fixture) {
         Event::Monitors(originals),
     ]);
     f.tab(Page::Displays);
+}
+
+// Native map action, not just a command-layer unit test: explicit
+// keyboard selection, primary/secondary eligibility and timed preview/revert.
+fn verify_map_primary_preview(f: &Fixture) {
+    f.tab(Page::Displays);
+    let (map, button, original, monitors) = {
+        let d = f.dashboard();
+        (
+            d.map.hwnd,
+            d.map_primary,
+            d.advanced.tiles.clone(),
+            d.cards
+                .iter()
+                .map(|c| c.monitor.clone())
+                .collect::<Vec<_>>(),
+        )
+    };
+    assert!(original.len() >= 2);
+    assert_visible(button);
+    assert!(msaa_name(button).contains("Make selected display primary"));
+    let select = |primary: bool| {
+        for _ in 0..=original.len() {
+            let chosen = f.dashboard().map.selected_device();
+            if chosen.as_ref().is_some_and(|name| {
+                original
+                    .iter()
+                    .any(|t| t.device_name == *name && t.primary == primary)
+            }) {
+                return chosen.unwrap();
+            }
+            unsafe {
+                SetFocus(map);
+                SendMessageW(map, WM_KEYDOWN, 0x20, 0); // Space
+            }
+            f.pump();
+        }
+        panic!("map keyboard selection did not reach requested monitor");
+    };
+    select(true);
+    assert_eq!(unsafe { IsWindowEnabled(button) }, 0);
+    let selected = select(false);
+    assert_ne!(unsafe { IsWindowEnabled(button) }, 0);
+    assert_eq!(unsafe { GetNextDlgTabItem(f.hwnd, map, 0) }, button);
+    f.drain_commands();
+    f.dashboard_mut().reveal_focus(button);
+    f.click(button);
+    let commands = f.drain_commands();
+    assert_eq!(commands.iter().filter(|c| {
+        matches!(c, Command::MakePrimary { expected, device_name } if device_name == &selected && expected == &original)
+    }).count(), 1, "map action must target the explicit verified selection");
+    assert!(!commands.iter().any(|c| matches!(c, Command::KeepLayout)));
+    assert!(f.dashboard().layout_state == LayoutState::Applying);
+    assert_eq!(unsafe { IsWindowEnabled(button) }, 0);
+
+    let chosen = original.iter().find(|t| t.device_name == selected).unwrap();
+    let (ox, oy) = (chosen.x, chosen.y);
+    let mut trial = original.clone();
+    for tile in &mut trial {
+        tile.x -= ox;
+        tile.y -= oy;
+        tile.primary = tile.device_name == selected;
+    }
+    f.events([
+        Event::LayoutPending {
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(15),
+        },
+        Event::DisplayMap(Ok(trial)),
+    ]);
+    assert!(f.dashboard().layout_state == LayoutState::Previewing);
+    assert_ne!(unsafe { IsWindowEnabled(f.dashboard().keep) }, 0);
+    assert_eq!(unsafe { IsWindowEnabled(button) }, 0);
+    let revert = f.dashboard().revert;
+    f.click(revert);
+    assert!(
+        f.drain_commands()
+            .iter()
+            .any(|c| matches!(c, Command::RevertLayout))
+    );
+    f.events([
+        Event::LayoutFinished(Ok(())),
+        Event::DisplayMap(Ok(original.clone())),
+    ]);
+    // Complete the normal post-preview refresh with the original physical
+    // mock inventory rather than mutating state or touching a real display.
+    if !f.dashboard().refreshing {
+        unsafe { SendMessageW(f.hwnd, WM_TIMER, DISPLAY_REFRESH_TIMER, 0) };
+    }
+    assert!(f.dashboard().refreshing);
+    f.events([Event::DisplayMap(Ok(original)), Event::Monitors(monitors)]);
+    assert!(f.dashboard().layout_state == LayoutState::Idle && f.dashboard().map_fresh);
+    f.drain_commands();
 }
 
 // A color preset may change both percentages and available hardware

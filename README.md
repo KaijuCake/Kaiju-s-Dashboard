@@ -17,7 +17,7 @@ This is an unsigned beta, so Windows may show a publisher warning. Review the so
 
 ### Displays
 - Arrange active extended monitors using the proportional setup map, including portrait, mixed sizes and negative desktop coordinates. Drag a tile, then preview it. Tab to the map and use Space to select, arrow keys to nudge, or Ctrl+arrow to move to another connected edge.
-- Save named arrangements and restore them by shortcut; make a selected display primary. Profiles match physical monitor identity, not an unstable Windows display number. Currently restoration is limited to the same active displays and saved dimensions. Use Windows Display Settings to enable or disable screens, then load or save the matching profile.
+- Save named arrangements and restore them by shortcut. Select a monitor on the display map and click **Make primary**, then Keep or Revert within 15 seconds. Profiles match physical monitor identity, not an unstable Windows display number. Currently restoration is limited to the same active displays and saved dimensions. Use Windows Display Settings to enable or disable screens, then load or save the matching profile.
 - Select from driver-reported size, refresh-rate and rotation combinations. Unsupported, duplicated or no-longer-active displays are rejected. Fractional refresh rates are shown using Windows' nominal integer-Hz labels; the driver must validate an exact requested mode.
 - All arrangement, primary and mode changes are temporary until explicitly kept within 15 seconds. Revert, a timeout or closing the dashboard attempts to restore the original configuration. If Windows changes the topology independently, the dashboard refuses to overwrite unrelated settings and directs you to Windows Display Settings.
 
