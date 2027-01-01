@@ -4,14 +4,14 @@ A small, native Windows control center for multi-monitor setups. It uses the Win
 
 ## Download for Windows
 
-### [⬇ Download Kaiju's Dashboard for Windows (64-bit)](https://github.com/KaijuCake/Kaiju-s-Dashboard/releases/download/v0.1.6-beta.1/KaijusDashboard-Windows-x64.zip)
+### [⬇ Download Kaiju's Dashboard for Windows (64-bit)](https://github.com/KaijuCake/Kaiju-s-Dashboard/releases/download/v0.1.7-beta.1/KaijusDashboard-Windows-x64.zip)
 
 1. Download the ZIP and choose **Extract All**.
 2. Open `kaijus-dashboard.exe` in the extracted folder.
 
 Works on 64-bit Windows 10 and 11. No installer is needed. If replacing a running version, right-click its notification-area icon and choose **Quit** first.
 
-This is an unsigned beta, so Windows may show a publisher warning. Review the source or verify the download's [SHA-256 checksum](https://github.com/KaijuCake/Kaiju-s-Dashboard/releases/download/v0.1.6-beta.1/KaijusDashboard-Windows-x64.zip.sha256) before running it. See the [beta release page](https://github.com/KaijuCake/Kaiju-s-Dashboard/releases/tag/v0.1.6-beta.1) for release notes. The [previous beta](https://github.com/KaijuCake/Kaiju-s-Dashboard/releases/tag/v0.1.5-beta.1) remains available if needed.
+This is an unsigned beta, so Windows may show a publisher warning. Review the source or verify the download's [SHA-256 checksum](https://github.com/KaijuCake/Kaiju-s-Dashboard/releases/download/v0.1.7-beta.1/KaijusDashboard-Windows-x64.zip.sha256) before running it. See the [beta release page](https://github.com/KaijuCake/Kaiju-s-Dashboard/releases/tag/v0.1.7-beta.1) for release notes. The [previous beta](https://github.com/KaijuCake/Kaiju-s-Dashboard/releases/tag/v0.1.6-beta.1) remains available if needed.
 
 ## What it does
 
