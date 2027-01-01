@@ -1,5 +1,5 @@
 //! Exercises the real Worker loop against deterministic modelled hardware and
-//! isolated local files. No display, audio or DDC API is called, including on
+//! isolated local files. No display or DDC API is called, including on
 //! native Windows CI. The timeout uses the actual production 15-second window.
 #![allow(dead_code)]
 #[path = "../src/commands.rs"]
@@ -12,6 +12,8 @@ mod model;
 mod preset_impl;
 #[path = "../src/profiles.rs"]
 mod profile_impl;
+#[path = "../src/topology_plan.rs"]
+mod topology_plan;
 #[path = "../src/worker.rs"]
 mod worker;
 
@@ -248,6 +250,9 @@ mod layout {
         }
     }
     pub fn display_map() -> Result<Vec<DisplayTile>, String> {
+        if crate::topology_windows::has_clone() {
+            return Err("Mock clone has no extended-desktop map".into());
+        }
         Ok(TILES.lock().unwrap().clone())
     }
     fn applied() -> Result<Layout, String> {
@@ -427,111 +432,146 @@ mod monitors {
         })
     }
 }
-mod audio {
-    use std::sync::{
-        Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+mod topology_windows {
+    use crate::topology_plan::{RouteId, TopologyAction, TopologyDevice, TopologyInventory};
+    use std::{
+        collections::BTreeSet,
+        sync::{
+            Mutex,
+            atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+        },
+        time::Instant,
     };
-    #[derive(Clone, Debug, Eq, PartialEq)]
-    pub struct AudioEndpoint {
-        pub id: String,
-        pub name: String,
-        pub volume: u8,
-        pub muted: bool,
-        pub is_default: bool,
-    }
-    #[derive(Clone, Debug, Eq, PartialEq)]
-    pub enum Mutation {
-        Volume(String, u8),
-        Mute(String, bool),
-    }
-    pub static DEVICES: Mutex<Vec<AudioEndpoint>> = Mutex::new(vec![]);
-    pub static MUTATIONS: Mutex<Vec<Mutation>> = Mutex::new(vec![]);
+    pub static INVENTORY: Mutex<TopologyInventory> = Mutex::new(TopologyInventory {
+        devices: Vec::new(),
+    });
     pub static SCANS: AtomicUsize = AtomicUsize::new(0);
-    pub static CREATED: AtomicUsize = AtomicUsize::new(0);
-    pub static FAIL_READBACK: AtomicUsize = AtomicUsize::new(0);
-    pub fn reset() {
-        SCANS.store(0, SeqCst);
-        CREATED.store(0, SeqCst);
-        FAIL_READBACK.store(0, SeqCst);
-        *DEVICES.lock().unwrap() = vec![
-            AudioEndpoint {
-                id: "opaque-a".into(),
-                name: "Headphones".into(),
-                volume: 50,
-                muted: false,
-                is_default: true,
-            },
-            AudioEndpoint {
-                id: "opaque-b".into(),
-                name: "Headphones".into(),
-                volume: 70,
-                muted: false,
-                is_default: false,
-            },
-        ];
-        MUTATIONS.lock().unwrap().clear();
+    pub static APPLIED: AtomicUsize = AtomicUsize::new(0);
+    pub static VERIFIED: AtomicUsize = AtomicUsize::new(0);
+    pub static SAVED: AtomicUsize = AtomicUsize::new(0);
+    pub static RESTORED: AtomicUsize = AtomicUsize::new(0);
+    pub static SAVE_DEADLINE: Mutex<Option<Instant>> = Mutex::new(None);
+    pub static APPLY_GATE: Mutex<()> = Mutex::new(());
+    pub static FAIL_VERIFICATION: AtomicBool = AtomicBool::new(false);
+
+    fn route(id: u32) -> RouteId {
+        RouteId {
+            adapter_high: 0,
+            adapter_low: 1,
+            id,
+        }
     }
-    pub struct AudioController;
-    impl AudioController {
-        pub fn new() -> Result<Self, String> {
-            CREATED.fetch_add(1, SeqCst);
-            Ok(Self)
+
+    pub fn reset() {
+        for count in [&SCANS, &APPLIED, &VERIFIED, &SAVED, &RESTORED] {
+            count.store(0, SeqCst);
         }
-        pub fn enumerate(&self) -> Result<Vec<AudioEndpoint>, String> {
-            SCANS.fetch_add(1, SeqCst);
-            Ok(DEVICES.lock().unwrap().clone())
+        FAIL_VERIFICATION.store(false, SeqCst);
+        *SAVE_DEADLINE.lock().unwrap() = None;
+        *INVENTORY.lock().unwrap() = TopologyInventory {
+            devices: vec![
+                TopologyDevice {
+                    id: "physical-A".into(),
+                    name: "Display A".into(),
+                    internal: true,
+                    target: route(10),
+                    active_source: Some(route(1)),
+                    possible_sources: vec![route(1), route(2)],
+                },
+                TopologyDevice {
+                    id: "physical-B".into(),
+                    name: "Display B".into(),
+                    internal: false,
+                    target: route(20),
+                    active_source: Some(route(2)),
+                    possible_sources: vec![route(1), route(2)],
+                },
+            ],
+        };
+    }
+
+    pub fn inventory() -> TopologyInventory {
+        INVENTORY.lock().unwrap().clone()
+    }
+
+    pub fn read_inventory() -> Result<TopologyInventory, String> {
+        SCANS.fetch_add(1, SeqCst);
+        Ok(inventory())
+    }
+
+    pub fn has_clone() -> bool {
+        let mut seen = BTreeSet::new();
+        inventory()
+            .devices
+            .iter()
+            .filter_map(|device| device.active_source)
+            .any(|source| !seen.insert(source))
+    }
+
+    pub struct TopologyPreview {
+        original: TopologyInventory,
+        trial: TopologyInventory,
+        verified: AtomicBool,
+    }
+
+    pub fn preview(
+        expected: &TopologyInventory,
+        action: &TopologyAction,
+    ) -> Result<TopologyPreview, String> {
+        let original = inventory();
+        if &original != expected {
+            return Err("Mock topology changed; refresh first.".into());
         }
-        fn confirm_readback<T>(&self, stopping: &AtomicBool, value: T) -> Result<T, String> {
-            if stopping.load(SeqCst) {
-                return Err("mock closing".into());
-            }
-            if FAIL_READBACK.swap(0, SeqCst) != 0 {
-                return Err("mock audio service invalidated during readback".into());
-            }
-            Ok(value)
+        let plan = crate::topology_plan::plan(&original, action)?;
+        let mut trial = original.clone();
+        for device in &mut trial.devices {
+            device.active_source = plan
+                .active
+                .iter()
+                .find(|(id, _)| id == &device.id)
+                .map(|(_, source)| *source);
         }
-        pub fn set_volume(
-            &self,
-            id: &str,
-            volume: u8,
-            stopping: &AtomicBool,
-        ) -> Result<u8, String> {
-            let mut devices = DEVICES.lock().unwrap();
-            let e = devices
-                .iter_mut()
-                .find(|e| e.id == id)
-                .ok_or("disconnected")?;
-            if stopping.load(SeqCst) {
-                return Err("mock closing".into());
+        APPLIED.fetch_add(1, SeqCst);
+        let _in_flight = APPLY_GATE.lock().unwrap();
+        *INVENTORY.lock().unwrap() = trial.clone();
+        Ok(TopologyPreview {
+            original,
+            trial,
+            verified: AtomicBool::new(false),
+        })
+    }
+
+    impl TopologyPreview {
+        pub fn verified_inventory(&self) -> Result<TopologyInventory, String> {
+            VERIFIED.fetch_add(1, SeqCst);
+            let observed = inventory();
+            if FAIL_VERIFICATION.load(SeqCst) || observed != self.trial {
+                return Err("Mock topology verification failed.".into());
             }
-            e.volume = volume;
-            MUTATIONS
-                .lock()
-                .unwrap()
-                .push(Mutation::Volume(id.into(), volume));
-            self.confirm_readback(stopping, e.volume)
+            self.verified.store(true, SeqCst);
+            Ok(observed)
         }
-        pub fn set_mute(
-            &self,
-            id: &str,
-            muted: bool,
-            stopping: &AtomicBool,
-        ) -> Result<bool, String> {
-            let mut devices = DEVICES.lock().unwrap();
-            let e = devices
-                .iter_mut()
-                .find(|e| e.id == id)
-                .ok_or("disconnected")?;
-            if stopping.load(SeqCst) {
-                return Err("mock closing".into());
+
+        pub fn restore(&self) -> Result<(), String> {
+            let mut current = INVENTORY.lock().unwrap();
+            if *current != self.trial {
+                return Err("Mock topology changed independently; cannot restore.".into());
             }
-            e.muted = muted;
-            MUTATIONS
-                .lock()
-                .unwrap()
-                .push(Mutation::Mute(id.into(), muted));
-            self.confirm_readback(stopping, e.muted)
+            *current = self.original.clone();
+            RESTORED.fetch_add(1, SeqCst);
+            Ok(())
+        }
+
+        pub fn save_trial(&self, deadline: Instant, stopping: &AtomicBool) -> Result<(), String> {
+            if Instant::now() >= deadline || stopping.load(SeqCst) {
+                return Err("Mock confirmation timed out or dashboard closing.".into());
+            }
+            if !self.verified.load(SeqCst) || inventory() != self.trial {
+                return Err("Mock topology was not verified or changed.".into());
+            }
+            *SAVE_DEADLINE.lock().unwrap() = Some(deadline);
+            SAVED.fetch_add(1, SeqCst);
+            Ok(())
         }
     }
 }
@@ -571,7 +611,7 @@ mod tests {
             *FIXTURE.lock().unwrap() = Some(path.clone());
             layout::reset();
             monitors::reset();
-            audio::reset();
+            topology_windows::reset();
             peripheral_windows::reset();
             logitech_windows::reset();
             batteryhub::reset();
@@ -620,12 +660,240 @@ mod tests {
             request,
         })
     }
-    fn av(w: &Worker, id: &str, percent: u8, request: u64) {
-        w.submit(Command::SetAudioVolume {
+    fn gain(w: &Worker, id: &str, percent: u8, request: u64) {
+        w.submit(Command::Set {
             id: id.into(),
+            setting: Setting::Volume,
             percent,
             request,
-        })
+        });
+    }
+
+    fn topology(action: topology_plan::TopologyAction) -> Command {
+        Command::PreviewTopology {
+            expected: topology_windows::inventory(),
+            action,
+        }
+    }
+
+    fn start_topology(w: &Worker, action: topology_plan::TopologyAction) -> Instant {
+        w.submit(topology(action));
+        let Event::TopologyPending {
+            deadline,
+            result: Ok(_),
+        } = await_event(w, 3000, |e| matches!(e, Event::TopologyPending { .. }))
+        else {
+            panic!("expected verified topology preview");
+        };
+        deadline
+    }
+
+    #[test]
+    fn topology_clone_keeps_only_on_explicit_confirmation_and_blocks_other_mutations() {
+        use topology_plan::TopologyAction;
+        let _f = Fixture::new();
+        let w = Worker::new(|| {});
+        w.submit(Command::ReadTopology);
+        assert!(
+            matches!(await_event(&w, 3000, |e| matches!(e, Event::Topology(_))),
+            Event::Topology(Ok(ref inventory)) if inventory == &topology_windows::inventory())
+        );
+        let deadline = start_topology(
+            &w,
+            TopologyAction::Duplicate {
+                target: "physical-B".into(),
+                from: "physical-A".into(),
+            },
+        );
+        assert!(topology_windows::has_clone());
+        assert_eq!(topology_windows::APPLIED.load(SeqCst), 1);
+        assert_eq!(topology_windows::SAVED.load(SeqCst), 0);
+
+        // A second topology command, ordinary arrangement and explicit read
+        // are not allowed to replace/inspect the pending transaction.
+        w.submit(topology(TopologyAction::ExtendAll));
+        w.submit(arrange());
+        w.submit(Command::ReadTopology);
+        await_event(&w, 3000, |e| matches!(e, Event::Topology(Err(_))));
+        gain(&w, "A", 80, 700);
+        await_event(&w, 3000, |e| {
+            matches!(
+                e,
+                Event::SetResult {
+                    request: 700,
+                    result: Err(_),
+                    ..
+                }
+            )
+        });
+        assert_eq!(topology_windows::SCANS.load(SeqCst), 1);
+        assert_eq!(topology_windows::APPLIED.load(SeqCst), 1);
+        assert_eq!(layout::APPLIED.load(SeqCst), 0);
+        assert_eq!(monitors::WRITES.load(SeqCst), 0);
+
+        w.submit(Command::KeepLayout);
+        await_event(&w, 3000, |e| matches!(e, Event::LayoutFinished(Ok(()))));
+        // Clone is valid even when the physical arrangement map can't
+        // represent its duplicate source. Never infer failure from that map.
+        await_event(&w, 3000, |e| matches!(e, Event::DisplayMap(Err(_))));
+        let event = await_event(&w, 3000, |e| matches!(e, Event::Topology(Ok(_))));
+        assert!(matches!(event, Event::Topology(Ok(ref inventory))
+            if inventory.devices[0].active_source == inventory.devices[1].active_source));
+        assert_eq!(topology_windows::SAVED.load(SeqCst), 1);
+        assert_eq!(
+            *topology_windows::SAVE_DEADLINE.lock().unwrap(),
+            Some(deadline)
+        );
+        assert_eq!(topology_windows::RESTORED.load(SeqCst), 0);
+    }
+
+    #[test]
+    fn topology_revert_and_quit_restore_without_persisting() {
+        use topology_plan::TopologyAction;
+        let _f = Fixture::new();
+        let w = Worker::new(|| {});
+        let original = topology_windows::inventory();
+        start_topology(
+            &w,
+            TopologyAction::Pause {
+                target: "physical-B".into(),
+            },
+        );
+        assert!(
+            topology_windows::inventory().devices[1]
+                .active_source
+                .is_none()
+        );
+        w.submit(Command::Refresh);
+        // Deferred refresh cannot run before explicit revert.
+        w.submit(Command::ReadDdc { id: "A".into() });
+        await_event(&w, 3000, |e| matches!(e, Event::Ddc { result: Err(_), .. }));
+        assert_eq!(monitors::SCANS.load(SeqCst), 0);
+        assert_eq!(topology_windows::SCANS.load(SeqCst), 0);
+        w.submit(Command::RevertLayout);
+        await_event(&w, 3000, |e| matches!(e, Event::LayoutFinished(Ok(()))));
+        await_event(
+            &w,
+            3000,
+            |e| matches!(e, Event::Topology(Ok(inventory)) if inventory == &original),
+        );
+        await_event(&w, 3000, |e| matches!(e, Event::Monitors(_)));
+        assert_eq!(topology_windows::RESTORED.load(SeqCst), 1);
+        start_topology(&w, TopologyAction::ExternalOnly);
+        drop(w);
+        assert_eq!(topology_windows::RESTORED.load(SeqCst), 2);
+        assert_eq!(topology_windows::SAVED.load(SeqCst), 0);
+        assert_eq!(topology_windows::inventory(), original);
+    }
+
+    #[test]
+    fn topology_timeout_restores_and_late_keep_is_ignored() {
+        use topology_plan::TopologyAction;
+        let _f = Fixture::new();
+        let w = Worker::new(|| {});
+        let original = topology_windows::inventory();
+        let started = Instant::now();
+        start_topology(&w, TopologyAction::PcOnly);
+        await_event(&w, 18500, |e| {
+            matches!(e, Event::LayoutFinished(Err(msg))
+            if msg.contains("timed out"))
+        });
+        assert!(started.elapsed() >= Duration::from_secs(15));
+        assert_eq!(topology_windows::RESTORED.load(SeqCst), 1);
+        await_event(
+            &w,
+            3000,
+            |e| matches!(e, Event::Topology(Ok(inventory)) if inventory == &original),
+        );
+        w.submit(Command::KeepLayout);
+        w.submit(Command::ReadTopology);
+        await_event(
+            &w,
+            3000,
+            |e| matches!(e, Event::Topology(Ok(inventory)) if inventory == &original),
+        );
+        drop(w);
+        assert_eq!(topology_windows::SAVED.load(SeqCst), 0);
+    }
+
+    #[test]
+    fn topology_verification_failure_cannot_be_kept_even_with_direct_command() {
+        use topology_plan::TopologyAction;
+        let _f = Fixture::new();
+        let w = Worker::new(|| {});
+        let original = topology_windows::inventory();
+        topology_windows::FAIL_VERIFICATION.store(true, SeqCst);
+        w.submit(topology(TopologyAction::PcOnly));
+        await_event(&w, 3000, |e| {
+            matches!(e, Event::TopologyPending { result: Err(_), .. })
+        });
+        w.submit(Command::KeepLayout);
+        await_event(&w, 3000, |e| matches!(e, Event::LayoutFinished(Err(_))));
+        assert_eq!(topology_windows::SAVED.load(SeqCst), 0);
+        assert_eq!(topology_windows::RESTORED.load(SeqCst), 1);
+        assert_eq!(topology_windows::inventory(), original);
+    }
+
+    #[test]
+    fn stale_topology_request_is_refused_before_apply_and_ordinary_trial_blocks_topology() {
+        use topology_plan::TopologyAction;
+        let _f = Fixture::new();
+        let w = Worker::new(|| {});
+        let stale = topology(TopologyAction::PcOnly);
+        topology_windows::INVENTORY.lock().unwrap().devices[1].id = "replacement-device".into();
+        w.submit(stale);
+        await_event(&w, 3000, |e| matches!(e, Event::LayoutFinished(Err(_))));
+        await_event(&w, 3000, |e| matches!(e, Event::Topology(Ok(_))));
+        assert_eq!(topology_windows::APPLIED.load(SeqCst), 0);
+        start(&w, arrange());
+        let scans = topology_windows::SCANS.load(SeqCst);
+        w.submit(topology(TopologyAction::PcOnly));
+        w.submit(Command::ReadTopology);
+        await_event(&w, 3000, |e| matches!(e, Event::Topology(Err(_))));
+        assert_eq!(topology_windows::SCANS.load(SeqCst), scans);
+        assert_eq!(topology_windows::APPLIED.load(SeqCst), 0);
+        w.submit(Command::RevertLayout);
+        await_event(&w, 3000, |e| matches!(e, Event::LayoutFinished(Ok(()))));
+    }
+
+    #[test]
+    fn topology_keep_reverifies_and_refuses_unrelated_external_change() {
+        use topology_plan::TopologyAction;
+        let _f = Fixture::new();
+        let w = Worker::new(|| {});
+        start_topology(&w, TopologyAction::PcOnly);
+        // Another process/Windows modifies the physical target inventory
+        // while the verified preview is on screen.
+        topology_windows::INVENTORY.lock().unwrap().devices[1].id = "replacement-device".into();
+        let external = topology_windows::inventory();
+        w.submit(Command::KeepLayout);
+        await_event(&w, 3000, |e| matches!(e, Event::LayoutFinished(Err(_))));
+        await_event(
+            &w,
+            3000,
+            |e| matches!(e, Event::Topology(Ok(i)) if i == &external),
+        );
+        assert_eq!(topology_windows::SAVED.load(SeqCst), 0);
+        assert_eq!(topology_windows::RESTORED.load(SeqCst), 0);
+        assert_eq!(topology_windows::inventory(), external);
+    }
+
+    #[test]
+    fn quit_while_topology_api_is_applying_restores_before_verification_query() {
+        use topology_plan::TopologyAction;
+        let _f = Fixture::new();
+        let w = Worker::new(|| {});
+        let stopper = w.stopping_signal_for_test();
+        let apply_gate = topology_windows::APPLY_GATE.lock().unwrap();
+        w.submit(topology(TopologyAction::PcOnly));
+        wait_until(|| topology_windows::APPLIED.load(SeqCst) == 1);
+        let shutdown = thread::spawn(move || drop(w));
+        wait_until(|| stopper.load(SeqCst));
+        drop(apply_gate);
+        shutdown.join().unwrap();
+        assert_eq!(topology_windows::RESTORED.load(SeqCst), 1);
+        assert_eq!(topology_windows::SAVED.load(SeqCst), 0);
+        assert_eq!(topology_windows::VERIFIED.load(SeqCst), 0);
     }
 
     #[test]
@@ -760,41 +1028,26 @@ mod tests {
         assert_eq!(layout::SAVED.load(SeqCst), 0);
     }
     #[test]
-    fn already_applied_same_value_has_distinct_generation_after_reversal() {
+    fn already_applied_monitor_gain_same_value_has_distinct_generation_after_reversal() {
         let _f = Fixture::new();
         let w = Worker::new(|| {});
-        av(&w, "opaque-a", 30, 1);
-        // Let the first write finish without letting the UI consume its event.
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while audio::MUTATIONS.lock().unwrap().is_empty() && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(5));
+        gain(&w, "A", 42, 1);
+        // Let the first monitor speaker-gain write finish without letting the
+        // UI consume its event. Windows system endpoint volume is removed.
+        wait_until(|| monitors::DEVICES.lock().unwrap()[0].volume == Some(42));
+        assert_eq!(monitors::WRITES.load(SeqCst), 1);
+        gain(&w, "A", 90, 2);
+        gain(&w, "A", 42, 3);
+        for request in [1, 3] {
+            await_event(&w, 3000, |e| {
+                matches!(e,
+                    Event::SetResult { setting: Setting::Volume, request: r,
+                        percent: 42, result: Ok(42), .. } if *r == request
+                )
+            });
         }
-        assert_eq!(audio::MUTATIONS.lock().unwrap().len(), 1);
-        av(&w, "opaque-a", 90, 2);
-        av(&w, "opaque-a", 30, 3);
-        await_event(&w, 3000, |e| {
-            matches!(
-                e,
-                Event::AudioVolume {
-                    request: 1,
-                    percent: 30,
-                    result: Ok(30),
-                    ..
-                }
-            )
-        });
-        await_event(&w, 3000, |e| {
-            matches!(
-                e,
-                Event::AudioVolume {
-                    request: 3,
-                    percent: 30,
-                    result: Ok(30),
-                    ..
-                }
-            )
-        });
-        assert_eq!(audio::MUTATIONS.lock().unwrap().len(), 2);
+        assert_eq!(monitors::WRITES.load(SeqCst), 2);
+        assert_eq!(monitors::DEVICES.lock().unwrap()[0].volume, Some(42));
     }
     #[test]
     fn preview_blocks_new_hardware_and_preset_commands() {
@@ -818,25 +1071,19 @@ mod tests {
         await_event(&w, 3000, |x| {
             matches!(x, Event::DdcChanged { result: Err(_), .. })
         });
-        w.submit(Command::ReadAudio);
-        await_event(&w, 3000, |x| matches!(x, Event::Audio(Err(_))));
-        av(&w, "opaque-b", 99, 77);
+        w.submit(Command::ReadTopology);
+        await_event(&w, 3000, |x| matches!(x, Event::Topology(Err(_))));
+        gain(&w, "A", 99, 77);
         await_event(&w, 3000, |x| {
             matches!(
                 x,
-                Event::AudioVolume {
+                Event::SetResult {
+                    setting: Setting::Volume,
                     request: 77,
                     result: Err(_),
                     ..
                 }
             )
-        });
-        w.submit(Command::SetAudioMute {
-            id: "opaque-b".into(),
-            muted: true,
-        });
-        await_event(&w, 3000, |x| {
-            matches!(x, Event::AudioMute { result: Err(_), .. })
         });
         w.submit(Command::SavePreset("Forbidden".into()));
         await_event(&w, 3000, |x| matches!(x, Event::PresetFinished(Err(_))));
@@ -846,8 +1093,8 @@ mod tests {
         assert_eq!(monitors::SCANS.load(SeqCst), 0);
         assert_eq!(monitors::DDC_READS.load(SeqCst), 0);
         assert_eq!(monitors::DDC_WRITES.load(SeqCst), 0);
-        assert_eq!(audio::SCANS.load(SeqCst), 0);
-        assert!(audio::MUTATIONS.lock().unwrap().is_empty());
+        assert_eq!(topology_windows::SCANS.load(SeqCst), 0);
+        assert_eq!(monitors::WRITES.load(SeqCst), 0);
         assert!(!fixture_file("presets.v1").exists());
         w.submit(Command::RevertLayout);
         await_event(&w, 3000, |x| matches!(x, Event::LayoutFinished(Ok(()))));
@@ -866,162 +1113,6 @@ mod tests {
         await_event(&w, 3000, |x| matches!(x, Event::LayoutFinished(Err(_))));
         assert_eq!(layout::APPLIED.load(SeqCst), 0);
     }
-    #[test]
-    fn independently_coalesced_audio_and_disconnected_endpoint() {
-        let _f = Fixture::new();
-        let w = Worker::new(|| {});
-        av(&w, "opaque-a", 10, 1);
-        av(&w, "opaque-b", 77, 2);
-        av(&w, "opaque-a", 90, 3);
-        av(&w, "opaque-a", 10, 4);
-        // Worker delivers coalesced requests by endpoint. Check both results
-        // regardless of their relative order without discarding either.
-        let mut seen = vec![];
-        for _ in 0..2 {
-            let e = await_event(&w, 3000, |x| {
-                matches!(x, Event::AudioVolume { result: Ok(_), .. })
-            });
-            if let Event::AudioVolume {
-                id,
-                percent,
-                request,
-                result: Ok(actual),
-            } = e
-            {
-                assert_eq!(percent, actual);
-                seen.push((id, percent, request));
-            }
-        }
-        assert!(seen.contains(&("opaque-a".into(), 10, 4)));
-        assert!(seen.contains(&("opaque-b".into(), 77, 2)));
-        assert_eq!(audio::MUTATIONS.lock().unwrap().len(), 2);
-        w.submit(Command::SetAudioMute {
-            id: "opaque-a".into(),
-            muted: true,
-        });
-        await_event(
-            &w,
-            3000,
-            |x| matches!(x,Event::AudioMute{id,result:Ok(true),..} if id=="opaque-a"),
-        );
-        assert_eq!(audio::DEVICES.lock().unwrap()[0].volume, 10);
-        audio::DEVICES
-            .lock()
-            .unwrap()
-            .retain(|d| d.id == "opaque-b");
-        av(&w, "opaque-a", 100, 55);
-        await_event(
-            &w,
-            3000,
-            |x| matches!(x,Event::AudioVolume{id,request:55,result:Err(_),..} if id=="opaque-a"),
-        );
-        assert_eq!(audio::DEVICES.lock().unwrap()[0].volume, 77);
-    }
-    #[test]
-    fn audio_read_and_mute_are_ordered_barriers_for_pending_volume() {
-        let _f = Fixture::new();
-        let w = Worker::new(|| {});
-
-        // Hold the first read to queue all requests deterministically before
-        // the audio worker resumes. A read/mute between two slider writes
-        // must observe the earlier requested value, not skip or reorder it.
-        let guard = audio::DEVICES.lock().unwrap();
-        w.submit(Command::ReadAudio);
-        wait_until(|| audio::SCANS.load(SeqCst) == 1);
-        av(&w, "opaque-a", 30, 101);
-        av(&w, "opaque-a", 31, 102);
-        w.submit(Command::ReadAudio);
-        av(&w, "opaque-a", 42, 103);
-        w.submit(Command::SetAudioMute {
-            id: "opaque-a".into(),
-            muted: true,
-        });
-        av(&w, "opaque-a", 43, 104);
-        w.submit(Command::ReadAudio);
-        drop(guard);
-
-        let mut observed = Vec::new();
-        for _ in 0..3 {
-            let event = await_event(&w, 3000, |event| matches!(event, Event::Audio(Ok(_))));
-            if let Event::Audio(Ok(devices)) = event {
-                let a = devices
-                    .iter()
-                    .find(|device| device.id == "opaque-a")
-                    .unwrap();
-                let b = devices
-                    .iter()
-                    .find(|device| device.id == "opaque-b")
-                    .unwrap();
-                observed.push((a.volume, a.muted));
-                assert_eq!(b.volume, 70);
-                assert!(!b.muted);
-                assert!(a.is_default);
-                assert!(!b.is_default);
-            }
-        }
-        assert_eq!(observed, [(50, false), (31, false), (43, true)]);
-        assert_eq!(
-            *audio::MUTATIONS.lock().unwrap(),
-            [
-                audio::Mutation::Volume("opaque-a".into(), 31),
-                audio::Mutation::Volume("opaque-a".into(), 42),
-                audio::Mutation::Mute("opaque-a".into(), true),
-                audio::Mutation::Volume("opaque-a".into(), 43),
-            ]
-        );
-    }
-    #[test]
-    fn failed_audio_readback_reopens_controller_without_repeating_mutation() {
-        let _f = Fixture::new();
-        let w = Worker::new(|| {});
-        audio::FAIL_READBACK.store(1, SeqCst);
-        av(&w, "opaque-a", 58, 122);
-        await_event(&w, 3000, |e| {
-            matches!(
-                e,
-                Event::AudioVolume {
-                    request: 122,
-                    result: Err(_),
-                    ..
-                }
-            )
-        });
-        assert_eq!(audio::CREATED.load(SeqCst), 1);
-        assert_eq!(
-            *audio::MUTATIONS.lock().unwrap(),
-            [audio::Mutation::Volume("opaque-a".into(), 58)]
-        );
-
-        // The next deliberate action must create a fresh controller. No
-        // implicit second volume write follows a failed confirmation.
-        audio::FAIL_READBACK.store(1, SeqCst);
-        w.submit(Command::SetAudioMute {
-            id: "opaque-a".into(),
-            muted: true,
-        });
-        await_event(&w, 3000, |e| {
-            matches!(e, Event::AudioMute { result: Err(_), .. })
-        });
-        assert_eq!(audio::CREATED.load(SeqCst), 2);
-        assert_eq!(
-            *audio::MUTATIONS.lock().unwrap(),
-            [
-                audio::Mutation::Volume("opaque-a".into(), 58),
-                audio::Mutation::Mute("opaque-a".into(), true)
-            ]
-        );
-
-        w.submit(Command::ReadAudio);
-        let event = await_event(&w, 3000, |e| matches!(e, Event::Audio(Ok(_))));
-        assert!(
-            matches!(event, Event::Audio(Ok(devices)) if devices[0].volume == 58
-            && devices[0].muted && devices[0].is_default
-            && devices[1].volume == 70 && !devices[1].muted)
-        );
-        assert_eq!(audio::CREATED.load(SeqCst), 3);
-        assert_eq!(audio::MUTATIONS.lock().unwrap().len(), 2);
-    }
-
     #[test]
     fn input_switch_flushes_pending_writes_and_never_scans_afterwards() {
         let _f = Fixture::new();
@@ -1048,6 +1139,7 @@ mod tests {
             vec!["write:A:Brightness:50", "ddc:A:15"]
         );
         assert_eq!(monitors::SCANS.load(SeqCst), 0);
+        assert_eq!(topology_windows::SCANS.load(SeqCst), 0);
     }
     #[test]
     fn linked_brightness_plans_from_live_levels_after_pending_writes() {
@@ -1292,41 +1384,6 @@ mod tests {
     }
 
     #[test]
-    fn incidental_refresh_audio_snapshot_cannot_complete_a_dedicated_read() {
-        let _f = Fixture::new();
-        let w = Worker::new(|| {});
-        // Let Refresh publish its older audio inventory, then deliberately
-        // block monitor enumeration before the newer ReadAudio is serviced.
-        let monitor_gate = monitors::DEVICES.lock().unwrap();
-        w.submit(Command::Refresh);
-        wait_until(|| monitors::SCANS.load(SeqCst) == 1);
-        w.submit(Command::ReadAudio);
-        let old = await_event(&w, 3000, |event| {
-            matches!(event, Event::Audio(_) | Event::AudioFromRefresh(_))
-        });
-        assert!(matches!(old, Event::AudioFromRefresh(Ok(ref devices))
-            if devices[0].volume == 50 && devices[0].is_default));
-        assert_eq!(audio::SCANS.load(SeqCst), 1);
-
-        // Model a Windows-side output/volume change while the dedicated
-        // request is still pending. Its completion must remain distinct.
-        {
-            let mut devices = audio::DEVICES.lock().unwrap();
-            devices[0].volume = 62;
-            devices[0].is_default = false;
-            devices[1].is_default = true;
-        }
-        drop(monitor_gate);
-        let current = await_event(&w, 3000, |event| {
-            matches!(event, Event::Audio(_) | Event::AudioFromRefresh(_))
-        });
-        assert!(matches!(current, Event::Audio(Ok(ref devices))
-            if devices[0].volume == 62 && !devices[0].is_default && devices[1].is_default));
-        assert_eq!(audio::SCANS.load(SeqCst), 2);
-        assert!(audio::MUTATIONS.lock().unwrap().is_empty());
-    }
-
-    #[test]
     fn one_worker_wake_per_undrained_burst_and_bounded_continuations_rearm() {
         let _f = Fixture::new();
         let wakes = std::sync::Arc::new(AtomicUsize::new(0));
@@ -1335,7 +1392,7 @@ mod tests {
             count.fetch_add(1, SeqCst);
         });
 
-        // Hold the mock scan after the worker has published the audio and map
+        // Hold the mock scan after the worker has published the topology and map
         // events. This gives deterministic control over the event burst without
         // relying on sleep or calling real driver APIs.
         let scan_guard = monitors::DEVICES.lock().unwrap();
@@ -1343,12 +1400,12 @@ mod tests {
         wait_until(|| monitors::SCANS.load(SeqCst) == 1);
         assert_eq!(wakes.load(SeqCst), 1);
 
-        // A second audio read blocks after incrementing the mock scan count,
+        // A second topology read blocks after incrementing the mock scan count,
         // proving that the first refresh has published all five events.
-        let audio_guard = audio::DEVICES.lock().unwrap();
-        w.submit(Command::ReadAudio);
+        let topology_guard = topology_windows::INVENTORY.lock().unwrap();
+        w.submit(Command::ReadTopology);
         drop(scan_guard);
-        wait_until(|| audio::SCANS.load(SeqCst) == 2);
+        wait_until(|| topology_windows::SCANS.load(SeqCst) == 2);
         assert_eq!(
             wakes.load(SeqCst),
             1,
@@ -1358,7 +1415,7 @@ mod tests {
         assert!(more);
         assert!(matches!(
             first.as_slice(),
-            [Event::AudioFromRefresh(Ok(_)), Event::DisplayMap(Ok(_))]
+            [Event::Topology(Ok(_)), Event::DisplayMap(Ok(_))]
         ));
         let (second, more) = w.take_events(2);
         assert!(more);
@@ -1372,11 +1429,11 @@ mod tests {
 
         // Once empty, the producer must wake the consumer again. This catches
         // a latch that remains stuck after the last bounded continuation.
-        drop(audio_guard);
+        drop(topology_guard);
         wait_until(|| wakes.load(SeqCst) == 2);
         let (next, more) = w.take_events(16);
         assert!(!more);
-        assert!(matches!(next.as_slice(), [Event::Audio(Ok(_))]));
+        assert!(matches!(next.as_slice(), [Event::Topology(Ok(_))]));
         assert!(w.take_events(16).0.is_empty());
     }
 
@@ -1387,8 +1444,8 @@ mod tests {
 
         // Backlog 300 requests while the mock monitor scan is blocked. The
         // Set between two refresh bursts is a barrier: both reads must happen,
-        // with the confirmed hardware write before the second one. The audio
-        // polls form their own contiguous burst and are collapsed separately.
+        // with the confirmed hardware write before the second one. The topology
+        // reads form their own contiguous burst and are collapsed separately.
         let scan_guard = monitors::DEVICES.lock().unwrap();
         w.submit(Command::Refresh);
         wait_until(|| monitors::SCANS.load(SeqCst) == 1);
@@ -1400,25 +1457,14 @@ mod tests {
             w.submit(Command::Refresh);
         }
         for _ in 0..100 {
-            w.submit(Command::ReadAudio);
+            w.submit(Command::ReadTopology);
         }
-        w.submit(Command::SetAudioMute {
-            id: "opaque-a".into(),
-            muted: true,
-        });
+        w.submit(Command::ReadDdc { id: "A".into() });
         drop(scan_guard);
 
-        await_event(&w, 4000, |e| {
-            matches!(
-                e,
-                Event::AudioMute {
-                    result: Ok(true),
-                    ..
-                }
-            )
-        });
+        await_event(&w, 4000, |e| matches!(e, Event::Ddc { result: Ok(_), .. }));
         assert_eq!(monitors::SCANS.load(SeqCst), 3);
-        assert_eq!(audio::SCANS.load(SeqCst), 4);
+        assert_eq!(topology_windows::SCANS.load(SeqCst), 4);
         assert_eq!(
             *monitors::LOG.lock().unwrap(),
             ["scan", "scan", "write:A:Brightness:83", "scan"]
@@ -1653,17 +1699,17 @@ mod tests {
         let _f = Fixture::new();
         let w = Worker::new(|| {});
         let stopper = w.stopping_signal_for_test();
-        // Freeze an initial audio scan so the real queue is fully ordered
+        // Freeze an initial topology scan so the real queue is fully ordered
         // before it starts draining the preview's preceding slider writes.
-        let audio_gate = audio::DEVICES.lock().unwrap();
+        let topology_gate = topology_windows::INVENTORY.lock().unwrap();
         let write_gate = monitors::WRITE_GATE.lock().unwrap();
-        w.submit(Command::ReadAudio);
-        wait_until(|| audio::SCANS.load(SeqCst) == 1);
+        w.submit(Command::ReadTopology);
+        wait_until(|| topology_windows::SCANS.load(SeqCst) == 1);
         set(&w, "A", 51, 201);
         set(&w, "B", 52, 202);
-        av(&w, "opaque-a", 60, 203);
+        gain(&w, "A", 60, 203);
         w.submit(arrange());
-        drop(audio_gate);
+        drop(topology_gate);
         wait_until(|| monitors::WRITES.load(SeqCst) == 1);
 
         // Quit while the first native write is still in flight. It can
@@ -1673,7 +1719,7 @@ mod tests {
         drop(write_gate);
         shutdown.join().unwrap();
         assert_eq!(monitors::WRITES.load(SeqCst), 1);
-        assert!(audio::MUTATIONS.lock().unwrap().is_empty());
+        assert_eq!(monitors::DEVICES.lock().unwrap()[0].volume, Some(30));
         assert_eq!(layout::APPLIED.load(SeqCst), 0);
         assert_eq!(layout::SAVED.load(SeqCst), 0);
     }
@@ -1697,18 +1743,18 @@ mod tests {
     }
 
     #[test]
-    fn quit_during_refresh_audio_scan_skips_followup_monitor_query() {
+    fn quit_during_refresh_topology_scan_skips_followup_monitor_query() {
         let _f = Fixture::new();
         let w = Worker::new(|| {});
         let stopper = w.stopping_signal_for_test();
-        let audio_gate = audio::DEVICES.lock().unwrap();
+        let topology_gate = topology_windows::INVENTORY.lock().unwrap();
         w.submit(Command::Refresh);
-        wait_until(|| audio::SCANS.load(SeqCst) == 1);
+        wait_until(|| topology_windows::SCANS.load(SeqCst) == 1);
         let shutdown = thread::spawn(move || drop(w));
         wait_until(|| stopper.load(SeqCst));
-        drop(audio_gate);
+        drop(topology_gate);
         shutdown.join().unwrap();
-        assert_eq!(audio::SCANS.load(SeqCst), 1);
+        assert_eq!(topology_windows::SCANS.load(SeqCst), 1);
         assert_eq!(monitors::SCANS.load(SeqCst), 0);
         assert_eq!(monitors::WRITES.load(SeqCst), 0);
         assert_eq!(layout::APPLIED.load(SeqCst), 0);
@@ -1769,10 +1815,10 @@ mod tests {
     #[test]
     fn mock_worker_channel_uses_real_event_batch_api_without_hardware() {
         let (w, commands, events) = Worker::test_channel();
-        w.submit(Command::ReadAudio);
+        w.submit(Command::ReadTopology);
         assert!(matches!(
             commands.recv_timeout(Duration::from_secs(1)),
-            Ok(Command::ReadAudio)
+            Ok(Command::ReadTopology)
         ));
         w.submit(Command::ReadPeripherals { generation: 7 });
         assert!(matches!(

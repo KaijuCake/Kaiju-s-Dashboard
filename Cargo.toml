@@ -1,6 +1,6 @@
 [package]
 name = "kaijus-dashboard"
-version = "0.1.6"
+version = "0.1.7"
 edition = "2024"
 description = "A lightweight native Windows dashboard for multiple monitors"
 license = "MIT"
@@ -27,6 +27,7 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_Security",
     "Win32_System_Com",
     "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
     "Win32_System_Ole",
     "Win32_System_SystemServices",
     "Win32_System_Threading",
@@ -45,11 +46,6 @@ windows = { version = "0.62", default-features = false, features = [
     "Win32_System_Ole",
     "Win32_System_Variant",
     "Win32_System_Wmi",
-    "Win32_Media_Audio",
-    "Win32_Media_Audio_Endpoints",
-    "Win32_System_Com_StructuredStorage",
-    "Win32_UI_Shell_PropertiesSystem",
-    "Win32_Devices_FunctionDiscovery",
     "Devices_Enumeration",
     "Foundation",
     "Foundation_Collections",

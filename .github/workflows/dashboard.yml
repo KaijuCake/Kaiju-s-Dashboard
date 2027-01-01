@@ -23,7 +23,7 @@ jobs:
         run: rustup toolchain install stable --profile minimal --component rustfmt --no-self-update
       - name: Check Rust formatting
         run: cargo +stable fmt --all --check
-      - name: Run locked tests with mock display, audio and DDC backends
+      - name: Run locked tests with mock display topology and DDC backends
         run: cargo +stable test --locked
 
   checks-windows:
@@ -78,7 +78,7 @@ jobs:
           retention-days: 14
 
   publish-peripheral-beta:
-    name: Publish the reviewed v0.1.6 beta
+    name: Publish the reviewed v0.1.7 beta
     needs: [checks-linux, checks-windows]
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
@@ -86,11 +86,11 @@ jobs:
     permissions:
       contents: write
     concurrency:
-      group: dashboard-release-v0.1.6-beta.1
+      group: dashboard-release-v0.1.7-beta.1
       cancel-in-progress: false
     env:
       # Intentional one-shot release. Updating this tag is a separate release decision.
-      BETA_TAG: v0.1.6-beta.1
+      BETA_TAG: v0.1.7-beta.1
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -137,5 +137,5 @@ jobs:
 
           gh release create "$BETA_TAG" "$zip" "$zip.sha256" \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" "${verify[@]}" \
-            --title "Kaiju's Dashboard — G903 support and reliability (Windows)" --prerelease --latest=false \
-            --notes "Portable v0.1.6 beta for 64-bit Windows 10/11. Includes two audited reliability passes: G903/G903 HERO read-only LIGHTSPEED battery voltage estimates where compatible, explicit diagnostic and stale states, coordinated hotplug and sleep/resume behavior, safer taskbar device picks and shell positioning, responsive focus and resize, display preview and rollback validation, precise monitor and audio readbacks, clean shutdown and relaunch, and stronger saved settings safeguards. Later or unsupported receiver/firmware combinations may still lack battery data. Approximate voltage-based readings are marked and can differ from G HUB. Preserves monitor arrangement, linked brightness, audio, shortcuts, presets and control modes. Quit the old tray instance, extract this ZIP and open kaijus-dashboard.exe. No installer, bundled BatteryHub executable or startup changes. Unsigned beta with SHA-256 checksum. Native automated checks use mock hardware; actual G903 compatibility, Explorer positioning, DDC/CI and audio have not been verified on the user's physical Windows PC."
+            --title "Kaiju's Dashboard — Display connections and startup (Windows)" --prerelease --latest=false \
+            --notes "Portable v0.1.7 beta for 64-bit Windows 10/11. Includes the third reliability audit, direct Make primary on the display map, per-display Extend, Duplicate from a compatible selected monitor, and Pause, plus PC only, External only and Extend all. Display changes use a temporary 15-second Keep/Revert preview and reject unsupported or unsafe changes. Removed the Windows system Audio page; DDC monitor speaker gain and headset battery readings remain. Right-click the tray icon to opt into Launch at startup (off by default, starts hidden). Retains linked brightness, modes, layouts, hotkeys, presets and taskbar battery picks; Logitech G903/G903 HERO voltage estimates still depend on compatible hardware and firmware. Quit the old tray instance, extract this ZIP and open kaijus-dashboard.exe. Unsigned beta with SHA-256 checksum. Native tests use mock hardware; actual display-driver compatibility, physical G903 readings, Explorer positioning, DDC/CI and Windows sign-in behavior require live testing."

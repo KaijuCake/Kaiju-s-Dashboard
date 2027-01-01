@@ -27,7 +27,6 @@ use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{PCWSTR, w};
 
-use crate::audio::AudioEndpoint;
 use crate::commands::{Command, Event};
 use crate::ddc_controls::{Control as DdcControl, Controls as DdcControls};
 use crate::design_grid::{FieldRow, Grid};
@@ -44,6 +43,7 @@ use crate::slider_design;
 use crate::taskbar_selection::{Selection, SelectionStore};
 use crate::taskbar_widget::TaskbarWidget;
 use crate::theme::{self, Appearance};
+use crate::topology_plan::{self, TopologyAction, TopologyDevice, TopologyInventory};
 use crate::worker::Worker;
 
 #[path = "scroll_geometry.rs"]
@@ -66,7 +66,6 @@ const REVEAL_FOCUS: u32 = WM_APP + 4;
 const SHOW_DEVICES_FROM_WIDGET: u32 = WM_APP + 8;
 const DISPLAY_REFRESH_TIMER: usize = 1;
 const PREVIEW_TIMER: usize = 2;
-const AUDIO_TIMER: usize = 3;
 const WORKER_RETRY_TIMER: usize = 4;
 const PERIPHERALS_TIMER: usize = 5;
 const WIDGET_TIMER: usize = 6;
@@ -82,7 +81,6 @@ const PERIPHERAL_RESUME: WPARAM = 0x12;
 const PERIPHERAL_SOURCE_NOTE: &str = "Uses Windows and supported Logitech battery reports, or a recent local BatteryHub snapshot if BatteryHub is already running. Some devices do not report a level.";
 const TAB_DISPLAYS: u16 = 120;
 const TAB_MONITORS: u16 = 121;
-const TAB_AUDIO: u16 = 122;
 const TAB_DEVICES: u16 = 123;
 const PROFILE_NAME: u16 = 130;
 const PROFILE_SAVE: u16 = 131;
@@ -100,9 +98,6 @@ const DDC_INPUT: u16 = 142;
 const DDC_COLOR: u16 = 143;
 const DDC_INPUT_SET: u16 = 144;
 const DDC_COLOR_SET: u16 = 145;
-const AUDIO_DEVICE: u16 = 146;
-const AUDIO_MUTE: u16 = 147;
-const AUDIO_READ: u16 = 148;
 const PRESET_NAME: u16 = 149;
 const PRESET_PICK: u16 = 150;
 const PRESET_SAVE: u16 = 151;
@@ -118,6 +113,13 @@ const DEVICES_TASKBAR: u16 = 160;
 const DEVICES_AUTO: u16 = 161;
 const DEVICES_CLEAR: u16 = 162;
 const DEVICE_TASKBAR_TOGGLE: u16 = 163;
+const TOPOLOGY_DISPLAY: u16 = 164;
+const TOPOLOGY_MODE: u16 = 165;
+const TOPOLOGY_SOURCE: u16 = 166;
+const TOPOLOGY_PREVIEW: u16 = 167;
+const TOPOLOGY_PC_ONLY: u16 = 168;
+const TOPOLOGY_EXTERNAL_ONLY: u16 = 169;
+const TOPOLOGY_EXTEND_ALL: u16 = 170;
 
 const WINDOW_STYLE: u32 = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
 const WINDOW_EX_STYLE: u32 = WS_EX_APPWINDOW | WS_EX_CONTROLPARENT;
@@ -136,6 +138,7 @@ const MAP_PRIMARY: u16 = 110;
 const TRAY_OPEN: i32 = 1101;
 const TRAY_QUIT: i32 = 1102;
 const TRAY_BATTERY_TOGGLE: i32 = 1103;
+const TRAY_STARTUP_TOGGLE: i32 = 1104;
 const DEFERRED_WINDOW_TIMER: usize = 12;
 const DEFERRED_PERIPHERAL_TIMER: usize = 13;
 
@@ -299,14 +302,28 @@ enum LayoutState {
 enum Page {
     Displays,
     Monitors,
-    Audio,
     Devices,
 }
 
 struct AdvancedUi {
     page: Page,
     nav_backdrop: HWND,
-    nav: [HWND; 4],
+    nav: [HWND; 3],
+    topology_frame: HWND,
+    topology_display_label: HWND,
+    topology_display: HWND,
+    topology_mode_label: HWND,
+    topology_mode: HWND,
+    topology_source_label: HWND,
+    topology_source: HWND,
+    topology_preview: HWND,
+    topology_pc_only: HWND,
+    topology_external_only: HWND,
+    topology_extend_all: HWND,
+    topology_note: HWND,
+    topology: Option<TopologyInventory>,
+    topology_loading: bool,
+    topology_invalidated: bool,
     layout_frame: HWND,
     profile_name_label: HWND,
     profile_name: HWND,
@@ -368,20 +385,6 @@ struct AdvancedUi {
     ddc_note: HWND,
     ddc: Option<(String, DdcControls)>,
     ddc_busy: bool,
-    audio_frame: HWND,
-    audio_device: HWND,
-    audio_read: HWND,
-    audio_track: HWND,
-    audio_device_label: HWND,
-    audio_label: HWND,
-    audio_value: HWND,
-    audio_mute: HWND,
-    audio_note: HWND,
-    endpoints: Vec<AudioEndpoint>,
-    audio_loading: bool,
-    audio_needs_selection: bool,
-    audio_pending: Option<(String, u64, u8)>,
-    mute_pending: Option<(String, bool)>,
     hotkeys: Option<Hotkeys>,
 }
 
@@ -394,9 +397,23 @@ impl AdvancedUi {
             nav: [
                 button(hwnd, "Displays", TAB_DISPLAYS),
                 button(hwnd, "Monitors", TAB_MONITORS),
-                button(hwnd, "Audio", TAB_AUDIO),
                 button(hwnd, "Devices", TAB_DEVICES),
             ],
+            topology_frame: group(view, "Display connections"),
+            topology_display_label: label(view, "Display"),
+            topology_display: combo(view, TOPOLOGY_DISPLAY),
+            topology_mode_label: label(view, "Use this display as"),
+            topology_mode: combo(view, TOPOLOGY_MODE),
+            topology_source_label: label(view, "Duplicate from"),
+            topology_source: combo(view, TOPOLOGY_SOURCE),
+            topology_preview: button(view, "Preview change", TOPOLOGY_PREVIEW),
+            topology_pc_only: button(view, "PC only", TOPOLOGY_PC_ONLY),
+            topology_external_only: button(view, "External only", TOPOLOGY_EXTERNAL_ONLY),
+            topology_extend_all: button(view, "Extend all", TOPOLOGY_EXTEND_ALL),
+            topology_note: label(view, "Refresh to read connected displays."),
+            topology: None,
+            topology_loading: false,
+            topology_invalidated: false,
             layout_frame: group(view, "Saved arrangements"),
             profile_name_label: label(view, "Layout name"),
             profile_name: edit(view, PROFILE_NAME),
@@ -407,7 +424,7 @@ impl AdvancedUi {
             profile_remove: button(view, "Remove", PROFILE_REMOVE),
             profile_note: label(
                 view,
-                "Saved arrangements restore the connected displays. Topology changes use Windows settings.",
+                "Saved arrangements restore display positions. Use Display connections to change topology.",
             ),
             hotkey_hint: label(view, hotkey_note),
             hotkey_action_label: label(view, "Shortcut action"),
@@ -470,32 +487,13 @@ impl AdvancedUi {
             ),
             ddc: None,
             ddc_busy: false,
-            audio_frame: group(view, "Windows sound output"),
-            audio_device: combo(view, AUDIO_DEVICE),
-            audio_read: button(view, "Refresh outputs", AUDIO_READ),
-            audio_track: child(
-                view,
-                TRACKBAR_CLASSW,
-                "",
-                WS_TABSTOP | TBS_NOTICKS | TBS_FIXEDLENGTH,
-                0,
-                0,
-            ),
-            audio_device_label: label(view, "Output device"),
-            audio_label: label(view, "Volume"),
-            audio_value: child(view, w!("STATIC"), "—", SS_RIGHT, 0, 0),
-            audio_mute: button(view, "Mute", AUDIO_MUTE),
-            audio_note: label(
-                view,
-                "Select an output to adjust. Windows default is unchanged; monitor speaker levels are separate.",
-            ),
-            endpoints: Vec::new(),
-            audio_loading: false,
-            audio_needs_selection: false,
-            audio_pending: None,
-            mute_pending: None,
             hotkeys: None,
         };
+        reset_combo(
+            result.topology_mode,
+            &["Extend".into(), "Duplicate".into(), "Pause".into()],
+            None,
+        );
         reset_combo(
             result.hotkey_action,
             &hotkey_actions()
@@ -504,9 +502,6 @@ impl AdvancedUi {
                 .collect::<Vec<_>>(),
             Some(0),
         );
-        unsafe {
-            slider_design::configure(result.audio_track, 0, GetDpiForWindow(hwnd).max(96));
-        }
         unsafe {
             SetPropW(result.nav_backdrop, w!("KaijuNavBackdrop"), 1usize as _);
             SetWindowPos(
@@ -523,13 +518,13 @@ impl AdvancedUi {
             return Err(last_error("Could not create advanced controls"));
         }
         for handle in [
+            result.topology_frame,
             result.layout_frame,
             result.shortcut_frame,
             result.mode_frame,
             result.preset_frame,
             result.linked_frame,
             result.ddc_frame,
-            result.audio_frame,
         ] {
             unsafe {
                 SetWindowPos(
@@ -547,6 +542,18 @@ impl AdvancedUi {
     }
     fn displays(&self) -> Vec<HWND> {
         vec![
+            self.topology_frame,
+            self.topology_display_label,
+            self.topology_display,
+            self.topology_mode_label,
+            self.topology_mode,
+            self.topology_source_label,
+            self.topology_source,
+            self.topology_preview,
+            self.topology_pc_only,
+            self.topology_external_only,
+            self.topology_extend_all,
+            self.topology_note,
             self.layout_frame,
             self.shortcut_frame,
             self.profile_name_label,
@@ -602,26 +609,12 @@ impl AdvancedUi {
             self.ddc_note,
         ]
     }
-    fn audio(&self) -> Vec<HWND> {
-        vec![
-            self.audio_frame,
-            self.audio_device,
-            self.audio_device_label,
-            self.audio_label,
-            self.audio_read,
-            self.audio_track,
-            self.audio_value,
-            self.audio_mute,
-            self.audio_note,
-        ]
-    }
     fn handles(&self) -> Vec<HWND> {
         self.nav
             .into_iter()
             .chain([self.nav_backdrop])
             .chain(self.displays())
             .chain(self.monitors())
-            .chain(self.audio())
             .collect()
     }
 }
@@ -754,6 +747,8 @@ struct Dashboard {
     map_fresh: bool,
     map_error: Option<String>,
     preview_started: Option<Instant>,
+    topology_preview_active: bool,
+    topology_preview_verified: bool,
     first_label: HWND,
     second_label: HWND,
     first: HWND,
@@ -771,6 +766,8 @@ struct Dashboard {
     selection_load_failed: bool,
     #[cfg(test)]
     mock_battery_enabled: bool,
+    #[cfg(test)]
+    mock_startup_state: crate::startup::StartupState,
     taskbar_widget: Option<TaskbarWidget>,
     widget_timer_running: bool,
     widget_reading_fresh: bool,
@@ -794,7 +791,6 @@ struct Dashboard {
     chrome_limit: u32,
     status_visible: bool,
     status_message: String,
-    audio_polling: bool,
     refreshing: bool,
     display_dirty: bool,
     initial_resize: bool,
@@ -806,7 +802,7 @@ struct Dashboard {
     tray_v4: bool,
 }
 
-pub fn run() -> Result<(), String> {
+pub fn run(start_hidden: bool) -> Result<(), String> {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _com = LiveCom(CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) >= 0);
@@ -913,7 +909,13 @@ pub fn run() -> Result<(), String> {
             dashboard.sync_widget_timer();
             dashboard.resize_initial(true);
             dashboard.refresh_devices();
-            dashboard.show();
+            if start_hidden {
+                // Create the normal tray instance without activating the
+                // dashboard. Explicitly opted-in battery widgets may poll.
+                dashboard.sync_peripheral_polling();
+            } else {
+                dashboard.show();
+            }
         }
 
         let mut message = MSG::default();
@@ -1084,6 +1086,8 @@ impl Dashboard {
             map_fresh: false,
             map_error: None,
             preview_started: None,
+            topology_preview_active: false,
+            topology_preview_verified: false,
             first_label,
             second_label,
             first,
@@ -1101,6 +1105,8 @@ impl Dashboard {
             selection_load_failed: false,
             #[cfg(test)]
             mock_battery_enabled: false,
+            #[cfg(test)]
+            mock_startup_state: crate::startup::StartupState::Off,
             taskbar_widget: None,
             widget_timer_running: false,
             widget_reading_fresh: false,
@@ -1124,7 +1130,6 @@ impl Dashboard {
             chrome_limit: 150,
             status_visible: false,
             status_message: String::new(),
-            audio_polling: false,
             refreshing: false,
             display_dirty: false,
             initial_resize: true,
@@ -1144,6 +1149,23 @@ impl Dashboard {
             SetWindowSubclass(dashboard.map.hwnd, Some(focus_subclass), 1, hwnd as usize);
         }
         for (handle, name) in [
+            (
+                dashboard.advanced.topology_display,
+                "Connected display, including paused displays",
+            ),
+            (
+                dashboard.advanced.topology_pc_only,
+                "PC screen only: use built-in displays",
+            ),
+            (
+                dashboard.advanced.topology_external_only,
+                "Second screen only: use external displays",
+            ),
+            (dashboard.advanced.topology_mode, "Display connection mode"),
+            (
+                dashboard.advanced.topology_source,
+                "Active display to duplicate from",
+            ),
             (dashboard.advanced.preset_name, "Monitor preset name"),
             (dashboard.advanced.preset_pick, "Saved monitor preset"),
             (dashboard.advanced.profile_name, "Saved layout name"),
@@ -1159,8 +1181,6 @@ impl Dashboard {
             ),
             (dashboard.advanced.ddc_input, "Reported input sources"),
             (dashboard.advanced.ddc_color, "Reported color presets"),
-            (dashboard.advanced.audio_device, "Windows playback device"),
-            (dashboard.advanced.audio_track, "Windows playback volume"),
         ] {
             dashboard.annotate(handle, name);
         }
@@ -1179,13 +1199,13 @@ impl Dashboard {
         }
         for h in [
             dashboard.map_hint,
+            dashboard.advanced.topology_note,
             dashboard.advanced.mode_note,
             dashboard.advanced.profile_note,
             dashboard.advanced.hotkey_hint,
             dashboard.advanced.linked_note,
             dashboard.advanced.preset_note,
             dashboard.advanced.ddc_note,
-            dashboard.advanced.audio_note,
         ] {
             mark_label(h, false, true);
         }
@@ -1350,13 +1370,13 @@ impl Dashboard {
             for h in [
                 self.section,
                 self.arrangement,
+                self.advanced.topology_frame,
                 self.advanced.layout_frame,
                 self.advanced.shortcut_frame,
                 self.advanced.mode_frame,
                 self.advanced.linked_frame,
                 self.advanced.preset_frame,
                 self.advanced.ddc_frame,
-                self.advanced.audio_frame,
                 self.devices.frame,
             ] {
                 SendMessageW(h, WM_SETFONT, section_font as usize, 1);
@@ -1365,13 +1385,13 @@ impl Dashboard {
                 self.subtitle,
                 self.status,
                 self.map_hint,
+                self.advanced.topology_note,
                 self.advanced.mode_note,
                 self.advanced.profile_note,
                 self.advanced.hotkey_hint,
                 self.advanced.linked_note,
                 self.advanced.preset_note,
                 self.advanced.ddc_note,
-                self.advanced.audio_note,
                 self.devices.last_checked,
                 self.devices.note,
                 self.devices.widget_status,
@@ -1390,12 +1410,6 @@ impl Dashboard {
             for h in [self.subtitle, self.status] {
                 SendMessageW(h, WM_SETFONT, chrome_meta_font as usize, 1);
             }
-            SendMessageW(
-                self.advanced.audio_value,
-                WM_SETFONT,
-                value_font as usize,
-                1,
-            );
             for card in &self.devices.cards {
                 SendMessageW(card.frame, WM_SETFONT, section_font as usize, 1);
                 SendMessageW(card.detail, WM_SETFONT, meta_font as usize, 1);
@@ -1540,7 +1554,6 @@ impl Dashboard {
         }
         self.sync_widget_timer();
         self.sync_peripheral_polling();
-        self.sync_audio_polling();
     }
 
     fn set_status(&mut self, text: &str) {
@@ -1648,8 +1661,7 @@ impl Dashboard {
             let target = match self.advanced.page {
                 Page::Displays => self.advanced.nav[0],
                 Page::Monitors => self.advanced.nav[1],
-                Page::Audio => self.advanced.nav[2],
-                Page::Devices => self.advanced.nav[3],
+                Page::Devices => self.advanced.nav[2],
             };
             let target = if unsafe { IsWindowEnabled(target) } != 0 {
                 target
@@ -1708,6 +1720,9 @@ impl Dashboard {
         reset_combo(self.advanced.ddc_input, &[], None);
         reset_combo(self.advanced.ddc_color, &[], None);
         self.map_fresh = false;
+        self.advanced.topology_invalidated = false;
+        self.advanced.topology_loading = true;
+        set_text(self.advanced.topology_note, "Reading display connections…");
         self.map_error = None;
         self.display_dirty = false;
         unsafe { KillTimer(self.hwnd, DISPLAY_REFRESH_TIMER) };
@@ -2113,7 +2128,8 @@ impl Dashboard {
                 EnableWindow(
                     control,
                     (self.layout_state == LayoutState::Previewing
-                        && (control != self.keep || self.map_fresh)) as i32,
+                        && (control != self.keep || self.preview_verified()))
+                        as i32,
                 );
             }
         }
@@ -2259,10 +2275,6 @@ impl Dashboard {
         if self.layout_state != LayoutState::Idle {
             return;
         }
-        if handle == self.advanced.audio_track {
-            self.audio_slider_changed();
-            return;
-        }
         if self.refreshing
             || self.display_dirty
             || self.advanced.preset_busy
@@ -2393,24 +2405,9 @@ impl Dashboard {
                     self.update_arrangement();
                 }
                 Event::LinkedBrightness(result) => self.linked_brightness_result(result),
-                Event::Audio(result) => self.audio_result(result),
-                Event::AudioFromRefresh(result) => {
-                    // An older global refresh cannot complete a distinct
-                    // dedicated Audio request already queued behind it.
-                    if !self.advanced.audio_loading {
-                        self.audio_result(result);
-                    }
-                }
                 Event::Peripherals { generation, result } => {
                     self.peripherals_result(generation, result)
                 }
-                Event::AudioVolume {
-                    id,
-                    percent,
-                    request,
-                    result,
-                } => self.audio_volume_result(id, percent, request, result),
-                Event::AudioMute { id, muted, result } => self.audio_mute_result(id, muted, result),
                 Event::Ddc { id, result } => self.ddc_result(id, result),
                 Event::DdcChanged {
                     id,
@@ -2423,24 +2420,23 @@ impl Dashboard {
                     self.set_status(&result.unwrap_or_else(|e| e));
                     self.update_advanced_controls();
                 }
-                Event::LayoutPending { deadline } => {
-                    self.switch_page(Page::Displays);
-
-                    self.layout_state = LayoutState::Previewing;
-                    self.map_fresh = false;
-                    self.preview_started = Some(deadline);
-                    unsafe {
-                        SetTimer(self.hwnd, PREVIEW_TIMER, 250, None);
-                    }
-                    self.update_arrangement();
-                    self.update_preview_countdown();
-                    self.reflow();
-                    if unsafe { IsWindowVisible(self.hwnd) != 0 && IsIconic(self.hwnd) == 0 } {
-                        unsafe { SetFocus(self.revert) };
-                        self.reveal_focus(self.revert);
+                Event::Topology(result) => {
+                    if self.advanced.topology_invalidated {
+                        self.advanced.topology_loading = false;
                     } else {
-                        self.revert_hidden_preview();
+                        self.topology_result(result);
                     }
+                }
+                Event::TopologyPending { deadline, result } => {
+                    self.topology_preview_active = true;
+                    self.topology_preview_verified = result.is_ok();
+                    self.topology_result(result);
+                    self.enter_preview(deadline);
+                }
+                Event::LayoutPending { deadline } => {
+                    self.topology_preview_active = false;
+                    self.topology_preview_verified = false;
+                    self.enter_preview(deadline);
                 }
                 Event::LayoutFinished(result) => {
                     let restore_focus =
@@ -2449,6 +2445,19 @@ impl Dashboard {
                         KillTimer(self.hwnd, PREVIEW_TIMER);
                     }
                     self.preview_started = None;
+                    let topology_trial = self.topology_preview_active;
+                    if topology_trial {
+                        self.reanchor_topology_widget();
+                    }
+                    self.topology_preview_active = false;
+                    self.topology_preview_verified = false;
+                    self.advanced.topology = None;
+                    self.advanced.topology_invalidated = false;
+                    self.advanced.topology_loading = false;
+                    set_text(
+                        self.advanced.topology_note,
+                        "Refresh to read current display connections.",
+                    );
                     self.layout_state = LayoutState::Idle;
                     self.map_fresh = false;
                     self.map.reset();
@@ -2466,7 +2475,11 @@ impl Dashboard {
                     self.reflow();
                     if restore_focus {
                         unsafe {
-                            SetFocus(self.map.hwnd);
+                            SetFocus(if topology_trial {
+                                self.advanced.nav[0]
+                            } else {
+                                self.map.hwnd
+                            });
                         }
                     }
                     self.schedule_display_refresh();
@@ -2477,6 +2490,7 @@ impl Dashboard {
                     // never make its stale controls editable. A persistent
                     // failure must not cause an automatic refresh loop.
                     self.refreshing = false;
+                    self.advanced.topology_loading = false;
                     self.display_dirty = true;
                     self.map_fresh = false;
                     self.suppress_auto_refresh = true;
@@ -2524,6 +2538,10 @@ impl Dashboard {
         let notification = (wparam >> 16) as u16;
         if id == TRAY_BATTERY_TOGGLE as u16 && notification == BN_CLICKED as u16 {
             self.toggle_peripheral_tray();
+            return;
+        }
+        if id == TRAY_STARTUP_TOGGLE as u16 && notification == BN_CLICKED as u16 {
+            self.toggle_startup();
             return;
         }
         if self.advanced_command(id, notification) {
@@ -2595,7 +2613,7 @@ impl Dashboard {
             }
             KEEP | REVERT
                 if self.layout_state == LayoutState::Previewing
-                    && (id == REVERT || self.map_fresh) =>
+                    && (id == REVERT || self.preview_verified()) =>
             {
                 self.worker.submit(if id == KEEP {
                     Command::KeepLayout
@@ -2651,7 +2669,7 @@ impl Dashboard {
             if let Some(deadline) = self.preview_started {
                 let duration = deadline.saturating_duration_since(Instant::now());
                 let remaining = duration.as_secs() + u64::from(duration.subsec_nanos() > 0);
-                if self.map_fresh {
+                if self.preview_verified() {
                     self.set_status(&format!(
                         "Keep this display setup? Reverts in {remaining} seconds."
                     ));
@@ -2815,12 +2833,12 @@ impl Dashboard {
             .unwrap_or(0);
         let tab_cols = if sidebar {
             1
-        } else if nav_inside_w >= 4 * tab_min + 3 * tab_gap {
-            4
+        } else if nav_inside_w >= 3 * tab_min + 2 * tab_gap {
+            3
         } else {
             2
         };
-        let tab_rows = 4 / tab_cols;
+        let tab_rows = (3 + tab_cols - 1) / tab_cols;
         let natural_nav_height = tab_rows * tab_h + (tab_rows - 1) * tab_gap + 2 * nav_pad;
         let footer = 2 * self.chrome_px(dt::META.line) + self.px(dt::RELATED);
         let header = if sidebar {
@@ -2869,7 +2887,6 @@ impl Dashboard {
             nav_width,
             nav_height,
         );
-        let tabs_w = (nav_inside_w - (tab_cols - 1) * tab_gap).max(0);
         for (i, h) in self.advanced.nav.into_iter().enumerate() {
             unsafe {
                 if sidebar {
@@ -2883,8 +2900,10 @@ impl Dashboard {
             }
             let col = i as i32 % tab_cols;
             let row = i as i32 / tab_cols;
-            let left = tabs_w * col / tab_cols;
-            let right = tabs_w * (col + 1) / tab_cols;
+            let row_cols = (3 - row * tab_cols).min(tab_cols);
+            let row_w = nav_inside_w - (row_cols - 1) * tab_gap;
+            let left = row_w * col / row_cols;
+            let right = row_w * (col + 1) / row_cols;
             layout.place(
                 h,
                 nav_x + nav_pad + left + tab_gap * col,
@@ -2983,11 +3002,7 @@ impl Dashboard {
         let shell = Grid::content_width(
             viewport_width,
             self.px(dt::PANEL_INSET),
-            self.px(if self.advanced.page == Page::Audio {
-                720
-            } else {
-                dt::CONTENT_MAX
-            }),
+            self.px(dt::CONTENT_MAX),
         );
         let width = shell.width;
         let x = shell.x;
@@ -3000,6 +3015,7 @@ impl Dashboard {
         match self.advanced.page {
             Page::Displays => {
                 y = self.layout_map(&mut layout, x, y, width, inside, w, viewport_height);
+                y = self.layout_topology(&mut layout, x, y, width, inside, w);
                 y = self.layout_display_extras(&mut layout, x, y, width, inside, w);
             }
             Page::Monitors => {
@@ -3028,9 +3044,6 @@ impl Dashboard {
                     (self.advanced.preset_frame, Self::layout_presets_body),
                     (self.advanced.ddc_frame, Self::layout_ddc_body),
                 );
-            }
-            Page::Audio => {
-                y = self.layout_audio(&mut layout, x, y, width, inside, w);
             }
             Page::Devices => {
                 y = self.layout_peripherals(&mut layout, x, y, width, inside, w);
@@ -3498,7 +3511,6 @@ impl Dashboard {
     fn page_visibility(&self) {
         let displays = self.advanced.page == Page::Displays;
         let monitors = self.advanced.page == Page::Monitors;
-        let audio = self.advanced.page == Page::Audio;
         let devices = self.advanced.page == Page::Devices;
         let confirm = matches!(
             self.layout_state,
@@ -3541,14 +3553,17 @@ impl Dashboard {
                 }
             }
         }
+        let duplicating = combo_index(self.advanced.topology_mode) == Some(1);
         for h in self.advanced.displays() {
-            show_control(h, displays);
+            let conditional = [
+                self.advanced.topology_source_label,
+                self.advanced.topology_source,
+            ]
+            .contains(&h);
+            show_control(h, displays && (!conditional || duplicating));
         }
         for h in self.advanced.monitors() {
             show_control(h, monitors);
-        }
-        for h in self.advanced.audio() {
-            show_control(h, audio);
         }
         for h in self.devices.handles() {
             show_control(h, devices);
@@ -3556,13 +3571,9 @@ impl Dashboard {
     }
 
     fn update_navigation(&self) {
-        for (i, title) in ["Displays", "Monitors", "Audio", "Devices"]
-            .into_iter()
-            .enumerate()
-        {
+        for (i, title) in ["Displays", "Monitors", "Devices"].into_iter().enumerate() {
             let h = self.advanced.nav[i];
-            let selected = [Page::Displays, Page::Monitors, Page::Audio, Page::Devices][i]
-                == self.advanced.page;
+            let selected = [Page::Displays, Page::Monitors, Page::Devices][i] == self.advanced.page;
             unsafe {
                 let prior = !GetPropW(h, w!("KaijuCurrentTab")).is_null();
                 if selected {
@@ -3613,15 +3624,13 @@ impl Dashboard {
                 let tab = match page {
                     Page::Displays => 0,
                     Page::Monitors => 1,
-                    Page::Audio => 2,
-                    Page::Devices => 3,
+                    Page::Devices => 2,
                 };
                 unsafe {
                     SetFocus(self.advanced.nav[tab]);
                 }
             }
         }
-        self.sync_audio_polling();
         self.sync_peripheral_polling();
         if page == Page::Devices {
             self.update_peripheral_text();
@@ -3634,41 +3643,6 @@ impl Dashboard {
             }
         }
         self.update_advanced_controls();
-    }
-
-    fn audio_interest(&self) -> bool {
-        self.advanced.page == Page::Audio
-            && unsafe { IsWindowVisible(self.hwnd) != 0 && IsIconic(self.hwnd) == 0 }
-    }
-
-    fn request_audio_if_idle(&mut self) {
-        let a = &self.advanced;
-        if self.audio_interest()
-            && self.layout_state == LayoutState::Idle
-            && !a.audio_loading
-            && a.audio_pending.is_none()
-            && a.mute_pending.is_none()
-            && unsafe { GetCapture() } != a.audio_track
-        {
-            self.advanced.audio_loading = true;
-            self.show_audio_context_note();
-            self.update_advanced_controls();
-            self.worker.submit(Command::ReadAudio);
-        }
-    }
-
-    fn sync_audio_polling(&mut self) {
-        if self.audio_interest() {
-            if !self.audio_polling {
-                self.audio_polling = unsafe { SetTimer(self.hwnd, AUDIO_TIMER, 3000, None) } != 0;
-                self.request_audio_if_idle();
-            }
-        } else if self.audio_polling {
-            unsafe {
-                KillTimer(self.hwnd, AUDIO_TIMER);
-            }
-            self.audio_polling = false;
-        }
     }
 
     fn update_advanced_monitors(&mut self, monitors: &[Monitor]) {
@@ -3765,7 +3739,389 @@ impl Dashboard {
             }
         }
     }
+    fn preview_verified(&self) -> bool {
+        if self.topology_preview_active {
+            self.topology_preview_verified
+        } else {
+            self.map_fresh
+        }
+    }
+
+    fn enter_preview(&mut self, deadline: Instant) {
+        self.switch_page(Page::Displays);
+        self.layout_state = LayoutState::Previewing;
+        self.map_fresh = false;
+        self.preview_started = Some(deadline);
+        unsafe {
+            SetTimer(self.hwnd, PREVIEW_TIMER, 250, None);
+        }
+        if self.topology_preview_active {
+            self.reanchor_topology_widget();
+        }
+        self.update_arrangement();
+        self.update_preview_countdown();
+        self.reflow();
+        if unsafe { IsWindowVisible(self.hwnd) != 0 && IsIconic(self.hwnd) == 0 } {
+            unsafe {
+                SetFocus(self.revert);
+            }
+            self.reveal_focus(self.revert);
+        } else {
+            self.revert_hidden_preview();
+        }
+    }
+
+    fn reanchor_topology_widget(&mut self) {
+        if let Some(widget) = self.taskbar_widget.as_mut() {
+            widget.taskbar_created();
+        }
+        self.sync_widget_timer();
+    }
+
+    fn selected_topology_device(&self) -> Option<&TopologyDevice> {
+        self.advanced
+            .topology
+            .as_ref()?
+            .devices
+            .get(combo_index(self.advanced.topology_display)?)
+    }
+
+    fn topology_sources(&self) -> Vec<&TopologyDevice> {
+        let Some(selected) = self.selected_topology_device() else {
+            return Vec::new();
+        };
+        self.advanced
+            .topology
+            .as_ref()
+            .unwrap()
+            .devices
+            .iter()
+            .filter(|device| {
+                device.id != selected.id
+                    && device
+                        .active_source
+                        .is_some_and(|source| selected.possible_sources.contains(&source))
+            })
+            .collect()
+    }
+
+    fn topology_device_caption(
+        &self,
+        device: &TopologyDevice,
+        inventory: &TopologyInventory,
+    ) -> String {
+        let index = inventory
+            .devices
+            .iter()
+            .position(|d| d.id == device.id)
+            .unwrap_or(0)
+            + 1;
+        let state = match device.active_source {
+            None => "Paused",
+            Some(source)
+                if inventory
+                    .devices
+                    .iter()
+                    .any(|d| d.id != device.id && d.active_source == Some(source)) =>
+            {
+                "Duplicated"
+            }
+            Some(source)
+                if inventory
+                    .devices
+                    .iter()
+                    .any(|d| d.active_source.is_some_and(|other| other != source)) =>
+            {
+                "Extended"
+            }
+            Some(_) => "Active",
+        };
+        // Always visibly distinguish identical monitor models, using the
+        // inventory list ordinal rather than claiming a Windows screen number.
+        format!("{index}. {} · {state}", device.name)
+    }
+
+    fn rebuild_topology_sources(&self) {
+        let sources = self.topology_sources();
+        let a = &self.advanced;
+
+        let captions: Vec<_> = sources
+            .iter()
+            .map(|device| self.topology_device_caption(device, a.topology.as_ref().unwrap()))
+            .collect();
+        reset_combo(a.topology_source, &captions, None);
+    }
+
+    fn selected_topology_action(&self) -> Option<TopologyAction> {
+        let target = self.selected_topology_device()?.id.clone();
+        match combo_index(self.advanced.topology_mode)? {
+            0 => Some(TopologyAction::Extend { target }),
+            1 => Some(TopologyAction::Duplicate {
+                target,
+                from: self
+                    .topology_sources()
+                    .get(combo_index(self.advanced.topology_source)?)?
+                    .id
+                    .clone(),
+            }),
+            2 => Some(TopologyAction::Pause { target }),
+            _ => None,
+        }
+    }
+
+    fn invalidate_topology(&mut self) {
+        self.advanced.topology_invalidated = true;
+        set_text(
+            self.advanced.topology_note,
+            "Display connections changed. Refresh to continue.",
+        );
+    }
+
+    fn topology_ready(&self) -> bool {
+        self.layout_state == LayoutState::Idle
+            && !self.refreshing
+            && !self.advanced.topology_invalidated
+            && !self.map.dirty()
+            && !self.map.dragging()
+            && !self.advanced.ddc_busy
+            && !self.advanced.preset_busy
+            && !self.advanced.profiles_busy
+            && !self.advanced.modes_loading
+            && !self.advanced.topology_loading
+            && self.advanced.topology.is_some()
+    }
+
+    fn topology_can_change(&self, action: &TopologyAction) -> bool {
+        let Some(inventory) = &self.advanced.topology else {
+            return false;
+        };
+        let Ok(plan) = topology_plan::plan(inventory, action) else {
+            return false;
+        };
+        let mut current: Vec<_> = inventory
+            .devices
+            .iter()
+            .filter_map(|device| {
+                device
+                    .active_source
+                    .map(|source| (device.id.clone(), source))
+            })
+            .collect();
+        current.sort_by(|a, b| a.0.cmp(&b.0));
+        current != plan.active
+    }
+
+    fn update_topology_controls(&self) {
+        let a = &self.advanced;
+        let ready = self.topology_ready();
+        let selected = self.selected_topology_device().is_some();
+        enable(
+            a.topology_display,
+            ready && a.topology.as_ref().is_some_and(|i| !i.devices.is_empty()),
+        );
+        enable(a.topology_mode, ready && selected);
+        enable(
+            a.topology_source,
+            ready
+                && selected
+                && combo_index(a.topology_mode) == Some(1)
+                && !self.topology_sources().is_empty(),
+        );
+        enable(
+            a.topology_preview,
+            ready
+                && self
+                    .selected_topology_action()
+                    .is_some_and(|action| self.topology_can_change(&action)),
+        );
+        for (button, action) in [
+            (a.topology_pc_only, TopologyAction::PcOnly),
+            (a.topology_external_only, TopologyAction::ExternalOnly),
+            (a.topology_extend_all, TopologyAction::ExtendAll),
+        ] {
+            enable(button, ready && self.topology_can_change(&action));
+        }
+    }
+
+    fn update_topology_note(&self) {
+        let a = &self.advanced;
+        if a.topology_invalidated || a.topology_loading {
+            return;
+        }
+        let Some(inventory) = &a.topology else { return };
+        let Some(selected) = self.selected_topology_device() else {
+            set_text(
+                a.topology_note,
+                "Choose a connected display. Changes use a timed preview.",
+            );
+            return;
+        };
+        let state = match selected.active_source {
+            None => "Currently paused.".to_owned(),
+            Some(source) => {
+                let peers: Vec<_> = inventory
+                    .devices
+                    .iter()
+                    .filter(|d| d.id != selected.id && d.active_source == Some(source))
+                    .map(|d| d.name.as_str())
+                    .collect();
+                if !peers.is_empty() {
+                    // A clone group shares a source; do not imply a
+                    // directional relationship that Windows did not report.
+                    format!("Duplicated with {}.", peers.join(", "))
+                } else if inventory
+                    .devices
+                    .iter()
+                    .any(|d| d.active_source.is_some_and(|other| other != source))
+                {
+                    "Currently extended.".to_owned()
+                } else {
+                    "Currently the only active desktop.".to_owned()
+                }
+            }
+        };
+        let detail = if combo_index(a.topology_mode) == Some(1)
+            && self.topology_sources().is_empty()
+        {
+            "No compatible active display to duplicate.".to_owned()
+        } else if let Some(action) = self.selected_topology_action() {
+            match topology_plan::plan(inventory, &action) {
+                Err(error) => error,
+                Ok(_) if !self.topology_can_change(&action) => {
+                    "This connection mode is already active.".to_owned()
+                }
+                Ok(_) => {
+                    "Preview to test this change. Keep it or it automatically reverts.".to_owned()
+                }
+            }
+        } else if combo_index(a.topology_mode) == Some(1) {
+            "Choose an active display to duplicate from.".to_owned()
+        } else {
+            "Choose Extend, Duplicate, or Pause. PC screen only uses built-in displays; Second screen only uses external displays. Hardware compatibility varies.".to_owned()
+        };
+        set_text(a.topology_note, &format!("{state} {detail}"));
+    }
+
+    fn topology_result(&mut self, result: Result<TopologyInventory, String>) {
+        self.advanced.topology_loading = false;
+        // Preserve the selected physical display across successful updates,
+        // never an index after reordering or removal.
+        let prior = self.selected_topology_device().map(|d| d.id.clone());
+        self.advanced.topology = match result {
+            Ok(inventory) => Some(inventory),
+            Err(error) => {
+                set_text(
+                    self.advanced.topology_note,
+                    "Display connections unavailable. Refresh to try again.",
+                );
+                if self.layout_state == LayoutState::Idle {
+                    self.set_status(&error);
+                }
+                None
+            }
+        };
+        let a = &self.advanced;
+        let (captions, index) = if let Some(inventory) = &a.topology {
+            let names: Vec<_> = inventory
+                .devices
+                .iter()
+                .map(|d| self.topology_device_caption(d, inventory))
+                .collect();
+            let index = prior
+                .and_then(|id| inventory.devices.iter().position(|d| d.id == id))
+                .or_else(|| (!names.is_empty()).then_some(0));
+            (names, index)
+        } else {
+            (Vec::new(), None)
+        };
+        reset_combo(a.topology_display, &captions, index);
+        // A hardware refresh is not permission to replay an old action.
+        unsafe {
+            SendMessageW(a.topology_mode, CB_SETCURSEL, usize::MAX, 0);
+        }
+        self.rebuild_topology_sources();
+        self.update_topology_note();
+        self.update_topology_controls();
+        if self.advanced.page == Page::Displays {
+            self.reflow();
+        }
+    }
+
+    fn layout_topology(
+        &self,
+        l: &mut PositionBatch,
+        x: i32,
+        top: i32,
+        width: i32,
+        inside: i32,
+        w: i32,
+    ) -> i32 {
+        let a = &self.advanced;
+        let row = self.v(dt::CONTROL_MIN);
+        let gap = self.grid_gutter(w);
+        let mut y = top + self.panel_header_height(a.topology_frame, w);
+        // Use measured two-column fields when they fit; reading/tab order
+        // is identical when stacked at high text scale.
+        let fields = [
+            (a.topology_display_label, a.topology_display),
+            (a.topology_mode_label, a.topology_mode),
+        ];
+        if let Some([left, right]) = Grid::new(w, gap).two_up(self.v(240)) {
+            let mut bottom = y;
+            for ((caption, field), column) in fields.into_iter().zip([left, right]) {
+                let next = self.field_label(l, caption, inside + column.x, y, column.width);
+                l.place(field, inside + column.x, next, column.width, self.v(240));
+                bottom = bottom.max(next + row);
+            }
+            y = bottom + self.px(dt::ROW_GAP);
+        } else {
+            for (caption, field) in fields {
+                y = self.field_label(l, caption, inside, y, w);
+                l.place(field, inside, y, w, self.v(240));
+                y += row + self.px(dt::ROW_GAP);
+            }
+        }
+        if combo_index(a.topology_mode) == Some(1) {
+            y = self.field_label(l, a.topology_source_label, inside, y, w);
+            y = self.field_row(l, a.topology_source, a.topology_preview, inside, y, w, true);
+        } else {
+            l.place(
+                a.topology_preview,
+                inside,
+                y,
+                self.button_width(a.topology_preview, self.v(144)).min(w),
+                row,
+            );
+            y += row + self.px(dt::ROW_GAP);
+        }
+        let note = self.note_height(a.topology_note, 3 * dt::META.line, w);
+        l.place(a.topology_note, inside, y, w, note);
+        y += note + self.px(dt::ROW_GAP);
+        let buttons = [
+            a.topology_pc_only,
+            a.topology_external_only,
+            a.topology_extend_all,
+        ];
+        let widths = buttons.map(|h| self.button_width(h, self.v(128)));
+        if widths.iter().sum::<i32>() + 2 * gap <= w {
+            let mut offset = 0;
+            for (button, width) in buttons.into_iter().zip(widths) {
+                l.place(button, inside + offset, y, width, row);
+                offset += width + gap;
+            }
+            y += row + self.px(dt::RELATED);
+        } else {
+            for button in buttons {
+                l.place(button, inside, y, w, row);
+                y += row + self.px(dt::RELATED);
+            }
+        }
+        l.place(a.topology_frame, x, top, width, y - top);
+        y + self.px(dt::SECTION_GAP)
+    }
+
     fn update_advanced_controls(&self) {
+        self.update_topology_controls();
         enable(self.map_primary, self.map_primary_target().is_some());
         enable(
             self.devices.refresh,
@@ -3893,19 +4249,6 @@ impl Dashboard {
                         .and_then(|i| d.color.choices.get(i))
                         .is_some_and(|c| Some(c.value) != d.color.current)
                 }),
-        );
-        let endpoint = combo_index(a.audio_device).and_then(|i| a.endpoints.get(i));
-        enable(
-            a.audio_device,
-            idle && !a.endpoints.is_empty()
-                && a.audio_pending.is_none()
-                && a.mute_pending.is_none(),
-        );
-        enable(a.audio_read, idle && !a.audio_loading);
-        enable(a.audio_track, idle && endpoint.is_some());
-        enable(
-            a.audio_mute,
-            idle && endpoint.is_some() && a.mute_pending.is_none(),
         );
     }
 
@@ -4118,85 +4461,6 @@ impl Dashboard {
         y += note_h + self.px(dt::RELATED);
         y
     }
-    fn layout_audio(
-        &self,
-        l: &mut PositionBatch,
-        x: i32,
-        top: i32,
-        width: i32,
-        inside: i32,
-        w: i32,
-    ) -> i32 {
-        let a = &self.advanced;
-        let row = self.v(dt::CONTROL_MIN);
-        let gap = self.grid_gutter(w);
-        let mut y = top + self.panel_header_height(a.audio_frame, w);
-        y = self.field_label(l, a.audio_device_label, inside, y, w);
-        y = self.field_row(l, a.audio_device, a.audio_read, inside, y, w, true);
-        let slider_row = self.v(dt::SLIDER_COMFORT);
-        let line = self.v(dt::BODY.line);
-        let value_w = self.slider_value_width(a.audio_value).min(w.max(0));
-        let value_gap = self.px(dt::RELATED);
-        // Volume and its exact level are a single control group. Put the
-        // value next to the native track; Mute is a separate action.
-        y = self.field_label(l, a.audio_label, inside, y, w);
-        let mute_w = self.button_width(a.audio_mute, self.v(112));
-        let grid = Grid::new(w, gap);
-        match grid.split_field(self.v(128) + value_w + value_gap, mute_w) {
-            FieldRow::Inline { field, action } => {
-                let track_w = (field.width - value_w - value_gap).max(0);
-                l.place(a.audio_track, inside + field.x, y, track_w, slider_row);
-                l.place(
-                    a.audio_value,
-                    inside + field.x + track_w + value_gap,
-                    y + (slider_row - line) / 2,
-                    value_w,
-                    line,
-                );
-                l.place(
-                    a.audio_mute,
-                    inside + action.x,
-                    y + (slider_row - row) / 2,
-                    action.width,
-                    row,
-                );
-                y += slider_row + self.px(dt::ROW_GAP);
-            }
-            FieldRow::Stacked { field, action } => {
-                if field.width >= self.px(112) + value_w + value_gap {
-                    let track_w = (field.width - value_w - value_gap).max(0);
-                    l.place(a.audio_track, inside + field.x, y, track_w, slider_row);
-                    l.place(
-                        a.audio_value,
-                        inside + field.x + track_w + value_gap,
-                        y + (slider_row - line) / 2,
-                        value_w,
-                        line,
-                    );
-                    y += slider_row + self.px(dt::RELATED);
-                } else {
-                    l.place(
-                        a.audio_value,
-                        inside + field.x + field.width - value_w,
-                        y,
-                        value_w,
-                        line,
-                    );
-                    y += line + self.px(dt::MICRO);
-                    l.place(a.audio_track, inside + field.x, y, field.width, slider_row);
-                    y += slider_row + self.px(dt::RELATED);
-                }
-                l.place(a.audio_mute, inside + action.x, y, action.width, row);
-                y += row + self.px(dt::ROW_GAP);
-            }
-        }
-        let note_h = self.note_height(a.audio_note, 3 * dt::META.line, w);
-        l.place(a.audio_note, inside, y, w, note_h);
-        y += note_h + self.px(dt::RELATED);
-        l.place(a.audio_frame, x, top, width, y - top);
-        y + self.px(dt::SECTION_GAP)
-    }
-
     fn device_card_body(
         &self,
         l: &mut PositionBatch,
@@ -4879,7 +5143,7 @@ impl Dashboard {
                 .filter(|&target| unsafe {
                     IsWindowVisible(target) != 0 && IsWindowEnabled(target) != 0
                 });
-            let target = matching.unwrap_or(self.advanced.nav[3]);
+            let target = matching.unwrap_or(self.advanced.nav[2]);
             unsafe {
                 if IsWindowVisible(target) != 0 && IsWindowEnabled(target) != 0 {
                     // Restoring the already focused action is not a new Tab
@@ -4906,6 +5170,48 @@ impl Dashboard {
             self.widget_reading_fresh = fresh;
         }
         self.update_widget_status();
+    }
+
+    fn startup_state(&self) -> Result<crate::startup::StartupState, String> {
+        #[cfg(test)]
+        {
+            Ok(self.mock_startup_state)
+        }
+        #[cfg(not(test))]
+        {
+            crate::startup::state()
+        }
+    }
+
+    fn toggle_startup(&mut self) {
+        use crate::startup::StartupState;
+        let result = self.startup_state().and_then(|previous| {
+            let enabled = !previous.enabled();
+            #[cfg(test)]
+            {
+                self.mock_startup_state = if enabled {
+                    StartupState::Current
+                } else {
+                    StartupState::Off
+                };
+                Ok(self.mock_startup_state)
+            }
+            #[cfg(not(test))]
+            {
+                crate::startup::set_enabled(enabled)
+            }
+        });
+        match result {
+            Ok(StartupState::Current) => self.set_status("Launch at startup: on."),
+            Ok(StartupState::Off) => self.set_status("Launch at startup: off."),
+            Ok(StartupState::OtherCopy) => self.set_status("Startup uses another copy."),
+            Err(error) => {
+                // The tray menu may be used while the main window is
+                // hidden; surface failures instead of silently dropping them.
+                self.show();
+                self.set_status(&error);
+            }
+        }
     }
 
     fn toggle_peripheral_tray(&mut self) {
@@ -5335,6 +5641,7 @@ impl Dashboard {
                         self.update_monitors_scoped(monitors, |device, _| device == id);
                     } else {
                         self.display_dirty = true;
+                        self.invalidate_topology();
                         self.map_fresh = false;
                         note.push_str(" Display configuration changed; refreshing.");
                     }
@@ -5345,6 +5652,7 @@ impl Dashboard {
                     // could no longer be identified / queried. A normal
                     // deferred refresh will reconcile the topology.
                     self.display_dirty = true;
+                    self.invalidate_topology();
                     self.map_fresh = false;
                     note.push_str(&format!(" Monitor values could not be refreshed: {error}"));
                 }
@@ -5353,6 +5661,7 @@ impl Dashboard {
         if control == DdcControl::InputSource {
             self.suppress_auto_refresh = true;
             self.display_dirty = true;
+            self.invalidate_topology();
             self.map_fresh = false;
             self.advanced.modes = None;
             unsafe {
@@ -5372,245 +5681,6 @@ impl Dashboard {
         self.schedule_display_refresh();
     }
 
-    fn audio_result(&mut self, result: Result<Vec<AudioEndpoint>, String>) {
-        self.advanced.audio_loading = false;
-        match result {
-            Ok(endpoints) => {
-                let old_id = combo_index(self.advanced.audio_device)
-                    .and_then(|i| self.advanced.endpoints.get(i))
-                    .map(|a| a.id.clone());
-                let had_endpoints = !self.advanced.endpoints.is_empty();
-                let old: Vec<_> = self
-                    .advanced
-                    .endpoints
-                    .iter()
-                    .map(|a| (&a.id, &a.name, a.is_default))
-                    .collect();
-                let new: Vec<_> = endpoints
-                    .iter()
-                    .map(|a| (&a.id, &a.name, a.is_default))
-                    .collect();
-                let disconnected = old_id
-                    .as_ref()
-                    .is_some_and(|id| !endpoints.iter().any(|e| &e.id == id));
-                if disconnected {
-                    self.advanced.audio_needs_selection = true;
-                }
-                if old != new {
-                    let names: Vec<_> = endpoints
-                        .iter()
-                        .map(|a| {
-                            let duplicate =
-                                endpoints.iter().filter(|e| e.name == a.name).count() > 1;
-                            let ordinal = if duplicate {
-                                format!(
-                                    " · device {}",
-                                    1 + endpoints
-                                        .iter()
-                                        .filter(|e| e.name == a.name && e.id < a.id)
-                                        .count()
-                                )
-                            } else {
-                                String::new()
-                            };
-                            format!(
-                                "{}{}{}",
-                                a.name,
-                                ordinal,
-                                if a.is_default {
-                                    " · Windows default"
-                                } else {
-                                    ""
-                                }
-                            )
-                        })
-                        .collect();
-                    let index = old_id
-                        .as_ref()
-                        .and_then(|id| endpoints.iter().position(|e| &e.id == id))
-                        .or_else(|| {
-                            if had_endpoints || self.advanced.audio_needs_selection {
-                                None
-                            } else {
-                                endpoints
-                                    .iter()
-                                    .position(|e| e.is_default)
-                                    .or_else(|| (!endpoints.is_empty()).then_some(0))
-                            }
-                        });
-                    if disconnected {
-                        unsafe {
-                            SendMessageW(self.advanced.audio_track, WM_CANCELMODE, 0, 0);
-                        }
-                    }
-                    reset_combo(self.advanced.audio_device, &names, index);
-                }
-                let list_changed = old != new;
-                self.advanced.endpoints = endpoints;
-                if list_changed {
-                    self.annotate_audio_device();
-                }
-                self.show_audio_context_note();
-                self.show_audio_state();
-            }
-            Err(e) => {
-                if !self.advanced.endpoints.is_empty() {
-                    self.advanced.audio_needs_selection = true;
-                }
-                self.advanced.endpoints.clear();
-                unsafe {
-                    SendMessageW(self.advanced.audio_track, WM_CANCELMODE, 0, 0);
-                }
-                reset_combo(self.advanced.audio_device, &[], None);
-                self.annotate_audio_device();
-                set_text(self.advanced.audio_note, &e);
-                self.show_audio_state();
-            }
-        }
-        self.update_advanced_controls();
-    }
-    fn show_audio_context_note(&self) {
-        let a = &self.advanced;
-        let selected = combo_index(a.audio_device).and_then(|i| a.endpoints.get(i));
-        let note = if a.audio_loading {
-            if a.endpoints.is_empty() {
-                "Checking playback devices…"
-            } else {
-                "Checking playback devices. Previous readings shown."
-            }
-        } else if a.endpoints.is_empty() {
-            "No sound outputs found. Connect a device, then refresh."
-        } else if selected.is_none() {
-            "Output disconnected. Choose another device before adjusting volume."
-        } else if a.audio_pending.is_some() || a.mute_pending.is_some() {
-            "Applying audio changes…"
-        } else {
-            "Windows volume is separate from monitor speaker level. Default output is unchanged."
-        };
-        set_text(a.audio_note, note);
-    }
-    fn annotate_audio_device(&self) {
-        let name = combo_index(self.advanced.audio_device)
-            .and_then(|i| self.advanced.endpoints.get(i))
-            .map(|e| format!("Windows volume, {}", e.name))
-            .unwrap_or_else(|| "Windows volume, no output selected".into());
-        self.annotate(self.advanced.audio_track, &name);
-    }
-    fn show_audio_state(&self) {
-        let a = &self.advanced;
-        if let Some(endpoint) = combo_index(a.audio_device).and_then(|i| a.endpoints.get(i)) {
-            let percent = a
-                .audio_pending
-                .as_ref()
-                .filter(|(id, _, _)| id == &endpoint.id)
-                .map(|(_, _, v)| *v)
-                .unwrap_or(endpoint.volume);
-            unsafe {
-                if SendMessageW(a.audio_track, TBM_GETPOS, 0, 0) != percent as isize {
-                    SendMessageW(a.audio_track, TBM_SETPOS, 1, percent as isize);
-                }
-            }
-            set_text(a.audio_value, &format!("{percent}%"));
-            let muted = a
-                .mute_pending
-                .as_ref()
-                .filter(|(id, _)| id == &endpoint.id)
-                .map(|(_, v)| *v)
-                .unwrap_or(endpoint.muted);
-            set_text(a.audio_mute, if muted { "Unmute" } else { "Mute" });
-            set_text(
-                a.audio_label,
-                if muted { "Volume · Muted" } else { "Volume" },
-            );
-        } else {
-            set_text(a.audio_value, "—");
-            set_text(a.audio_mute, "Mute");
-            set_text(a.audio_label, "Volume");
-        }
-    }
-    fn audio_slider_changed(&mut self) {
-        let a = &mut self.advanced;
-        let Some(endpoint) = combo_index(a.audio_device).and_then(|i| a.endpoints.get(i)) else {
-            return;
-        };
-        let value = unsafe { SendMessageW(a.audio_track, TBM_GETPOS, 0, 0) } as u8;
-        if a.audio_pending
-            .as_ref()
-            .filter(|(id, _, _)| id == &endpoint.id)
-            .map(|(_, _, p)| *p)
-            .unwrap_or(endpoint.volume)
-            == value
-        {
-            return;
-        }
-        self.request_sequence = self.request_sequence.wrapping_add(1);
-        let request = self.request_sequence;
-        a.audio_pending = Some((endpoint.id.clone(), request, value));
-        set_text(a.audio_value, &format!("{value}%"));
-        self.worker.submit(Command::SetAudioVolume {
-            id: endpoint.id.clone(),
-            percent: value,
-            request,
-        });
-        self.show_audio_context_note();
-        self.update_advanced_controls();
-    }
-    fn audio_volume_result(
-        &mut self,
-        id: String,
-        percent: u8,
-        request: u64,
-        result: Result<u8, String>,
-    ) {
-        if let Ok(actual) = result {
-            if let Some(e) = self.advanced.endpoints.iter_mut().find(|e| e.id == id) {
-                e.volume = actual;
-            }
-        }
-        if self
-            .advanced
-            .audio_pending
-            .as_ref()
-            .is_some_and(|(i, r, p)| *i == id && *r == request && *p == percent)
-        {
-            self.advanced.audio_pending = None;
-            if let Err(e) = result {
-                set_text(self.advanced.audio_note, &e);
-            } else if read_control_caption(self.advanced.audio_note) == "Applying audio changes…"
-            {
-                // A successful confirmation clears this operation's pending
-                // state, but must not erase an independent write/scan error.
-                self.show_audio_context_note();
-            }
-            self.show_audio_state();
-        }
-        self.update_advanced_controls();
-    }
-    fn audio_mute_result(&mut self, id: String, muted: bool, result: Result<bool, String>) {
-        if let Ok(actual) = result {
-            if let Some(e) = self.advanced.endpoints.iter_mut().find(|e| e.id == id) {
-                e.muted = actual;
-            }
-        }
-        if self
-            .advanced
-            .mute_pending
-            .as_ref()
-            .is_some_and(|(i, p)| *i == id && *p == muted)
-        {
-            self.advanced.mute_pending = None;
-            if let Err(e) = result {
-                set_text(self.advanced.audio_note, &e);
-            } else if read_control_caption(self.advanced.audio_note) == "Applying audio changes…"
-            {
-                // A successful confirmation clears this operation's pending
-                // state, but must not erase an independent write/scan error.
-                self.show_audio_context_note();
-            }
-            self.show_audio_state();
-        }
-        self.update_advanced_controls();
-    }
     fn begin_preview(&mut self, command: Command) {
         self.switch_page(Page::Displays);
         self.layout_state = LayoutState::Applying;
@@ -5749,6 +5819,7 @@ impl Dashboard {
         };
         let note = if needs_refresh {
             self.display_dirty = true;
+            self.invalidate_topology();
             self.map_fresh = false;
             self.suppress_auto_refresh = true;
             self.advanced.modes = None;
@@ -5818,6 +5889,15 @@ impl Dashboard {
     fn advanced_command(&mut self, id: u16, notification: u16) -> bool {
         if notification == CBN_SELCHANGE as u16 {
             match id {
+                TOPOLOGY_DISPLAY | TOPOLOGY_MODE => {
+                    self.rebuild_topology_sources();
+                    self.update_topology_note();
+                    self.reflow();
+                }
+                TOPOLOGY_SOURCE => {
+                    self.update_topology_note();
+                    self.reflow();
+                }
                 MODE_DISPLAY => {
                     self.advanced.modes = None;
                     reset_combo(self.advanced.mode_pick, &[], None);
@@ -5835,12 +5915,6 @@ impl Dashboard {
                         "Read supported input and color controls.",
                     );
                 }
-                AUDIO_DEVICE => {
-                    self.advanced.audio_needs_selection = false;
-                    self.show_audio_context_note();
-                    self.show_audio_state();
-                    self.annotate_audio_device();
-                }
                 HOTKEY_ACTION => self.show_hotkey_chord(),
                 MODE_PICK | DDC_INPUT | DDC_COLOR | PROFILE_CHOICE | PRESET_PICK => {}
                 _ => return false,
@@ -5848,7 +5922,9 @@ impl Dashboard {
             self.update_advanced_controls();
             return true;
         }
-        if !(TAB_DISPLAYS..=DEVICES_READ).contains(&id) {
+        if !(TAB_DISPLAYS..=DEVICES_READ).contains(&id)
+            && !(TOPOLOGY_DISPLAY..=TOPOLOGY_EXTEND_ALL).contains(&id)
+        {
             return false;
         }
         if notification != BN_CLICKED as u16 || self.layout_state != LayoutState::Idle {
@@ -5860,9 +5936,26 @@ impl Dashboard {
             && !self.advanced.ddc_busy;
         let layout_ok = stable && self.map_fresh && !self.map.dirty();
         match id {
+            TOPOLOGY_PREVIEW | TOPOLOGY_PC_ONLY | TOPOLOGY_EXTERNAL_ONLY | TOPOLOGY_EXTEND_ALL => {
+                let action = match id {
+                    TOPOLOGY_PREVIEW => self.selected_topology_action(),
+                    TOPOLOGY_PC_ONLY => Some(TopologyAction::PcOnly),
+                    TOPOLOGY_EXTERNAL_ONLY => Some(TopologyAction::ExternalOnly),
+                    _ => Some(TopologyAction::ExtendAll),
+                };
+                if let Some(action) = action
+                    && self.topology_ready()
+                    && self.topology_can_change(&action)
+                {
+                    let expected = self.advanced.topology.as_ref().unwrap().clone();
+                    self.topology_preview_active = true;
+                    self.topology_preview_verified = false;
+                    self.reanchor_topology_widget();
+                    self.begin_preview(Command::PreviewTopology { expected, action });
+                }
+            }
             TAB_DISPLAYS => self.switch_page(Page::Displays),
             TAB_MONITORS => self.switch_page(Page::Monitors),
-            TAB_AUDIO => self.switch_page(Page::Audio),
             TAB_DEVICES => self.switch_page(Page::Devices),
             DEVICES_READ => self.request_peripherals(),
             HOTKEY_SAVE
@@ -6110,25 +6203,6 @@ impl Dashboard {
                     }
                 }
             }
-            AUDIO_READ if !self.advanced.audio_loading => {
-                // Manual reads preserve the existing worker ordering: its
-                // queue drains any prior writes before reading current state.
-                self.advanced.audio_loading = true;
-                self.show_audio_context_note();
-                self.worker.submit(Command::ReadAudio);
-            }
-            AUDIO_MUTE if self.advanced.mute_pending.is_none() => {
-                if let Some(endpoint) = combo_index(self.advanced.audio_device)
-                    .and_then(|i| self.advanced.endpoints.get(i))
-                {
-                    let id = endpoint.id.clone();
-                    let muted = !endpoint.muted;
-                    self.advanced.mute_pending = Some((id.clone(), muted));
-                    self.worker.submit(Command::SetAudioMute { id, muted });
-                    self.show_audio_context_note();
-                    self.show_audio_state();
-                }
-            }
             _ => {}
         }
         self.update_advanced_controls();
@@ -6143,7 +6217,6 @@ impl Dashboard {
             self.advanced.nav[0],
             self.advanced.nav[1],
             self.advanced.nav[2],
-            self.advanced.nav[3],
             self.view,
             self.status_details,
         ];
@@ -6158,6 +6231,13 @@ impl Dashboard {
             self.first,
             self.second,
             self.swap,
+            self.advanced.topology_display,
+            self.advanced.topology_mode,
+            self.advanced.topology_source,
+            self.advanced.topology_preview,
+            self.advanced.topology_pc_only,
+            self.advanced.topology_external_only,
+            self.advanced.topology_extend_all,
             self.advanced.profile_name,
             self.advanced.profile_save,
             self.advanced.profile_choice,
@@ -6191,10 +6271,6 @@ impl Dashboard {
             self.advanced.ddc_input_set,
             self.advanced.ddc_color,
             self.advanced.ddc_color_set,
-            self.advanced.audio_device,
-            self.advanced.audio_read,
-            self.advanced.audio_track,
-            self.advanced.audio_mute,
             self.devices.refresh,
             self.devices.taskbar_toggle,
             self.devices.selection_auto,
@@ -6222,6 +6298,9 @@ impl Dashboard {
         for combo in [
             self.first,
             self.second,
+            self.advanced.topology_display,
+            self.advanced.topology_mode,
+            self.advanced.topology_source,
             self.advanced.profile_choice,
             self.advanced.hotkey_action,
             self.advanced.mode_display,
@@ -6230,7 +6309,6 @@ impl Dashboard {
             self.advanced.ddc_display,
             self.advanced.ddc_input,
             self.advanced.ddc_color,
-            self.advanced.audio_device,
         ] {
             unsafe {
                 if SendMessageW(combo, CB_GETDROPPEDSTATE, 0, 0) != 0 {
@@ -6275,7 +6353,6 @@ impl Dashboard {
             .displays()
             .into_iter()
             .chain(self.advanced.monitors())
-            .chain(self.advanced.audio())
             .chain(self.devices.handles())
         {
             show_control(h, false);
@@ -6717,8 +6794,9 @@ unsafe extern "system" fn window_proc(
                 if let Some(point) = dashboard.tray_event(wparam, lparam) {
                     let data = dashboard.tray_data();
                     let battery_enabled = dashboard.battery_tray_enabled();
+                    let startup = dashboard.startup_state().ok();
                     drop(dashboard);
-                    show_tray_menu(hwnd, point, data, battery_enabled);
+                    show_tray_menu(hwnd, point, data, battery_enabled, startup);
                 }
             }
             SHOW_DEVICES_FROM_WIDGET => {
@@ -6746,12 +6824,9 @@ unsafe extern "system" fn window_proc(
                 ShowWindow(hwnd, SW_HIDE);
                 dashboard.revert_hidden_preview();
                 dashboard.sync_peripheral_polling();
-                dashboard.sync_audio_polling();
             }
             WM_DESTROY => {
                 WindowAction::clear(hwnd);
-                KillTimer(hwnd, AUDIO_TIMER);
-                dashboard.audio_polling = false;
                 KillTimer(hwnd, WORKER_RETRY_TIMER);
                 KillTimer(hwnd, DEFERRED_PERIPHERAL_TIMER);
                 RemovePropW(hwnd, w!("KaijuDeferredPeripheralEvent"));
@@ -6780,11 +6855,9 @@ unsafe extern "system" fn window_proc(
                     dashboard.reflow();
                 }
                 dashboard.sync_peripheral_polling();
-                dashboard.sync_audio_polling();
             }
             WM_SHOWWINDOW => {
                 dashboard.sync_peripheral_polling();
-                dashboard.sync_audio_polling();
             }
             WM_POWERBROADCAST if wparam == PERIPHERAL_SUSPEND => {
                 dashboard.peripheral_suspend();
@@ -6795,6 +6868,13 @@ unsafe extern "system" fn window_proc(
                 // PBT_APMRESUMESUSPEND user-interaction event is not another
                 // device change and must not trigger a duplicate scan.
                 dashboard.peripheral_resume();
+                if dashboard.layout_state == LayoutState::Idle {
+                    dashboard.invalidate_topology();
+                    dashboard.display_dirty = true;
+                    dashboard.map_fresh = false;
+                    dashboard.update_arrangement();
+                    dashboard.schedule_display_refresh();
+                }
                 return 1;
             }
             WM_DISPLAYCHANGE | WM_DEVICECHANGE
@@ -6812,17 +6892,12 @@ unsafe extern "system" fn window_proc(
                 dashboard.display_dirty = true;
                 if dashboard.layout_state == LayoutState::Idle {
                     dashboard.map_fresh = false;
+                    dashboard.invalidate_topology();
                     dashboard.update_arrangement();
                 }
                 dashboard.schedule_display_refresh();
             }
             WM_HOTKEY => dashboard.hotkey(wparam, lparam),
-            WM_TIMER if wparam == AUDIO_TIMER => {
-                dashboard.sync_audio_polling();
-                if dashboard.audio_polling {
-                    dashboard.request_audio_if_idle();
-                }
-            }
             WM_TIMER if wparam == WIDGET_TIMER => {
                 // Selection changes do not constitute another device scan.
                 // Age is measured from the real result, even if a new scan
@@ -6942,7 +7017,6 @@ unsafe extern "system" fn window_proc(
                 ShowWindow(hwnd, SW_HIDE);
                 dashboard.revert_hidden_preview();
                 dashboard.sync_peripheral_polling();
-                dashboard.sync_audio_polling();
             }
             WM_COMMAND if (DEVICES_TASKBAR..=DEVICE_TASKBAR_TOGGLE).contains(&(wparam as u16)) => {
                 dashboard.device_selection_command(wparam, lparam as HWND);
@@ -6956,7 +7030,6 @@ unsafe extern "system" fn window_proc(
                 ShowWindow(hwnd, SW_HIDE);
                 dashboard.revert_hidden_preview();
                 dashboard.sync_peripheral_polling();
-                dashboard.sync_audio_polling();
             }
             _ if msg == dashboard.taskbar_created && dashboard.taskbar_created != 0 => {
                 dashboard.add_tray_icon();
@@ -7197,7 +7270,7 @@ fn draw_item(lparam: LPARAM) -> LRESULT {
             );
         } else if item.CtlType == ODT_BUTTON {
             let id = item.CtlID as u16;
-            let nav = [TAB_DISPLAYS, TAB_MONITORS, TAB_AUDIO, TAB_DEVICES].contains(&id);
+            let nav = [TAB_DISPLAYS, TAB_MONITORS, TAB_DEVICES].contains(&id);
             let header = nav || id == REFRESH || id == STATUS_DETAILS;
             let rail = nav && !GetPropW(item.hwndItem, w!("KaijuSidebarTab")).is_null();
             let high_contrast = p.appearance == Appearance::HighContrast;
@@ -7205,7 +7278,7 @@ fn draw_item(lparam: LPARAM) -> LRESULT {
             let hover = !GetPropW(item.hwndItem, w!("KaijuHovered")).is_null();
             let disabled = item.itemState & ODS_DISABLED != 0;
             let pressed = item.itemState & ODS_SELECTED != 0;
-            let primary = [PREVIEW, KEEP].contains(&id) && !disabled;
+            let primary = [PREVIEW, TOPOLOGY_PREVIEW, KEEP].contains(&id) && !disabled;
             let surrounding = if nav {
                 p.control
             } else if header {
@@ -7312,7 +7385,6 @@ fn draw_item(lparam: LPARAM) -> LRESULT {
                 let glyph = match id {
                     TAB_DISPLAYS => NavGlyph::Displays,
                     TAB_MONITORS => NavGlyph::Monitors,
-                    TAB_AUDIO => NavGlyph::Audio,
                     _ => NavGlyph::Devices,
                 };
                 let chars = caption.encode_utf16().collect::<Vec<_>>();
@@ -7418,7 +7490,13 @@ fn focus_outline(hdc: HDC, mut rect: RECT, color: u32, thickness: i32) {
     }
 }
 
-fn show_tray_menu(hwnd: HWND, point: POINT, data: NOTIFYICONDATAW, battery_enabled: bool) {
+fn show_tray_menu(
+    hwnd: HWND,
+    point: POINT,
+    data: NOTIFYICONDATAW,
+    battery_enabled: bool,
+    startup: Option<crate::startup::StartupState>,
+) {
     unsafe {
         let menu = CreatePopupMenu();
         if menu.is_null() {
@@ -7435,6 +7513,23 @@ fn show_tray_menu(hwnd: HWND, point: POINT, data: NOTIFYICONDATAW, battery_enabl
                 },
             TRAY_BATTERY_TOGGLE as usize,
             w!("Show &battery on taskbar"),
+        );
+        let (flags, caption) = match startup {
+            Some(crate::startup::StartupState::Off) => (MF_UNCHECKED, w!("&Launch at startup")),
+            Some(crate::startup::StartupState::Current) => (MF_CHECKED, w!("&Launch at startup")),
+            Some(crate::startup::StartupState::OtherCopy) => {
+                (MF_CHECKED, w!("&Launch at startup (other copy)"))
+            }
+            None => (
+                MF_GRAYED | MF_UNCHECKED,
+                w!("Launch at startup (unavailable)"),
+            ),
+        };
+        AppendMenuW(
+            menu,
+            MF_STRING | flags,
+            TRAY_STARTUP_TOGGLE as usize,
+            caption,
         );
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(menu, MF_STRING, TRAY_QUIT as usize, w!("&Quit"));
@@ -7459,6 +7554,9 @@ fn show_tray_menu(hwnd: HWND, point: POINT, data: NOTIFYICONDATAW, battery_enabl
             }
             TRAY_BATTERY_TOGGLE => {
                 PostMessageW(hwnd, WM_COMMAND, TRAY_BATTERY_TOGGLE as usize, 0);
+            }
+            TRAY_STARTUP_TOGGLE => {
+                PostMessageW(hwnd, WM_COMMAND, TRAY_STARTUP_TOGGLE as usize, 0);
             }
             _ => {
                 Shell_NotifyIconW(NIM_SETFOCUS, &data);
