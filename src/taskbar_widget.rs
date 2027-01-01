@@ -4,7 +4,8 @@
 use crate::design_tokens as dt;
 use std::time::Duration;
 
-pub const WIDTH_DIP: i32 = 28 * dt::UNIT;
+// The extra three units fit a visibly marked ~100% estimate.
+pub const WIDTH_DIP: i32 = 31 * dt::UNIT;
 pub const MAX_VISIBLE: usize = 4;
 pub const MORE_DIP: i32 = 10 * dt::UNIT;
 pub const HEIGHT_DIP: i32 = 8 * dt::UNIT;
@@ -60,9 +61,11 @@ fn current_percent(p: Option<u8>, age: Option<Duration>) -> Option<u8> {
 fn observation_is_fresh(epoch: u64, current: u64, age: Duration) -> bool {
     epoch == current && age < ANCHOR_MAX_AGE
 }
-fn exact_label(p: Option<u8>) -> String {
-    p.filter(|n| *n <= 100)
-        .map_or_else(|| "?".into(), |n| format!("{n}%"))
+fn percent_label(p: Option<u8>, estimated: bool) -> String {
+    p.filter(|n| *n <= 100).map_or_else(
+        || "?".into(),
+        |n| format!("{}{n}%", if estimated { "~" } else { "" }),
+    )
 }
 
 #[cfg(windows)]
@@ -108,6 +111,7 @@ mod native {
                     name: "Peripheral battery".into(),
                     category: DeviceCategory::Other,
                     percent: None,
+                    estimated: false,
                 }],
                 scanned: None,
                 summary: "Peripheral batteries not checked".into(),
@@ -120,7 +124,18 @@ mod native {
         }
         entries
             .iter()
-            .map(|entry| format!("{}: {}", entry.name, exact_label(entry.percent)))
+            .map(|entry| {
+                format!(
+                    "{}: {}{}",
+                    entry.name,
+                    if entry.estimated && entry.percent.is_some() {
+                        "Estimated "
+                    } else {
+                        ""
+                    },
+                    percent_label(entry.percent, entry.estimated)
+                )
+            })
             .collect::<Vec<_>>()
             .join("; ")
     }
@@ -377,6 +392,7 @@ mod native {
             reading.scanned = None;
             for entry in &mut reading.entries {
                 entry.percent = None;
+                entry.estimated = false;
             }
             reading.summary = format!(
                 "Peripheral batteries: refresh needed. {}",
@@ -797,7 +813,7 @@ mod native {
                     top: card.top,
                     bottom: card.bottom,
                 },
-                &exact_label(percent),
+                &percent_label(percent, entry.estimated),
                 palette.text,
                 DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX,
             );
@@ -1006,7 +1022,7 @@ mod native {
                         );
                         size
                     };
-                    let percent = measure("100%");
+                    let percent = measure("~100%");
                     let badge = measure("+11");
                     SelectObject(dc, old);
                     DeleteDC(dc);
@@ -1028,7 +1044,7 @@ mod native {
                             - px(dt::MICRO, dpi);
                         assert!(
                             percent.cx <= content_width && percent.cy <= card_height,
-                            "100% does not fit: {dpi} DPI/{scale}% measured {}x{}, available {content_width}x{card_height}",
+                            "~100% does not fit: {dpi} DPI/{scale}% measured {}x{}, available {content_width}x{card_height}",
                             percent.cx,
                             percent.cy
                         );
@@ -1135,10 +1151,12 @@ mod tests {
     use super::*;
     #[test]
     fn exact_numbers_and_unknown_age_are_distinct() {
-        assert_eq!(exact_label(Some(0)), "0%");
-        assert_eq!(exact_label(Some(100)), "100%");
-        assert_eq!(exact_label(None), "?");
-        assert_eq!(exact_label(Some(255)), "?");
+        assert_eq!(percent_label(Some(0), false), "0%");
+        assert_eq!(percent_label(Some(100), false), "100%");
+        assert_eq!(percent_label(Some(100), true), "~100%");
+        assert_eq!(percent_label(None, true), "?");
+        assert_eq!(percent_label(None, false), "?");
+        assert_eq!(percent_label(Some(255), false), "?");
         assert_eq!(
             current_percent(Some(42), Some(Duration::from_secs(179))),
             Some(42)
@@ -1185,7 +1203,7 @@ mod tests {
                 strip_options(1, 100)[0].width,
                 strip_options(1, 100)[0].height
             ),
-            (112, 32)
+            (124, 32)
         );
         for scale in [100, 125, 150, 175, 200, 225] {
             let layout = strip_options(1, scale)[0];
@@ -1193,6 +1211,6 @@ mod tests {
             assert!(w >= WIDTH_DIP && h >= HEIGHT_DIP && w % dt::UNIT == 0 && h % dt::UNIT == 0);
         }
         let layout = strip_options(1, 225)[0];
-        assert_eq!((layout.width, layout.height), (252, 72));
+        assert_eq!((layout.width, layout.height), (280, 72));
     }
 }

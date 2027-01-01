@@ -35,6 +35,12 @@ impl ReceiverFamily {
         }
     }
 }
+// C539 (G903/G903 HERO) is a Unifying-compatible LIGHTSPEED receiver,
+// not a Bolt receiver. Its read-only pairing records use the standard
+// 0x20/0x30 slot register layout, as observed in Solaar's receiver code.
+fn standard_pairing(pid: u16) -> bool {
+    matches!(pid, UNIFYING | 0xc539)
+}
 fn receiver_family(pid: u16) -> Option<ReceiverFamily> {
     match pid {
         UNIFYING => Some(ReceiverFamily::OriginalUnifying),
@@ -325,12 +331,22 @@ fn receiver_row(
     name: Option<String>,
     reading: BatteryReading,
 ) -> PeripheralDevice {
-    let name = name.unwrap_or_else(|| {
-        format!(
-            "Logitech wireless {}",
-            paired.category.label().to_lowercase()
-        )
-    });
+    let name = name
+        .or_else(|| match (family, paired.wpid, paired.category) {
+            (ReceiverFamily::Lightspeed, 0x4067, DeviceCategory::Mouse) => {
+                Some("G903 LIGHTSPEED".into())
+            }
+            (ReceiverFamily::Lightspeed, 0x4087, DeviceCategory::Mouse) => {
+                Some("G903 LIGHTSPEED HERO".into())
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| {
+            format!(
+                "Logitech wireless {}",
+                paired.category.label().to_lowercase()
+            )
+        });
     PeripheralDevice {
         id: format!(
             "logitech-{}:{container}:{slot}:{:04x}:{serial:08x}",
@@ -343,7 +359,11 @@ fn receiver_row(
         transport: Transport::Wireless,
         connection: ConnectionStatus::Connected,
         battery: reading.percent,
-        source: BatterySource::LogitechHidpp,
+        source: if reading.estimated {
+            BatterySource::LogitechVoltageEstimate
+        } else {
+            BatterySource::LogitechHidpp
+        },
         charging: reading.charging,
     }
 }
@@ -508,7 +528,7 @@ mod native {
         shape: Shape,
         product: String,
     }
-    fn enumerate(deadline: Instant) -> Result<BTreeMap<String, Vec<Endpoint>>, String> {
+    fn enumerate(deadline: Instant) -> Result<(BTreeMap<String, Vec<Endpoint>>, bool), String> {
         let mut guid = GUID::default();
         unsafe { HidD_GetHidGuid(&mut guid) };
         let set = unsafe {
@@ -524,6 +544,7 @@ mod native {
         }
         let set = DeviceSet(set);
         let mut candidates: BTreeMap<String, Vec<Endpoint>> = BTreeMap::new();
+        let mut c539_seen = false;
         for i in 0..SCAN_CAP {
             if Instant::now() >= deadline {
                 break;
@@ -603,6 +624,9 @@ mod native {
             {
                 continue;
             }
+            // Non-identifying diagnostic: the receiver may be present but
+            // fail the strict collection gate or access check.
+            c539_seen |= text.contains("vid_046d&pid_c539");
             let Some(meta) = open(&path, 0, false) else {
                 continue;
             };
@@ -656,7 +680,7 @@ mod native {
                 product,
             });
         }
-        Ok(candidates)
+        Ok((candidates, c539_seen))
     }
     // Each pending OS operation owns its buffer/event/file until completion.
     // A noncooperative kernel cancellation transfers ownership to a single
@@ -904,7 +928,8 @@ mod native {
             return Err("Logitech device is still completing a canceled read".into());
         }
         let deadline = Instant::now() + GLOBAL;
-        let candidates = enumerate(deadline)?;
+        let (candidates, c539_seen) = enumerate(deadline)?;
+        let mut c539_stage = "LIGHTSPEED C539 found, but the required short/long vendor HID collections were not verified.";
         let mut rows = Vec::new();
         let mut attempted = false;
         for (container, endpoints) in candidates {
@@ -936,16 +961,22 @@ mod native {
                     continue;
                 }
                 attempted = true;
+                if long.pid == 0xc539 {
+                    c539_stage = "LIGHTSPEED C539 vendor collections found, but shared read-only query access failed.";
+                }
                 let Some(io) = Io::new(short, long, deadline) else {
                     continue;
                 };
+                if long.pid == 0xc539 {
+                    c539_stage = "LIGHTSPEED C539 accessible; no verified paired mouse and serial record answered.";
+                }
                 // Six receiver-local pairing records only. No unknown receiver
                 // or unoccupied slot receives any device-targeted command.
                 for slot in 1..=6 {
                     if Instant::now() >= deadline {
                         break;
                     }
-                    if family != ReceiverFamily::OriginalUnifying {
+                    if !standard_pairing(long.pid) {
                         let Some(request) = compatible_read(family, slot, false) else {
                             continue;
                         };
@@ -980,8 +1011,14 @@ mod native {
                     else {
                         continue;
                     };
+                    if long.pid == 0xc539 {
+                        c539_stage = "LIGHTSPEED C539 pairing verified; the mouse did not return a valid current battery report. Wake the mouse and refresh.";
+                    }
                     let name = io.info(slot, 0x40).and_then(|b| paired_name(slot, &b));
                     if let Some(reading) = io.probe(Target::ReceiverSlot(slot), false) {
+                        if long.pid == 0xc539 {
+                            c539_stage = "LIGHTSPEED C539 mouse answered, but pairing identity changed or could not be rechecked.";
+                        }
                         // A user could externally re-pair this slot during the
                         // scan. Revalidate local pairing identity before
                         // attributing the measured battery to the old device.
@@ -1013,12 +1050,18 @@ mod native {
                     let mut row = existing.clone();
                     row.battery = reading.percent;
                     row.charging = reading.charging;
-                    row.source = BatterySource::LogitechHidpp;
+                    row.source = if reading.estimated {
+                        BatterySource::LogitechVoltageEstimate
+                    } else {
+                        BatterySource::LogitechHidpp
+                    };
                     rows.push(row);
                 }
             }
         }
-        if attempted && rows.is_empty() {
+        if c539_seen && rows.is_empty() {
+            Err(c539_stage.into())
+        } else if attempted && rows.is_empty() {
             Err("Logitech battery query unavailable; device may be asleep, unsupported, or busy in vendor software".into())
         } else {
             Ok(rows)
@@ -1123,6 +1166,7 @@ mod tests {
             BatteryReading {
                 percent: Some(41),
                 charging: None,
+                estimated: false,
             },
         );
         let b = receiver_row(
@@ -1135,12 +1179,46 @@ mod tests {
             BatteryReading {
                 percent: Some(41),
                 charging: None,
+                estimated: false,
             },
         );
         assert_ne!(a.id, b.id);
         assert!(a.container_id.is_none());
         assert_eq!(a.source, BatterySource::LogitechHidpp);
     }
+    #[test]
+    fn g903_uses_standard_slot_records_and_preserves_verified_identity() {
+        assert!(standard_pairing(0xc539));
+        assert!(standard_pairing(UNIFYING));
+        assert!(!standard_pairing(0xc548));
+        for wpid in [0x4067u16, 0x4087] {
+            let mut r = [0; 20];
+            r[..5].copy_from_slice(&[0x11, 0xff, 0x83, 0xb5, 0x20]);
+            r[7..9].copy_from_slice(&wpid.to_be_bytes());
+            r[11] = 2;
+            let paired = paired_slot(1, &r).unwrap();
+            assert_eq!(paired.wpid, wpid);
+            assert_eq!(paired.category, DeviceCategory::Mouse);
+            assert!(paired_slot(2, &r).is_none());
+            let row = receiver_row(
+                ReceiverFamily::Lightspeed,
+                "confirmed",
+                1,
+                paired,
+                12,
+                None,
+                BatteryReading {
+                    percent: Some(50),
+                    charging: Some(false),
+                    estimated: true,
+                },
+            );
+            assert!(row.name.starts_with("G903 LIGHTSPEED"));
+            assert_eq!(row.source, BatterySource::LogitechVoltageEstimate);
+            assert_eq!(row.battery, Some(50));
+        }
+    }
+
     #[test]
     fn receiver_pid_allowlist_is_exact() {
         for pid in [

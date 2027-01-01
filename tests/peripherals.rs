@@ -321,3 +321,19 @@ fn logitech_exact_container_prefers_live_query_not_friendly_name() {
         Some("Could not read vendor service")
     );
 }
+
+#[test]
+fn voltage_estimates_never_override_verified_exact_values() {
+    let mut measured = device("native", Some("same"), "Mouse", true, Some(50));
+    measured.source = BatterySource::LogitechVoltageEstimate;
+    let exact = device("win", Some("same"), "Mouse", true, Some(76));
+    let preferred = PeripheralSnapshot::ready(vec![measured.clone(), exact]);
+    assert_eq!(
+        preferred.devices[0].source,
+        BatterySource::WindowsDeviceProperty
+    );
+    assert_eq!(preferred.devices[0].battery, Some(76));
+    let estimate = PeripheralSnapshot::ready(vec![measured]);
+    assert!(estimate.lowest_connected().unwrap().source.is_estimate());
+    assert!(estimate.summary().contains("~50%"));
+}

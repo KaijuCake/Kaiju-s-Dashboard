@@ -4392,7 +4392,8 @@ impl Dashboard {
                 BatterySource::BatteryHubSnapshot | BatterySource::BatteryHubLastKnown
             );
             let last_known = device.source == BatterySource::BatteryHubLastKnown;
-            let is_logitech = device.source == BatterySource::LogitechHidpp;
+            let is_logitech = device.source.is_logitech();
+            let estimated = device.source.is_estimate();
             let frame = group(self.content, &device.name);
             let detail = label(
                 self.content,
@@ -4431,7 +4432,9 @@ impl Dashboard {
                     "Battery unavailable · Out of date".into()
                 }
                 Some(value) if fresh && device.is_connected() => format!(
-                    "{value}% battery{charging}{}",
+                    "{}{value}% battery{}{charging}{}",
+                    if estimated { "~" } else { "" },
+                    if estimated { " (estimated)" } else { "" },
                     if value <= 20 { " · Low battery" } else { "" }
                 ),
                 Some(value) if stale && device.is_connected() => {
@@ -4449,7 +4452,13 @@ impl Dashboard {
                     unsafe {
                         SetPropW(h, w!("KaijuBatteryLevel"), (usize::from(percent) + 1) as _);
                     }
-                    self.annotate(h, &format!("Battery level {percent} percent"));
+                    self.annotate(
+                        h,
+                        &format!(
+                            "{} battery level {percent} percent",
+                            if estimated { "Estimated" } else { "Reported" }
+                        ),
+                    );
                     h
                 });
             let card = DeviceCard {

@@ -45,7 +45,8 @@ fn auto_prioritizes_known_current_then_connected_unknown() {
         vec![WidgetEntry {
             name: "Keyboard".into(),
             category: DeviceCategory::Keyboard,
-            percent: Some(0)
+            percent: Some(0),
+            estimated: false,
         }]
     );
     assert!(sel.includes(&s, &b));
@@ -255,4 +256,24 @@ fn store_preserves_corrupt_future_stale_and_locked_selection() {
     drop(lock);
     a.set(selected).unwrap();
     assert_ne!(fs::read(&path).unwrap(), saved);
+}
+
+#[test]
+fn voltage_estimates_stay_marked_in_fresh_widget_only() {
+    let mut mouse = d(
+        "g903",
+        "G903 LIGHTSPEED",
+        DeviceCategory::Mouse,
+        true,
+        Some(50),
+    );
+    mouse.source = BatterySource::LogitechVoltageEstimate;
+    let s = PeripheralSnapshot::ready(vec![mouse]);
+    let entries = Selection::Auto.entries(&s, true);
+    assert_eq!(entries[0].percent, Some(50));
+    assert!(entries[0].estimated);
+    assert!(s.summary().contains("~50%"));
+    let stale = Selection::Auto.entries(&s, false);
+    assert_eq!(stale[0].percent, None);
+    assert!(!stale[0].estimated);
 }

@@ -7,8 +7,9 @@
 //! https://github.com/Logitech/cpg-docs/blob/master/hidpp20/features/0x0000-IRoot.rst
 //! Legacy battery: Logitech HID++ 2.0 draft, 2012-06-04, pp. 9–10:
 //! https://lekensteyn.nl/files/logitech/logitech_hidpp_2.0_specification_draft_2012-06-04.pdf
-//! Unified battery and error envelope (independent public wire documentation):
+//! Unified battery, voltage getter and error envelope (independent public wire documentation):
 //! https://openlogi.org/hidpp/features/x1004-unified-battery
+//! https://openlogi.org/hidpp/features/x1001-battery-voltage
 //! https://openlogi.org/hidpp
 //! Only these getters are reachable. No arbitrary command constructor,
 //! HID++ 1.0 register access, pairing, event subscription or setting writes.
@@ -100,6 +101,8 @@ impl Request {
 pub struct BatteryReading {
     pub percent: Option<u8>,
     pub charging: Option<bool>,
+    /// A live voltage-derived estimate, never a reported percentage.
+    pub estimated: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,6 +138,7 @@ where
     // Nonzero software IDs, rotated between requests. ID 0 is reserved for
     // unsolicited notifications. Never put multiple requests in flight.
     let mut step = 0u8;
+    let receiver = target != 0xff;
     let mut query = |feature: u8, function: u8, parameters: [u8; 3], ping: Option<u8>| {
         let software_id = (nonce.wrapping_sub(1) % 15 + step) % 15 + 1;
         step += 1;
@@ -148,9 +152,17 @@ where
             parameters[1],
             parameters[2],
         ]);
+        // The C539 receiver's discovery ping is a short HID++ report,
+        // with actual feature getters on the normal long collection.
+        let request_report = if receiver && ping.is_some() {
+            Report::Short
+        } else {
+            report
+        };
+        bytes[0] = request_report.id();
         let request = Request {
             bytes,
-            report,
+            report: request_report,
             ping,
         };
         let reply = exchange(&request).ok_or(ProbeError::NoReply)?;
@@ -196,6 +208,15 @@ where
             return Ok(Some(reading));
         }
     }
+    // The original G903 (4067) and HERO (4087), among other G devices,
+    // expose neither percentage feature. Only discover/read voltage when
+    // both percentage features are absent; never mask an invalid live
+    // percentage response or timeout with an estimate.
+    if coarse.is_none()
+        && let Some(index) = feature(query(0, 0, [0x10, 0x01, 0], None)?)
+    {
+        return Ok(Some(voltage_battery(query(index, 0, [0; 3], None)?)?));
+    }
     Ok(coarse)
 }
 
@@ -208,7 +229,11 @@ fn unified_battery(caps: [u8; 3], status: [u8; 3]) -> BatteryReading {
         _ => None,
     };
     let percent = (caps[1] & 2 != 0 && status[0] <= 100 && charging.is_some()).then_some(status[0]);
-    BatteryReading { percent, charging }
+    BatteryReading {
+        percent,
+        charging,
+        estimated: false,
+    }
 }
 
 fn legacy_battery(caps: [u8; 3], status: [u8; 3]) -> Result<BatteryReading, ProbeError> {
@@ -225,7 +250,75 @@ fn legacy_battery(caps: [u8; 3], status: [u8; 3]) -> Result<BatteryReading, Prob
     // with >=10 levels qualifies; never derive 100 from "full".
     let percent = (caps[0] >= 10 && caps[1] & 2 != 0 && status[0] > 0 && charging.is_some())
         .then_some(status[0]);
-    Ok(BatteryReading { percent, charging })
+    Ok(BatteryReading {
+        percent,
+        charging,
+        estimated: false,
+    })
+}
+
+// 0x1001 returns a measured millivolt value, not a state-of-charge byte.
+// This conservative single-cell approximation uses rounded landmarks of
+// the publicly reported G-series LiPo discharge calibration:
+// https://github.com/pwr-Solaar/Solaar/issues/724
+// https://openlogi.org/hidpp/features/x1001-battery-voltage
+// It rounds to 5% so display precision does not imply measurement precision.
+fn voltage_battery(data: [u8; 3]) -> Result<BatteryReading, ProbeError> {
+    let mv = u16::from_be_bytes([data[0], data[1]]);
+    // Reject missing/sentinel or out-of-family voltage instead of clamping
+    // arbitrary payloads to plausible battery values.
+    if !(3300..=4300).contains(&mv) {
+        return Err(ProbeError::InvalidResponse);
+    }
+    let flags = data[2];
+    let charging = if flags & 0x80 == 0 {
+        Some(false)
+    } else {
+        match flags & 7 {
+            0 => Some(true),
+            1 | 2 => Some(false),
+            _ => None,
+        }
+    };
+    // Overly precise readings are misleading, especially on external power.
+    // The firmware's critical flag bounds the numerical estimate at 10%.
+    const LANDMARKS: [(u16, u16); 7] = [
+        (3500, 0),
+        (3670, 10),
+        (3750, 30),
+        (3810, 50),
+        (3920, 70),
+        (4070, 90),
+        (4190, 100),
+    ];
+    let bounded = mv.clamp(LANDMARKS[0].0, LANDMARKS[6].0);
+    let percent = LANDMARKS
+        .windows(2)
+        .find_map(|bounds| {
+            let [(lo, lp), (hi, hp)] = [bounds[0], bounds[1]];
+            if (lo..=hi).contains(&bounded) {
+                let span = hi - lo;
+                let estimate = lp + ((bounded - lo) * (hp - lp) + span / 2) / span;
+                Some(((estimate + 2) / 5 * 5) as u8)
+            } else {
+                None
+            }
+        })
+        .ok_or(ProbeError::InvalidResponse)?;
+    // Undefined charge/fault statuses do not establish a reliable charge.
+    // Only report an estimate from an otherwise plausible sample.
+    let percent = charging.map(|_| {
+        if flags & 0x20 != 0 {
+            percent.min(10)
+        } else {
+            percent
+        }
+    });
+    Ok(BatteryReading {
+        percent,
+        charging,
+        estimated: true,
+    })
 }
 
 #[cfg(test)]
@@ -260,7 +353,8 @@ mod tests {
             reading,
             BatteryReading {
                 percent: Some(83),
-                charging: Some(true)
+                charging: Some(true),
+                estimated: false,
             }
         );
         assert_eq!(&sent[0][..7], &[0x11, 0xff, 0, 0x19, 0, 0, 9]);
@@ -349,8 +443,66 @@ mod tests {
                 .unwrap(),
                 None
             );
-            assert_eq!(calls, 3);
+            assert_eq!(calls, 4);
         }
+    }
+
+    #[test]
+    fn g903_voltage_only_receiver_uses_short_ping_then_long_read_only_getters() {
+        let mut sent = Vec::new();
+        let reading = probe(Target::ReceiverSlot(1), Report::Long, 7, |request| {
+            sent.push(request.bytes().to_vec());
+            let payload = match sent.len() {
+                1 => [4, 2, 7],
+                2 | 3 => [0; 3],      // no 0x1004 or 0x1000
+                4 => [6, 0, 2],       // G903 HERO voltage feature v2
+                5 => [0x0e, 0xdd, 0], // 3805 mV, on battery
+                _ => panic!("unexpected request"),
+            };
+            Some(response(request, payload))
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            reading,
+            BatteryReading {
+                percent: Some(50),
+                charging: Some(false),
+                estimated: true
+            }
+        );
+        assert_eq!(sent[0], [0x10, 1, 0, 0x17, 0, 0, 7]);
+        assert_eq!(&sent[3][..7], &[0x11, 1, 0, 0x0a, 0x10, 1, 0]);
+        assert_eq!(&sent[4][..7], &[0x11, 1, 6, 0x0b, 0, 0, 0]);
+        assert!(sent[1..].iter().all(|r| r.len() == 20 && r[1] == 1));
+    }
+
+    #[test]
+    fn voltage_estimate_is_bounded_quantized_monotonic_and_explicit() {
+        let mut last = 0;
+        for mv in 3300u16..=4300 {
+            let [hi, lo] = mv.to_be_bytes();
+            let r = voltage_battery([hi, lo, 0]).unwrap();
+            let p = r.percent.unwrap();
+            assert!(r.estimated && p >= last && p <= 100 && p % 5 == 0);
+            last = p;
+        }
+        for mv in [0u16, 3299, 4301, u16::MAX] {
+            let [hi, lo] = mv.to_be_bytes();
+            assert_eq!(
+                voltage_battery([hi, lo, 0]),
+                Err(ProbeError::InvalidResponse)
+            );
+        }
+        assert_eq!(
+            voltage_battery([0x0e, 0xdd, 0x80]).unwrap().charging,
+            Some(true)
+        );
+        assert_eq!(voltage_battery([0x0e, 0xdd, 0x83]).unwrap().percent, None);
+        assert_eq!(
+            voltage_battery([0x0e, 0xdd, 0x20]).unwrap().percent,
+            Some(10)
+        );
     }
 
     #[test]
@@ -363,7 +515,8 @@ mod tests {
             unified_battery([0xf, 2, 0], [80, 4, 4]),
             BatteryReading {
                 percent: None,
-                charging: None
+                charging: None,
+                estimated: false,
             }
         );
     }

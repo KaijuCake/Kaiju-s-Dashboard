@@ -1991,6 +1991,39 @@ fn verify_logitech_page(f: &Fixture) {
         assert!(card.bar.is_some());
         verify_fields(&d, d.dpi);
     }
+    // Real native controls must disclose the voltage origin of a G903
+    // estimate and its marker, not quietly render it as an exact report.
+    let generation = refresh_mock_peripheral_read(f);
+    let mut g903 = direct.clone();
+    g903.name = "Mock G903 LIGHTSPEED HERO".into();
+    g903.source = BatterySource::LogitechVoltageEstimate;
+    g903.battery = Some(50);
+    let estimated = PeripheralSnapshot::ready(vec![g903]);
+    f.event(Event::Peripherals {
+        generation,
+        result: Ok(estimated.clone()),
+    });
+    {
+        let d = f.dashboard();
+        let card = &d.devices.cards[0];
+        assert!(full_control_text(card.detail).contains("Logitech voltage estimate"));
+        assert!(full_control_text(card.battery).contains("~50% battery (estimated)"));
+        assert!(msaa_name(card.battery).contains("estimated"));
+        assert!(card.bar.is_some());
+        verify_fields(&d, d.dpi);
+    }
+    let generation = refresh_mock_peripheral_read(f);
+    f.event(Event::Peripherals {
+        generation,
+        result: Err("Mock G903 asleep".into()),
+    });
+    {
+        let d = f.dashboard();
+        let card = &d.devices.cards[0];
+        assert!(full_control_text(card.battery).contains("Out of date"));
+        assert!(!full_control_text(card.battery).contains('%'));
+        assert!(card.bar.is_none());
+    }
     let generation = refresh_mock_peripheral_read(f);
     let unknown = mock_logitech_peripherals(None, None);
     assert_eq!(unknown.devices.len(), 2);
@@ -3441,7 +3474,7 @@ fn verify_mock_taskbar_widget(f: &Fixture) {
 // Render the selected multi-slot strip itself, not another mock glyph
 // implementation. Only own HWND + fake data; no actual taskbar anchor.
 fn verify_multi_widget_preview(f: &Fixture) {
-    use crate::peripherals::{DeviceCategory, PeripheralSnapshot};
+    use crate::peripherals::{BatterySource, DeviceCategory, PeripheralSnapshot};
     use crate::taskbar_selection::Selection;
     use crate::taskbar_widget::{HEIGHT_DIP, MORE_DIP, TaskbarWidget, WIDTH_DIP};
     use crate::theme::{Palette, set_for_test};
@@ -3451,6 +3484,10 @@ fn verify_multi_widget_preview(f: &Fixture) {
     let mut devices = mock_taskbar_devices().devices;
     for device in &mut devices {
         device.name = format!("Mock {}", device.category.label().to_lowercase());
+        if device.category == DeviceCategory::Mouse {
+            device.source = BatterySource::LogitechVoltageEstimate;
+            device.battery = Some(100);
+        }
     }
     let snapshot = PeripheralSnapshot::ready(devices);
     let mut selection = Selection::Custom(Vec::new());
@@ -3543,7 +3580,11 @@ fn verify_multi_widget_preview(f: &Fixture) {
                     let label = format!(
                         "{}: {}",
                         entry.name.to_lowercase(),
-                        entry.percent.map_or("?".into(), |v| format!("{v}%"))
+                        entry.percent.map_or("?".into(), |v| if entry.estimated {
+                            format!("estimated ~{v}%")
+                        } else {
+                            format!("{v}%")
+                        })
                     );
                     assert!(
                         name.contains(&label),

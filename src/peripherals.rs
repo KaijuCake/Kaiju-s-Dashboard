@@ -1,4 +1,4 @@
-//! Read-only peripheral battery data. Unknown is never a synthetic percentage.
+//! Read-only peripheral battery data. Voltage-derived estimates are explicitly identified; unknown is never a synthetic percentage.
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -43,6 +43,7 @@ impl Transport {
 pub enum BatterySource {
     WindowsDeviceProperty,
     LogitechHidpp,
+    LogitechVoltageEstimate,
     BatteryHubSnapshot,
     BatteryHubLastKnown,
     Unknown,
@@ -51,6 +52,12 @@ impl BatterySource {
     pub const fn is_batteryhub(self) -> bool {
         matches!(self, Self::BatteryHubSnapshot | Self::BatteryHubLastKnown)
     }
+    pub const fn is_logitech(self) -> bool {
+        matches!(self, Self::LogitechHidpp | Self::LogitechVoltageEstimate)
+    }
+    pub const fn is_estimate(self) -> bool {
+        matches!(self, Self::LogitechVoltageEstimate)
+    }
     pub const fn is_last_known(self) -> bool {
         matches!(self, Self::BatteryHubLastKnown)
     }
@@ -58,6 +65,7 @@ impl BatterySource {
         match self {
             Self::WindowsDeviceProperty => "Windows device property",
             Self::LogitechHidpp => "Logitech HID++",
+            Self::LogitechVoltageEstimate => "Logitech voltage estimate",
             Self::BatteryHubSnapshot => "BatteryHub snapshot",
             Self::BatteryHubLastKnown => "BatteryHub last known",
             Self::Unknown => "Unknown source",
@@ -93,7 +101,7 @@ pub struct PeripheralDevice {
     pub category: DeviceCategory,
     pub transport: Transport,
     pub connection: ConnectionStatus,
-    /// A currently reported valid percentage, never a guessed value.
+    /// A current reported percentage or source-marked live voltage estimate.
     pub battery: Option<u8>,
     pub source: BatterySource,
     /// Confirmed charging state, if the provider actually exposes it.
@@ -205,7 +213,13 @@ impl PeripheralSnapshot {
                         String::new()
                     };
                     format!(
-                        "Lowest reported battery: {}% · {}{suffix}",
+                        "{}: {}{}% · {}{suffix}",
+                        if d.source.is_estimate() {
+                            "Lowest estimated battery"
+                        } else {
+                            "Lowest reported battery"
+                        },
+                        if d.source.is_estimate() { "~" } else { "" },
                         d.battery.unwrap_or_default(),
                         d.name
                     )
@@ -296,10 +310,7 @@ fn normalize_devices(devices: Vec<PeripheralDevice>) -> Vec<PeripheralDevice> {
             if !d.is_connected() {
                 d.charging = None;
             }
-            if d.battery.is_none()
-                && !d.source.is_batteryhub()
-                && d.source != BatterySource::LogitechHidpp
-            {
+            if d.battery.is_none() && !d.source.is_batteryhub() && !d.source.is_logitech() {
                 d.source = BatterySource::Unknown;
             }
             Some(d)
@@ -361,13 +372,14 @@ fn normalize_devices(devices: Vec<PeripheralDevice>) -> Vec<PeripheralDevice> {
             let mut d = group.first()?.clone();
             // Separate interfaces may expose levels for separate parts of one
             // physical device. Prefer a fresh native Logitech query over the
-            // Windows metadata byte only for the same verified identity; then
-            // use the lowest actual value. Never average or fabricate readings.
+            // Windows metadata byte only for the same verified identity; prefer
+            // an exact percentage over a voltage estimate. Never average values.
             if let Some(reading) = group
                 .iter()
                 .filter(|r| r.battery.is_some())
                 .min_by_key(|r| {
                     (
+                        r.source.is_estimate(),
                         r.source != BatterySource::LogitechHidpp,
                         r.battery,
                         r.source,
@@ -383,10 +395,10 @@ fn normalize_devices(devices: Vec<PeripheralDevice>) -> Vec<PeripheralDevice> {
             // Conflicting charge signals across interfaces are ambiguous.
             let native_charge = group
                 .iter()
-                .any(|r| r.source == BatterySource::LogitechHidpp && r.charging.is_some());
+                .any(|r| r.source.is_logitech() && r.charging.is_some());
             let mut charging = group
                 .iter()
-                .filter(|r| !native_charge || r.source == BatterySource::LogitechHidpp)
+                .filter(|r| !native_charge || r.source.is_logitech())
                 .filter_map(|r| r.charging);
             d.charging = charging
                 .next()

@@ -37,6 +37,7 @@ pub struct WidgetEntry {
     pub name: String,
     pub category: DeviceCategory,
     pub percent: Option<u8>,
+    pub estimated: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -66,6 +67,7 @@ impl Selection {
         let entry = |d: &PeripheralDevice| WidgetEntry {
             name: clean_name(&d.name, d.category),
             category: d.category,
+            estimated: d.source.is_estimate() && live && d.is_connected() && d.battery.is_some(),
             percent: if live && d.is_connected() {
                 d.battery.filter(|p| *p <= 100)
             } else {
@@ -80,6 +82,7 @@ impl Selection {
                         name: "Peripheral battery".into(),
                         category: DeviceCategory::Other,
                         percent: None,
+                        estimated: false,
                     }),
             ],
             Self::Custom(devices) => {
@@ -100,6 +103,7 @@ impl Selection {
                                 name: clean_name(&selected.name, selected.category),
                                 category: selected.category,
                                 percent: None,
+                                estimated: false,
                             })
                     })
                     .collect()
