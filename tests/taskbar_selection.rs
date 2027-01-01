@@ -63,6 +63,27 @@ fn auto_prioritizes_known_current_then_connected_unknown() {
     assert!(!sel.includes(&stale, &b));
 }
 #[test]
+fn expired_ready_provider_never_implicitly_seeds_stale_auto_pick() {
+    use std::time::{Duration, Instant};
+    let a = d("a", "Mouse", DeviceCategory::Mouse, true, Some(10));
+    let b = d("b", "Keyboard", DeviceCategory::Keyboard, true, Some(90));
+    let expired = PeripheralSnapshot::ready(vec![a.clone(), b.clone()])
+        .with_source_deadline(Instant::now() - Duration::from_secs(1));
+    assert_eq!(expired.state, ScanState::Ready);
+    assert!(!Selection::Auto.includes(&expired, &a));
+    assert_eq!(Selection::Auto.entries(&expired, true)[0].percent, None);
+    // The user's explicit choice is honored. No additional disconnected or
+    // expired Auto row may silently become a durable custom selection.
+    let chosen = Selection::Auto.toggled(&expired, &b).unwrap();
+    assert!(chosen.includes(&expired, &b));
+    assert!(!chosen.includes(&expired, &a));
+    assert_eq!(chosen.entries(&expired, true).len(), 1);
+    assert_eq!(chosen.entries(&expired, true)[0].percent, None);
+    let fresh = PeripheralSnapshot::ready(vec![a, b]);
+    assert_eq!(chosen.entries(&fresh, true)[0].percent, Some(90));
+}
+
+#[test]
 fn toggling_auto_seeds_exact_current_row_and_preserves_custom_order() {
     let a = d("a", "Same", DeviceCategory::Mouse, true, Some(70));
     let b = d("b", "Same", DeviceCategory::Keyboard, true, Some(30));

@@ -85,7 +85,8 @@ fn run_dashboard() -> Result<(), String> {
     use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
     use windows_sys::Win32::System::Threading::CreateMutexW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        AllowSetForegroundWindow, FindWindowW, GetWindowThreadProcessId, PostMessageW,
+        AllowSetForegroundWindow, FindWindowW, GetWindowThreadProcessId, MB_ICONINFORMATION,
+        MB_SETFOREGROUND, MessageBoxW, PostMessageW,
     };
 
     let name: Vec<u16> = "Local\\KaijuCake.Dashboard"
@@ -96,6 +97,7 @@ fn run_dashboard() -> Result<(), String> {
     // after the tray window is gone. Retry briefly instead of silently
     // discarding an ordinary double-click / relaunch during that interval.
     use single_instance::{Attempt, await_instance};
+    let mut copy_notice = None;
     let mutex = await_instance(
         || {
             let mutex = unsafe { CreateMutexW(ptr::null(), 0, name.as_ptr()) };
@@ -125,7 +127,27 @@ fn run_dashboard() -> Result<(), String> {
                         // Windows may restrict foreground activation; still
                         // request that the existing dashboard restore itself.
                         let _ = AllowSetForegroundWindow(process);
-                        PostMessageW(window, ui::SHOW_DASHBOARD, 0, 0) != 0
+                        let delivered = PostMessageW(window, ui::SHOW_DASHBOARD, 0, 0) != 0;
+                        if delivered {
+                            let launched = std::env::current_exe()
+                                .ok()
+                                .and_then(|path| std::fs::canonicalize(path).ok());
+                            let running = single_instance::running_executable(process)
+                                .and_then(|path| std::fs::canonicalize(path).ok());
+                            // A window can disappear or be reassigned while
+                            // querying. Do not report a stale PID or path.
+                            let mut verified_process = 0;
+                            if GetWindowThreadProcessId(window, &mut verified_process) != 0
+                                && verified_process == process
+                            {
+                                copy_notice = single_instance::other_copy_notice(
+                                    launched.as_deref(),
+                                    running.as_deref(),
+                                    env!("CARGO_PKG_VERSION"),
+                                );
+                            }
+                        }
+                        delivered
                     } else {
                         false
                     }
@@ -143,6 +165,19 @@ fn run_dashboard() -> Result<(), String> {
         || std::thread::sleep(single_instance::RETRY_DELAY),
     )?;
     let Some(mutex) = mutex else {
+        // Only a user-initiated launch reaches the path comparison. Hidden
+        // sign-in duplicates suppress the notice and do not restore a window.
+        if let Some(notice) = copy_notice {
+            let text: Vec<u16> = notice.encode_utf16().chain([0]).collect();
+            unsafe {
+                MessageBoxW(
+                    ptr::null_mut(),
+                    text.as_ptr(),
+                    windows_sys::core::w!("Kaiju's Dashboard"),
+                    MB_ICONINFORMATION | MB_SETFOREGROUND,
+                );
+            }
+        }
         return Ok(());
     };
     let outcome = ui::run(start_hidden);

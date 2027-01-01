@@ -1,10 +1,11 @@
-//! Read-only primary taskbar anchor. There is no supported API to pin a
+//! Read-only main notification-area taskbar anchor. There is no supported API to pin a
 //! notification icon at a chosen position. This module instead validates a
 //! real, currently unoccupied gap next to the accessibility-reported caret
 //! (or a corroborated notification region) for our OWN separate window.
 //! https://learn.microsoft.com/en-us/windows/desktop/shell/abm-gettaskbarpos
 //! https://learn.microsoft.com/en-us/windows/win32/shell/abm-getstate
 //! https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-cachingforclients
+//! https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getwindowrect
 //! https://learn.microsoft.com/en-us/windows/desktop/WinAuto/uiauto-threading
 //! https://devblogs.microsoft.com/oldnewthing/20250929-00/?p=111637
 //! Shell class/automation names are implementation details, not guaranteed
@@ -74,6 +75,66 @@ fn corroborated_bar(official: Rect, window: Rect, monitor: Rect, tolerance: i32)
     r.valid().then_some(r)
 }
 
+/// The shell bar must also reserve space in its actual monitor's current
+/// work area. Auto-hide or a work-area transition can leave a visible bar
+/// window at its previous bounds; this independent read-back prevents a
+/// cached placement from surviving that change. Allow only optical-frame
+/// discrepancies within the same bounded tolerance as the appbar geometry.
+fn work_area_corroborates(bar: Rect, monitor: Rect, work: Rect, tolerance: i32) -> bool {
+    if !monitor.contains(bar)
+        || !monitor.contains(work)
+        || tolerance < 0
+        || bar.left >= work.right
+        || work.left >= bar.right
+    {
+        return false;
+    }
+    let tolerance = i64::from(tolerance);
+    let near = |a: i32, b: i32| (i64::from(a) - i64::from(b)).abs() <= tolerance;
+    (near(bar.top, monitor.top) && i64::from(work.top) + tolerance >= i64::from(bar.bottom))
+        || (near(bar.bottom, monitor.bottom)
+            && i64::from(work.bottom) <= i64::from(bar.top) + tolerance)
+}
+
+/// Use the actual visible physical frame, not Win32's invisible resize
+/// borders. If the compositor cannot provide a valid frame, keep the
+/// conservative Win32 rectangle rather than assuming no overlap.
+fn visible_frame(extended_frame: Option<Rect>, window_rect: Option<Rect>) -> Option<Rect> {
+    match (
+        extended_frame.filter(|r| r.valid()),
+        window_rect.filter(|r| r.valid()),
+    ) {
+        (Some(frame), Some(window)) if !window.contains(frame) => {
+            // Noncorroborating observations can occur during a window
+            // move/resize. Do not use an unrelated smaller frame to
+            // waive an overlap: keep the conservative union.
+            Some(Rect {
+                left: frame.left.min(window.left),
+                top: frame.top.min(window.top),
+                right: frame.right.max(window.right),
+                bottom: frame.bottom.max(window.bottom),
+            })
+        }
+        (Some(frame), _) => Some(frame),
+        (None, window) => window,
+    }
+}
+
+fn foreground_conflict(
+    frame: Option<Rect>,
+    monitor: Rect,
+    slot: Option<Rect>,
+) -> Option<AnchorFailure> {
+    let frame = frame?;
+    if frame.contains(monitor) {
+        Some(AnchorFailure::Fullscreen)
+    } else if slot.is_some_and(|rect| frame.intersects(rect)) {
+        Some(AnchorFailure::Obscured)
+    } else {
+        None
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Anchor {
     pub rect: Rect,
@@ -86,6 +147,7 @@ pub struct Anchor {
     // wholly inside a resized bar's bounds.
     taskbar_window: Rect,
     monitor: Rect,
+    work_area: Rect,
 }
 impl Anchor {
     fn same_shell(self, hwnd: usize, taskbar_pid: Option<u32>, shell_pid: Option<u32>) -> bool {
@@ -94,9 +156,10 @@ impl Anchor {
             && taskbar_pid == Some(self.shell_pid)
             && shell_pid == taskbar_pid
     }
-    fn same_geometry(self, taskbar_window: Rect, monitor: Rect) -> bool {
+    fn same_geometry(self, taskbar_window: Rect, monitor: Rect, work_area: Rect) -> bool {
         self.taskbar_window == taskbar_window
             && self.monitor == monitor
+            && self.work_area == work_area
             && taskbar_window.contains(self.rect)
             && monitor.contains(self.rect)
     }
@@ -108,6 +171,7 @@ pub enum AnchorFailure {
     AutoHide,
     UnsupportedOrientation,
     Fullscreen,
+    Obscured,
     AccessibilityUnavailable,
     MissingTarget,
     AmbiguousTarget,
@@ -119,10 +183,11 @@ pub enum AnchorFailure {
 impl fmt::Display for AnchorFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::TaskbarUnavailable => "Primary taskbar unavailable.",
+            Self::TaskbarUnavailable => "Main notification-area taskbar unavailable.",
             Self::AutoHide => "Taskbar is set to automatically hide.",
-            Self::UnsupportedOrientation => "No horizontal primary taskbar is available.",
+            Self::UnsupportedOrientation => "No horizontal notification-area taskbar is available.",
             Self::Fullscreen => "Taskbar widget is hidden during fullscreen activity.",
+            Self::Obscured => "Taskbar widget is hidden behind foreground activity.",
             Self::AccessibilityUnavailable => {
                 "Windows taskbar accessibility information is unavailable."
             }
@@ -399,8 +464,9 @@ mod native {
     use windows_sys::{
         Win32::{
             Foundation::{HWND, RECT},
-            Graphics::Gdi::{
-                GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromWindow,
+            Graphics::{
+                Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
+                Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromWindow},
             },
             UI::{
                 HiDpi::GetDpiForWindow,
@@ -409,7 +475,7 @@ mod native {
                 },
                 WindowsAndMessaging::{
                     FindWindowExW, FindWindowW, GetClassNameW, GetForegroundWindow, GetShellWindow,
-                    GetWindowRect, GetWindowThreadProcessId, IsWindowVisible, MONITORINFOF_PRIMARY,
+                    GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
                 },
             },
         },
@@ -440,6 +506,7 @@ mod native {
         rect: Rect,
         window: Rect,
         monitor: Rect,
+        work_area: Rect,
         dpi: u32,
     }
 
@@ -476,10 +543,10 @@ mod native {
         }
     }
 
-    fn fullscreen_activity(taskbar: HWND, shell: HWND, monitor: Rect) -> bool {
+    fn foreground_frame(taskbar: HWND, shell: HWND) -> Option<Rect> {
         let foreground = unsafe { GetForegroundWindow() };
         if foreground.is_null() || foreground == taskbar || foreground == shell {
-            return false;
+            return None;
         }
         // Desktop WorkerW can fill the monitor after Show Desktop. It is
         // not a game/fullscreen app: require the same Shell process and
@@ -493,14 +560,27 @@ mod native {
                     "Progman" | "WorkerW"
                 )
             {
-                return false;
+                return None;
             }
         }
-        window_rect(foreground).is_some_and(|r| r.contains(monitor))
+        let mut frame = RECT::default();
+        let extended = unsafe {
+            DwmGetWindowAttribute(
+                foreground,
+                DWMWA_EXTENDED_FRAME_BOUNDS as u32,
+                (&mut frame as *mut RECT).cast(),
+                size_of::<RECT>() as u32,
+            )
+        };
+        visible_frame(
+            (extended >= 0).then(|| win_rect(frame)),
+            window_rect(foreground),
+        )
     }
 
     /// Read-only taskbar geometry, corroborated by the genuine Shell window,
-    /// official appbar position and primary monitor bounds. Never register
+    /// official appbar position and its actual monitor bounds (the main
+    /// shell bar can be moved to another display). Never register
     /// an appbar or send a state/position change to Windows.
     fn taskbar() -> Result<Taskbar, AnchorFailure> {
         let mut appbar = APPBARDATA {
@@ -536,21 +616,22 @@ mod native {
             ..Default::default()
         };
         let mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) };
-        if mon.is_null()
-            || unsafe { GetMonitorInfoW(mon, &mut monitor) } == 0
-            || monitor.dwFlags & MONITORINFOF_PRIMARY == 0
-        {
+        if mon.is_null() || unsafe { GetMonitorInfoW(mon, &mut monitor) } == 0 {
             return Err(AnchorFailure::TaskbarUnavailable);
         }
+        let work_area = win_rect(monitor.rcWork);
         let monitor = win_rect(monitor.rcMonitor);
         // A small per-monitor-aware frame difference is acceptable only
         // within both the official and actual taskbar rectangle.
         let rect = corroborated_bar(rect, actual, monitor, dpi_px(2, dpi))
             .ok_or(AnchorFailure::InvalidGeometry)?;
+        if !work_area_corroborates(rect, monitor, work_area, dpi_px(2, dpi)) {
+            return Err(AnchorFailure::InvalidGeometry);
+        }
         // A real foreground window filling the monitor takes priority over
         // the widget, including borderless games. Never force an overlay.
-        if fullscreen_activity(hwnd, shell, monitor) {
-            return Err(AnchorFailure::Fullscreen);
+        if let Some(conflict) = foreground_conflict(foreground_frame(hwnd, shell), monitor, None) {
+            return Err(conflict);
         }
         Ok(Taskbar {
             hwnd,
@@ -558,6 +639,7 @@ mod native {
             rect,
             window: actual,
             monitor,
+            work_area,
             dpi,
         })
     }
@@ -758,12 +840,16 @@ mod native {
         };
         if mon.is_null()
             || unsafe { GetMonitorInfoW(mon, &mut info) } == 0
-            || info.dwFlags & MONITORINFOF_PRIMARY == 0
-            || !anchor.same_geometry(window, win_rect(info.rcMonitor))
+            || !anchor.same_geometry(window, win_rect(info.rcMonitor), win_rect(info.rcWork))
         {
             return false;
         }
-        !fullscreen_activity(hwnd, shell, win_rect(info.rcMonitor))
+        foreground_conflict(
+            foreground_frame(hwnd, shell),
+            win_rect(info.rcMonitor),
+            Some(anchor.rect),
+        )
+        .is_none()
     }
 
     fn dpi_px(dip: i32, dpi: u32) -> i32 {
@@ -832,6 +918,13 @@ mod native {
         if taskbar()? != bar || start.elapsed() > MAX_QUERY_AGE {
             return Err(AnchorFailure::InvalidGeometry);
         }
+        if let Some(conflict) = foreground_conflict(
+            foreground_frame(bar.hwnd, unsafe { GetShellWindow() }),
+            bar.monitor,
+            Some(rect),
+        ) {
+            return Err(conflict);
+        }
         Ok((
             Anchor {
                 rect,
@@ -840,6 +933,7 @@ mod native {
                 shell_pid: bar.pid,
                 taskbar_window: bar.window,
                 monitor: bar.monitor,
+                work_area: bar.work_area,
             },
             index,
         ))
@@ -866,6 +960,12 @@ mod tests {
         right: 1920,
         bottom: 1080,
     };
+    const WORK: Rect = Rect {
+        left: 0,
+        top: 0,
+        right: 1920,
+        bottom: 1032,
+    };
     const BAR: Rect = Rect {
         left: 0,
         top: 1032,
@@ -891,6 +991,68 @@ mod tests {
     }
 
     #[test]
+    fn actual_monitor_and_reserved_work_area_are_independent_evidence() {
+        assert!(work_area_corroborates(BAR, MON, WORK, 2));
+        assert!(work_area_corroborates(BAR, MON, r(0, 0, 1920, 1034), 2));
+        assert!(!work_area_corroborates(BAR, MON, r(0, 0, 1920, 1035), 2));
+        assert!(!work_area_corroborates(BAR, MON, MON, 2)); // auto-hide
+        // Main notification bar may live on a non-primary, negative-origin
+        // display. Only actual HWND/appbar/monitor agreement matters.
+        let monitor = r(-2560, -1440, 0, 0);
+        let bar = r(-2560, -1440, 0, -1380);
+        let work = r(-2560, -1380, 0, 0);
+        assert_eq!(corroborated_bar(bar, bar, monitor, 2), Some(bar));
+        assert!(work_area_corroborates(bar, monitor, work, 2));
+        assert!(!work_area_corroborates(bar, monitor, monitor, 2));
+        assert!(!work_area_corroborates(bar, monitor, WORK, 2));
+    }
+
+    #[test]
+    fn foreground_visible_frame_ignores_invisible_resize_border_not_fullscreen() {
+        let thin_bar = r(0, 1076, 1920, 1080);
+        let real_maximized = r(0, 0, 1920, 1076);
+        let invisible_border = r(-8, -8, 1928, 1084);
+        assert!(invisible_border.contains(MON));
+        let frame = visible_frame(Some(real_maximized), Some(invisible_border)).unwrap();
+        assert!(!frame.contains(MON));
+        assert!(!frame.intersects(thin_bar));
+        assert!(
+            visible_frame(Some(MON), Some(invisible_border))
+                .unwrap()
+                .contains(MON)
+        );
+        assert!(
+            visible_frame(None, Some(invisible_border))
+                .unwrap()
+                .contains(MON)
+        );
+        assert_eq!(
+            visible_frame(Some(Rect::default()), Some(invisible_border)),
+            Some(invisible_border)
+        );
+        // A shell popup or other foreground app overlapping only the widget
+        // should still suppress it, even if it isn't fullscreen.
+        let slot = Some(r(1498, 1040, 1586, 1072));
+        assert_eq!(
+            foreground_conflict(Some(r(1500, 900, 1900, 1080)), MON, slot),
+            Some(AnchorFailure::Obscured)
+        );
+        assert_eq!(
+            foreground_conflict(Some(r(0, 0, 1920, 1032)), MON, slot),
+            None
+        );
+        assert_eq!(
+            foreground_conflict(Some(MON), MON, slot),
+            Some(AnchorFailure::Fullscreen)
+        );
+        assert_eq!(foreground_conflict(None, MON, slot), None);
+        assert_eq!(
+            visible_frame(Some(r(2500, 0, 2600, 100)), Some(invisible_border)),
+            Some(r(-8, -8, 2600, 1084))
+        );
+    }
+
+    #[test]
     fn a_moved_or_resized_bar_invalidates_cached_gap_even_when_it_contains_it() {
         let anchor = Anchor {
             rect: r(1498, 1040, 1586, 1072),
@@ -899,8 +1061,10 @@ mod tests {
             shell_pid: 42,
             taskbar_window: BAR,
             monitor: MON,
+            work_area: WORK,
         };
-        assert!(anchor.same_geometry(BAR, MON));
+        assert!(anchor.same_geometry(BAR, MON, WORK));
+        assert!(!anchor.same_geometry(BAR, MON, MON)); // auto-hide/work-area change
         // All three changed geometries still contain the old overlay.
         for changed in [
             r(0, 1024, 1920, 1080),
@@ -908,11 +1072,11 @@ mod tests {
             r(0, 1032, 1916, 1080),
         ] {
             assert!(changed.contains(anchor.rect));
-            assert!(!anchor.same_geometry(changed, MON));
+            assert!(!anchor.same_geometry(changed, MON, WORK));
         }
         let larger_monitor = r(0, 0, 1920, 1200);
         assert!(larger_monitor.contains(anchor.rect));
-        assert!(!anchor.same_geometry(BAR, larger_monitor));
+        assert!(!anchor.same_geometry(BAR, larger_monitor, WORK));
     }
 
     #[test]
@@ -924,6 +1088,7 @@ mod tests {
             shell_pid: 42,
             taskbar_window: BAR,
             monitor: MON,
+            work_area: WORK,
         };
         assert!(anchor.same_shell(1, Some(42), Some(42)));
         assert!(!anchor.same_shell(1, Some(43), Some(43)));

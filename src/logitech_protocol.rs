@@ -126,6 +126,27 @@ pub fn probe<F>(
     target: Target,
     report: Report,
     nonce: u8,
+    exchange: F,
+) -> Result<Option<BatteryReading>, ProbeError>
+where
+    F: FnMut(&Request) -> Option<Vec<u8>>,
+{
+    let ping_report = if matches!(target, Target::ReceiverSlot(_)) {
+        Report::Short
+    } else {
+        report
+    };
+    probe_with_ping_report(target, report, ping_report, nonce, exchange)
+}
+
+/// Select the ping report from the independently validated transport rather
+/// than assuming all receivers use the same report length. A long nonce ping
+/// is observed on Windows for C539 + G903 HERO (PeriHub issue #115).
+pub fn probe_with_ping_report<F>(
+    target: Target,
+    report: Report,
+    ping_report: Report,
+    nonce: u8,
     mut exchange: F,
 ) -> Result<Option<BatteryReading>, ProbeError>
 where
@@ -138,7 +159,6 @@ where
     // Nonzero software IDs, rotated between requests. ID 0 is reserved for
     // unsolicited notifications. Never put multiple requests in flight.
     let mut step = 0u8;
-    let receiver = target != 0xff;
     let mut query = |feature: u8, function: u8, parameters: [u8; 3], ping: Option<u8>| {
         let software_id = (nonce.wrapping_sub(1) % 15 + step) % 15 + 1;
         step += 1;
@@ -152,13 +172,7 @@ where
             parameters[1],
             parameters[2],
         ]);
-        // The C539 receiver's discovery ping is a short HID++ report,
-        // with actual feature getters on the normal long collection.
-        let request_report = if receiver && ping.is_some() {
-            Report::Short
-        } else {
-            report
-        };
+        let request_report = if ping.is_some() { ping_report } else { report };
         bytes[0] = request_report.id();
         let request = Request {
             bytes,
@@ -447,7 +461,7 @@ mod tests {
     }
 
     #[test]
-    fn g903_voltage_only_receiver_uses_short_ping_then_long_read_only_getters() {
+    fn other_receiver_uses_short_ping_then_long_read_only_getters() {
         let mut sent = Vec::new();
         let reading = probe(Target::ReceiverSlot(1), Report::Long, 7, |request| {
             sent.push(request.bytes().to_vec());
@@ -474,6 +488,51 @@ mod tests {
         assert_eq!(&sent[3][..7], &[0x11, 1, 0, 0x0a, 0x10, 1, 0]);
         assert_eq!(&sent[4][..7], &[0x11, 1, 6, 0x0b, 0, 0, 0]);
         assert!(sent[1..].iter().all(|r| r.len() == 20 && r[1] == 1));
+    }
+
+    #[test]
+    fn c539_g903_windows_long_ping_then_voltage_getters() {
+        // The Windows capture in PeriHub #115 reports the exact long ping
+        // 11 01 00 1b 00 00 5a and 04 02 5a response. Use a test nonce
+        // and current software ID while preserving that report framing.
+        let mut sent = Vec::new();
+        let reading = probe_with_ping_report(
+            Target::ReceiverSlot(1),
+            Report::Long,
+            Report::Long,
+            0x5a,
+            |req| {
+                sent.push(req.bytes().to_vec());
+                let payload = match sent.len() {
+                    1 => [4, 2, 0x5a],
+                    2 | 3 => [0; 3],
+                    4 => [6, 0, 2],
+                    5 => [0x0e, 0xdd, 0],
+                    _ => panic!("unexpected request"),
+                };
+                Some(response(req, payload))
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(reading.percent, Some(50));
+        assert!(reading.estimated);
+        assert!(sent.iter().all(|r| r.len() == 20 && r[..2] == [0x11, 1]));
+        assert_eq!(&sent[0][..7], &[0x11, 1, 0, 0x1f, 0, 0, 0x5a]);
+        assert_eq!(&sent[3][4..7], &[0x10, 0x01, 0]);
+        let mut calls = 0;
+        let failed = probe_with_ping_report(
+            Target::ReceiverSlot(1),
+            Report::Long,
+            Report::Long,
+            5,
+            |req| {
+                calls += 1;
+                Some(response(req, [4, 2, 6]))
+            },
+        );
+        assert_eq!(failed, Err(ProbeError::Unmatched));
+        assert_eq!(calls, 1);
     }
 
     #[test]

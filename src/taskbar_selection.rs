@@ -50,12 +50,21 @@ pub enum Selection {
 }
 
 fn auto_device(snapshot: &PeripheralSnapshot) -> Option<&PeripheralDevice> {
-    if snapshot.state != ScanState::Ready {
+    // A companion snapshot can remain ScanState::Ready after its monotonic
+    // source deadline. lowest_connected rejects that stale snapshot, but a
+    // fallback to its old connected row used to silently seed stale picks
+    // when the user first clicked Show device in Auto mode.
+    if snapshot.state != ScanState::Ready || !snapshot.source_fresh_at(std::time::Instant::now()) {
         return None;
     }
-    snapshot
-        .lowest_connected()
-        .or_else(|| snapshot.devices.iter().find(|d| d.is_connected()))
+    snapshot.lowest_connected().or_else(|| {
+        // Expiration may occur between the initial guard and the
+        // lowest-battery lookup; never fall back after the deadline.
+        snapshot
+            .source_fresh_at(std::time::Instant::now())
+            .then(|| snapshot.devices.iter().find(|d| d.is_connected()))
+            .flatten()
+    })
 }
 
 impl Selection {

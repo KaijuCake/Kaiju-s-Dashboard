@@ -144,7 +144,6 @@ const DEFERRED_PERIPHERAL_TIMER: usize = 13;
 const WINDOW_SETTLE_TIMER: usize = 14;
 const WINDOW_SETTLE_MS: u32 = 400;
 const WINDOW_SETTLE_RETRY_MS: u32 = 500;
-const WINDOW_SETTLE_MAX_WAIT_MS: u64 = 15_000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(usize)]
@@ -649,6 +648,9 @@ struct DevicesUi {
     last_checked: HWND,
     note: HWND,
     widget_status: HWND,
+    native_diagnostic: HWND,
+    battery_diagnostic: HWND,
+    window_diagnostic: HWND,
     taskbar_toggle: HWND,
     selection_auto: HWND,
     selection_clear: HWND,
@@ -674,6 +676,9 @@ impl DevicesUi {
             last_checked: label(content, "Last checked: never"),
             note: label(content, PERIPHERAL_SOURCE_NOTE),
             widget_status: label(content, "Taskbar battery: Off"),
+            native_diagnostic: label(content, "Native icon: off"),
+            battery_diagnostic: label(content, "Battery diagnostic: Off · auto · not read"),
+            window_diagnostic: label(content, "Window refresh: no move or resize yet"),
             taskbar_toggle: button(content, "Show battery", DEVICES_TASKBAR),
             selection_auto: button(content, "Auto pick", DEVICES_AUTO),
             selection_clear: button(content, "Clear picks", DEVICES_CLEAR),
@@ -706,6 +711,9 @@ impl DevicesUi {
         mark_label(result.last_checked, false, true);
         mark_label(result.note, false, true);
         mark_label(result.widget_status, false, true);
+        mark_label(result.native_diagnostic, false, true);
+        mark_label(result.battery_diagnostic, false, true);
+        mark_label(result.window_diagnostic, false, true);
         mark_label(result.selection_status, false, true);
         Ok(result)
     }
@@ -717,6 +725,9 @@ impl DevicesUi {
             self.last_checked,
             self.note,
             self.widget_status,
+            self.native_diagnostic,
+            self.battery_diagnostic,
+            self.window_diagnostic,
             self.taskbar_toggle,
             self.selection_auto,
             self.selection_clear,
@@ -773,6 +784,7 @@ struct Dashboard {
     #[cfg(test)]
     mock_startup_state: crate::startup::StartupState,
     taskbar_widget: Option<TaskbarWidget>,
+    widget_creation_error: bool,
     widget_timer_running: bool,
     widget_reading_fresh: bool,
     sidebar: bool,
@@ -799,8 +811,13 @@ struct Dashboard {
     window_sizing: bool,
     window_moved: bool,
     window_minimized: bool,
-    // (Earliest settled read, last opportunity to defer it.)
-    window_refresh_due: Option<(Instant, Instant)>,
+    // One pending intent. A long-lived draft pauses the timer, not the intent.
+    window_refresh_due: Option<Instant>,
+    window_refresh_waiting: bool,
+    window_refresh_running: bool,
+    window_refresh_failed: bool,
+    window_refresh_reads: Option<(Option<(String, String)>, Option<String>)>,
+    window_refresh_peripheral: Option<u64>,
     // Preserve the same keyboard target if an automatic read temporarily
     // disables it. Never restore it over a new user-selected target.
     window_refresh_focus: Option<(HWND, HWND, Page)>,
@@ -975,10 +992,7 @@ impl Dashboard {
             }
         }
         dashboard.update_selection_controls();
-        match TaskbarWidget::new(hwnd, SHOW_DEVICES_FROM_WIDGET) {
-            Ok(widget) => dashboard.taskbar_widget = Some(widget),
-            Err(e) => dashboard.set_status(&e),
-        }
+        dashboard.ensure_taskbar_widget();
         Ok(dashboard)
     }
 
@@ -1121,6 +1135,7 @@ impl Dashboard {
             #[cfg(test)]
             mock_startup_state: crate::startup::StartupState::Off,
             taskbar_widget: None,
+            widget_creation_error: false,
             widget_timer_running: false,
             widget_reading_fresh: false,
             sidebar: false,
@@ -1148,6 +1163,11 @@ impl Dashboard {
             window_moved: false,
             window_minimized: false,
             window_refresh_due: None,
+            window_refresh_waiting: false,
+            window_refresh_running: false,
+            window_refresh_failed: false,
+            window_refresh_reads: None,
+            window_refresh_peripheral: None,
             window_refresh_focus: None,
             refreshing: false,
             display_dirty: false,
@@ -1414,6 +1434,9 @@ impl Dashboard {
                 self.devices.last_checked,
                 self.devices.note,
                 self.devices.widget_status,
+                self.devices.native_diagnostic,
+                self.devices.battery_diagnostic,
+                self.devices.window_diagnostic,
                 self.devices.selection_status,
             ] {
                 SendMessageW(h, WM_SETFONT, meta_font as usize, 1);
@@ -1565,6 +1588,7 @@ impl Dashboard {
             }
         }
         self.observe_window_geometry();
+        self.ensure_taskbar_widget();
         self.schedule_display_refresh();
         if self.advanced.page == Page::Devices {
             self.devices.dirty |= self.devices.rendered_fresh != self.peripheral_reading_fresh();
@@ -1736,11 +1760,27 @@ impl Dashboard {
         }
     }
 
+    fn set_window_refresh_status(&self, reason: &str) {
+        set_text(
+            self.devices.window_diagnostic,
+            &format!("Window refresh: {reason}"),
+        );
+    }
+
     fn cancel_window_refresh(&mut self) {
         self.window_refresh_due = None;
+        self.window_refresh_waiting = false;
         unsafe {
             KillTimer(self.hwnd, WINDOW_SETTLE_TIMER);
         }
+    }
+
+    fn cancel_hidden_window_refresh(&mut self) {
+        if self.window_refresh_due.is_some() {
+            self.set_window_refresh_status("skipped · window hidden or minimized");
+        }
+        self.cancel_window_refresh();
+        self.window_refresh_focus = None;
     }
 
     fn window_refresh_visible(&self) -> bool {
@@ -1748,11 +1788,10 @@ impl Dashboard {
     }
 
     fn queue_window_refresh(&mut self) {
-        let now = Instant::now();
-        self.window_refresh_due = Some((
-            now + std::time::Duration::from_millis(u64::from(WINDOW_SETTLE_MS)),
-            now + std::time::Duration::from_millis(WINDOW_SETTLE_MAX_WAIT_MS),
-        ));
+        self.window_refresh_due =
+            Some(Instant::now() + std::time::Duration::from_millis(u64::from(WINDOW_SETTLE_MS)));
+        self.window_refresh_waiting = false;
+        self.set_window_refresh_status("requested · waiting for window to settle");
         unsafe {
             SetTimer(self.hwnd, WINDOW_SETTLE_TIMER, WINDOW_SETTLE_MS, None);
         }
@@ -1796,11 +1835,22 @@ impl Dashboard {
         }
     }
 
-    fn window_refresh_safe(&self) -> bool {
+    // A genuine staged choice or pending hardware operation must survive
+    // a window move. Reading the present mode/DDC alone is not a draft.
+    fn window_refresh_block(&self) -> Option<(&'static str, bool)> {
         let a = &self.advanced;
-        if self.layout_state != LayoutState::Idle
-            || self.map.dirty()
-            || self.map.dragging()
+        if self.layout_state != LayoutState::Idle {
+            return Some(("preview in progress", false));
+        }
+        if a.page == Page::Devices {
+            return self
+                .devices
+                .pending
+                .is_some()
+                .then_some(("battery read in progress", false));
+        }
+        if self.refreshing
+            || self.window_refresh_running
             || a.profiles_busy
             || a.ddc_busy
             || a.preset_busy
@@ -1811,35 +1861,38 @@ impl Dashboard {
                 .iter()
                 .flat_map(|card| &card.sliders)
                 .any(|s| s.pending.is_some())
-            || unsafe { GetCapture() } != null_mut()
         {
-            return false;
+            return Some(("display settings read or write in progress", false));
         }
-        // A selection, not just an applied change, is user work. Do not
-        // clear a draft or a device/mode read on the active page merely
-        // because the dashboard window was moved.
-        if combo_index(a.topology_mode).is_some()
-            || a.modes.as_ref().is_some_and(|(_, modes)| {
-                combo_index(a.mode_pick)
-                    .and_then(|i| modes.available.get(i))
-                    .is_some_and(|mode| *mode != modes.current)
-                    || a.page == Page::Displays
-            })
-            || a.ddc.as_ref().is_some_and(|(_, controls)| {
-                let changed = |combo, selection: &crate::ddc_controls::Selection| {
-                    combo_index(combo)
-                        .and_then(|i| selection.choices.get(i))
-                        .is_some_and(|choice| Some(choice.value) != selection.current)
-                };
-                changed(a.ddc_input, &controls.input)
-                    || changed(a.ddc_color, &controls.color)
-                    || a.page == Page::Monitors
-            })
-        {
-            return false;
+        if self.map.dragging() || unsafe { !GetCapture().is_null() } {
+            return Some(("pointer interaction in progress", true));
         }
-        // A dropped native combo is a live keyboard/pointer interaction.
-        ![
+        if self.map.dirty() {
+            return Some(("staged arrangement", false));
+        }
+        let topology_draft = self
+            .selected_topology_action()
+            .is_some_and(|action| self.topology_can_change(&action))
+            || (combo_index(a.topology_mode) == Some(1)
+                && combo_index(a.topology_source).is_none()
+                && !self.topology_sources().is_empty());
+        let mode_draft = a.modes.as_ref().is_some_and(|(_, modes)| {
+            combo_index(a.mode_pick)
+                .and_then(|i| modes.available.get(i))
+                .is_some_and(|mode| *mode != modes.current)
+        });
+        let ddc_draft = a.ddc.as_ref().is_some_and(|(_, controls)| {
+            let changed = |combo, selection: &crate::ddc_controls::Selection| {
+                combo_index(combo)
+                    .and_then(|i| selection.choices.get(i))
+                    .is_some_and(|choice| Some(choice.value) != selection.current)
+            };
+            changed(a.ddc_input, &controls.input) || changed(a.ddc_color, &controls.color)
+        });
+        if topology_draft || mode_draft || ddc_draft {
+            return Some(("unapplied display setting", false));
+        }
+        if [
             self.first,
             self.second,
             a.topology_display,
@@ -1856,57 +1909,94 @@ impl Dashboard {
         ]
         .into_iter()
         .any(|h| unsafe { SendMessageW(h, CB_GETDROPPEDSTATE, 0, 0) != 0 })
+        {
+            return Some(("selection menu open", true));
+        }
+        None
+    }
+
+    fn resume_window_refresh(&mut self) {
+        // Worker completion, selection changes and map reset can resolve a
+        // deferred intent. No repeating timer is left running for a long-lived
+        // staged edit (or a blocked worker).
+        if self.window_refresh_waiting
+            && self.window_refresh_due.is_some()
+            && !self.window_sizing
+            && self.window_refresh_visible()
+            && self.window_refresh_block().is_none()
+        {
+            self.queue_window_refresh();
+        }
     }
 
     fn window_refresh_tick(&mut self) {
-        let Some((due, expires)) = self.window_refresh_due else {
+        let Some(due) = self.window_refresh_due else {
             unsafe {
                 KillTimer(self.hwnd, WINDOW_SETTLE_TIMER);
             }
             return;
         };
         if self.window_sizing || !self.window_refresh_visible() {
+            self.cancel_hidden_window_refresh();
+            return;
+        }
+        if Instant::now() < due {
+            return; // old queued WM_TIMER after resetting the timer
+        }
+        if self.advanced.page != Page::Devices && self.suppress_auto_refresh {
             self.cancel_window_refresh();
+            self.set_window_refresh_status("skipped · manual display refresh required");
             return;
         }
-        let now = Instant::now();
-        if now < due {
-            // A queued old WM_TIMER can survive resetting the native timer.
-            // The monotonic deadline, not delivery alone, proves settlement.
-            return;
-        }
-        if now >= expires || (self.advanced.page != Page::Devices && self.suppress_auto_refresh) {
-            self.cancel_window_refresh();
-            return;
-        }
-        // Refresh already running is sufficient; don't request a second read
-        // for the same settle. Existing hotplug/revert refreshes have priority.
-        if self.refreshing
-            || (self.advanced.page == Page::Devices && self.devices.pending.is_some())
-        {
-            self.cancel_window_refresh();
-            return;
-        }
-        if !self.window_refresh_safe() {
-            self.window_refresh_due = Some((
-                now + std::time::Duration::from_millis(u64::from(WINDOW_SETTLE_RETRY_MS)),
-                expires,
-            ));
-            unsafe {
-                SetTimer(self.hwnd, WINDOW_SETTLE_TIMER, WINDOW_SETTLE_RETRY_MS, None);
+        if let Some((reason, retry)) = self.window_refresh_block() {
+            self.set_window_refresh_status(&format!("deferred · {reason}"));
+            self.window_refresh_waiting = true;
+            if retry {
+                self.window_refresh_due = Some(
+                    Instant::now()
+                        + std::time::Duration::from_millis(u64::from(WINDOW_SETTLE_RETRY_MS)),
+                );
+                unsafe {
+                    SetTimer(self.hwnd, WINDOW_SETTLE_TIMER, WINDOW_SETTLE_RETRY_MS, None);
+                }
+            } else {
+                unsafe {
+                    KillTimer(self.hwnd, WINDOW_SETTLE_TIMER);
+                }
             }
             return;
         }
         self.cancel_window_refresh();
-        // Taskbar anchor uses actual current native geometry; no device scan
-        // merely to reposition the already-enabled widget.
         self.sync_widget_timer();
         if self.advanced.page == Page::Devices {
             self.request_peripherals();
+            self.window_refresh_peripheral = self.devices.pending;
+            self.set_window_refresh_status(if self.window_refresh_peripheral.is_some() {
+                "reading batteries"
+            } else {
+                "skipped · battery scan unavailable"
+            });
         } else {
             let page = self.advanced.page;
             let focus = unsafe { GetFocus() };
             let preserve = !focus.is_null() && unsafe { IsChild(self.hwnd, focus) != 0 };
+            // A previously loaded present-mode or DDC read must not block
+            // refresh forever. Re-read only the same physical identity after
+            // the global inventory has been validated; never reuse capabilities.
+            let mode = self.advanced.modes.as_ref().and_then(|(device, _)| {
+                self.selected_mode_target()
+                    .filter(|m| m.device_name == *device)
+                    .map(|m| (m.id.clone(), m.device_name.clone()))
+            });
+            let ddc = self.advanced.ddc.as_ref().and_then(|(id, _)| {
+                self.selected_ddc_target()
+                    .filter(|m| m.id == *id)
+                    .map(|m| m.id.clone())
+            });
+            self.window_refresh_reads = Some((mode, ddc));
+            self.window_refresh_running = true;
+            self.window_refresh_failed = false;
+            self.set_window_refresh_status("reading display settings");
             self.refresh_devices();
             if preserve && self.refreshing {
                 self.window_refresh_focus = Some((focus, unsafe { GetFocus() }, page));
@@ -1914,8 +2004,55 @@ impl Dashboard {
         }
     }
 
+    fn finish_window_refresh(&mut self) {
+        if !self.window_refresh_running || self.refreshing {
+            return;
+        }
+        if let Some((mode, ddc)) = self.window_refresh_reads.take() {
+            if self.display_dirty || self.layout_state != LayoutState::Idle {
+                self.window_refresh_failed = true;
+            } else if self.window_refresh_visible() {
+                if let Some((id, device)) = mode
+                    && self.map_fresh
+                    && self
+                        .selected_mode_target()
+                        .is_some_and(|m| m.id == id && m.device_name == device)
+                {
+                    self.advanced.modes_loading = true;
+                    set_text(
+                        self.advanced.mode_note,
+                        "Refreshing supported display modes…",
+                    );
+                    self.worker.submit(Command::ReadModes {
+                        expected: self.advanced.tiles.clone(),
+                        device_name: device,
+                    });
+                }
+                if let Some(id) = ddc
+                    && self
+                        .selected_ddc_target()
+                        .is_some_and(|m| m.id == id && m.connection != "Built-in")
+                {
+                    self.advanced.ddc_busy = true;
+                    set_text(self.advanced.ddc_note, "Refreshing monitor controls…");
+                    self.worker.submit(Command::ReadDdc { id });
+                }
+                self.update_arrangement();
+            }
+        }
+        if self.advanced.modes_loading || self.advanced.ddc_busy {
+            return;
+        }
+        self.window_refresh_running = false;
+        self.set_window_refresh_status(if self.window_refresh_failed {
+            "completed · some display reads unavailable"
+        } else {
+            "completed · display settings"
+        });
+    }
+
     fn restore_window_refresh_focus(&mut self) {
-        if self.refreshing {
+        if self.refreshing || self.window_refresh_running {
             return;
         }
         let Some((original, fallback, page)) = self.window_refresh_focus.take() else {
@@ -1942,6 +2079,11 @@ impl Dashboard {
             || self.advanced.preset_busy
         {
             return;
+        }
+        if self.window_refresh_due.is_some() {
+            self.set_window_refresh_status("requested · combined with display refresh");
+            self.window_refresh_running = true;
+            self.window_refresh_failed = false;
         }
         self.cancel_window_refresh();
         self.suppress_auto_refresh = false;
@@ -2566,6 +2708,9 @@ impl Dashboard {
                             self.map.set_tiles(tiles);
                         }
                         Err(error) => {
+                            if self.window_refresh_running {
+                                self.window_refresh_failed = true;
+                            }
                             // Keep the last useful visual snapshot, but do not allow writes.
                             self.map_fresh = false;
                             self.advanced.tiles.clear();
@@ -2627,7 +2772,12 @@ impl Dashboard {
                 Event::Modes {
                     device_name,
                     result,
-                } => self.modes_result(device_name, result),
+                } => {
+                    if self.window_refresh_running && result.is_err() {
+                        self.window_refresh_failed = true;
+                    }
+                    self.modes_result(device_name, result);
+                }
                 Event::LayoutProfiles(result) => self.profiles_result(result),
                 Event::Presets(result) => self.presets_result(result),
                 Event::PresetFinished(result) => {
@@ -2640,7 +2790,12 @@ impl Dashboard {
                 Event::Peripherals { generation, result } => {
                     self.peripherals_result(generation, result)
                 }
-                Event::Ddc { id, result } => self.ddc_result(id, result),
+                Event::Ddc { id, result } => {
+                    if self.window_refresh_running && result.is_err() {
+                        self.window_refresh_failed = true;
+                    }
+                    self.ddc_result(id, result);
+                }
                 Event::DdcChanged {
                     id,
                     control,
@@ -2653,6 +2808,9 @@ impl Dashboard {
                     self.update_advanced_controls();
                 }
                 Event::Topology(result) => {
+                    if self.window_refresh_running && result.is_err() {
+                        self.window_refresh_failed = true;
+                    }
                     if self.advanced.topology_invalidated {
                         self.advanced.topology_loading = false;
                     } else {
@@ -2717,6 +2875,9 @@ impl Dashboard {
                     self.schedule_display_refresh();
                 }
                 Event::Error(error) => {
+                    if self.window_refresh_running {
+                        self.window_refresh_failed = true;
+                    }
                     // Event::Error is the monitor inventory read failing.
                     // Keep the previous visual snapshot for context, but
                     // never make its stale controls editable. A persistent
@@ -2758,7 +2919,9 @@ impl Dashboard {
                 }
             }
         }
+        self.finish_window_refresh();
         self.restore_window_refresh_focus();
+        self.resume_window_refresh();
         if more {
             unsafe {
                 PostMessageW(self.hwnd, WORKER_READY, 0, 0);
@@ -4823,6 +4986,31 @@ impl Dashboard {
             );
         l.place(d.widget_status, inside, y, w, widget_h);
         y += widget_h + self.px(dt::RELATED);
+        for (handle, longest) in [
+            (
+                d.native_diagnostic,
+                "Native icon: Windows accepted notification icon; location not reported (check hidden icons). Strip: no confirmed free space.",
+            ),
+            (
+                d.battery_diagnostic,
+                "Battery diagnostic: enabled · custom 64 · previous readings / scan pending",
+            ),
+            (
+                d.window_diagnostic,
+                "Window refresh: deferred · display settings or preview in progress",
+            ),
+        ] {
+            let h = self
+                .v(dt::META.line)
+                .max(self.text_size(handle, longest, Some(w)).cy)
+                .max(
+                    self.text_size(handle, &read_control_caption(handle), Some(w))
+                        .cy,
+                );
+            l.place(handle, inside, y, w, h);
+            y += h + self.px(dt::MICRO);
+        }
+        y += self.px(dt::RELATED);
         // Three explicit local preference actions, with measured compact
         // stacking rather than truncating captions at large system text.
         let selection_buttons = [d.taskbar_toggle, d.selection_auto, d.selection_clear];
@@ -4927,6 +5115,26 @@ impl Dashboard {
             && !self.selection_load_failed
             && self.battery_tray_enabled()
             && !matches!(&self.devices.selection, Selection::Custom(picks) if picks.is_empty())
+    }
+
+    fn ensure_taskbar_widget(&mut self) {
+        // Constructor failures used to be written only into the startup
+        // footer and immediately erased by Refresh. Retry only when explicitly
+        // enabled and a meaningful user/system event occurs, never every poll.
+        #[cfg(not(test))]
+        if self.taskbar_widget.is_none()
+            && self.widget_preference_ready()
+            && self.devices.refresh_gate.allows_polling()
+        {
+            match TaskbarWidget::new(self.hwnd, SHOW_DEVICES_FROM_WIDGET) {
+                Ok(widget) => {
+                    self.taskbar_widget = Some(widget);
+                    self.widget_creation_error = false;
+                    self.update_taskbar_widget();
+                }
+                Err(_) => self.widget_creation_error = true,
+            }
+        }
     }
 
     fn widget_enabled(&self) -> bool {
@@ -5066,6 +5274,7 @@ impl Dashboard {
             return;
         }
         self.devices.selection = next;
+        self.ensure_taskbar_widget();
         self.update_selection_controls();
         self.update_taskbar_widget();
         self.sync_widget_timer();
@@ -5140,13 +5349,51 @@ impl Dashboard {
         } else if !self.battery_tray_enabled() {
             "Taskbar battery: Off"
         } else if matches!(&self.devices.selection, Selection::Custom(picks) if picks.is_empty()) {
-            "Taskbar battery: no devices picked"
+            "Taskbar battery: enabled, no devices picked. Choose Auto pick or Show device."
         } else if let Some(widget) = self.taskbar_widget.as_ref() {
             widget.availability()
+        } else if self.widget_creation_error {
+            "Taskbar battery: icon setup failed. Reopen the dashboard to retry."
         } else {
             "Taskbar battery is unavailable on this Windows session."
         };
         set_text(self.devices.widget_status, text);
+        let native = if let Some(widget) = self.taskbar_widget.as_ref() {
+            widget.diagnostics()
+        } else if self.widget_creation_error {
+            "Native icon: initialization failed; no registration confirmed.".into()
+        } else {
+            "Native icon: not initialized.".into()
+        };
+        set_text(self.devices.native_diagnostic, &native);
+        let preference = if self.preference_load_failed {
+            "unavailable"
+        } else if self.battery_tray_enabled() {
+            "enabled"
+        } else {
+            "off"
+        };
+        let selection = if self.selection_load_failed {
+            "picks unavailable".into()
+        } else {
+            match &self.devices.selection {
+                Selection::Auto => "auto pick".into(),
+                Selection::Custom(picks) => format!("custom {} picks", picks.len()),
+            }
+        };
+        let scan = if self.devices.pending.is_some() {
+            "scan pending"
+        } else if self.peripheral_reading_fresh() {
+            "current battery reading"
+        } else if self.devices.checked_at.is_some() {
+            "previous reading / unavailable"
+        } else {
+            "no current reading"
+        };
+        set_text(
+            self.devices.battery_diagnostic,
+            &format!("Battery diagnostic: {preference} · {selection} · {scan}"),
+        );
     }
 
     fn sync_widget_timer(&mut self) {
@@ -5160,10 +5407,8 @@ impl Dashboard {
                 .as_ref()
                 .is_some_and(TaskbarWidget::cleanup_pending);
         if timer_needed && !self.widget_timer_running {
-            self.widget_timer_running = true;
-            unsafe {
-                SetTimer(self.hwnd, WIDGET_TIMER, WIDGET_POLL_MS, None);
-            }
+            self.widget_timer_running =
+                unsafe { SetTimer(self.hwnd, WIDGET_TIMER, WIDGET_POLL_MS, None) } != 0;
         } else if !timer_needed && self.widget_timer_running {
             self.widget_timer_running = false;
             unsafe {
@@ -5188,6 +5433,9 @@ impl Dashboard {
         let checked = self.devices.checked_at.take().is_some();
         let canceled = self.devices.pending.take().is_some();
         if canceled {
+            if self.window_refresh_peripheral.take().is_some() {
+                self.set_window_refresh_status("skipped · battery inventory changed");
+            }
             self.devices.generation = self.devices.generation.wrapping_add(1);
             self.worker.submit(Command::CancelPeripherals);
         }
@@ -5217,6 +5465,7 @@ impl Dashboard {
 
     fn peripheral_resume(&mut self) {
         self.devices.refresh_gate.resume();
+        self.ensure_taskbar_widget();
         self.invalidate_peripheral_inventory();
         // Even without a matching suspend message, do not reuse the old
         // taskbar accessory geometry or pre-resume battery report.
@@ -5263,6 +5512,9 @@ impl Dashboard {
                 self.update_taskbar_widget();
             }
             if self.devices.pending.take().is_some() {
+                if self.window_refresh_peripheral.take().is_some() {
+                    self.set_window_refresh_status("skipped · battery scan canceled");
+                }
                 self.devices.generation = self.devices.generation.wrapping_add(1);
                 self.worker.submit(Command::CancelPeripherals);
                 self.update_peripheral_text();
@@ -5274,13 +5526,18 @@ impl Dashboard {
         if !self.peripheral_interest() || self.devices.pending.is_some() {
             return;
         }
-        if self.advanced.page == Page::Devices {
+        let combined = self.advanced.page == Page::Devices && self.window_refresh_due.is_some();
+        if combined {
             self.cancel_window_refresh();
         }
         self.devices.refresh_gate.clear_request();
         self.devices.generation = self.devices.generation.wrapping_add(1);
         let generation = self.devices.generation;
         self.devices.pending = Some(generation);
+        if combined {
+            self.window_refresh_peripheral = Some(generation);
+            self.set_window_refresh_status("reading batteries · combined with device refresh");
+        }
         self.worker.submit(Command::ReadPeripherals { generation });
         self.update_peripheral_text();
         self.update_taskbar_widget();
@@ -5334,6 +5591,7 @@ impl Dashboard {
             note
         };
         set_text(d.note, &note);
+        self.update_widget_status();
     }
 
     fn expire_peripheral_readings(&mut self) {
@@ -5486,6 +5744,7 @@ impl Dashboard {
             self.set_status(&e);
             return;
         }
+        self.ensure_taskbar_widget();
         self.update_taskbar_widget();
         self.sync_widget_timer();
         self.sync_peripheral_polling();
@@ -5493,12 +5752,16 @@ impl Dashboard {
         if self.advanced.page == Page::Devices {
             self.reflow();
         }
-        if enabled && self.taskbar_widget.is_none() {
-            self.set_status("Taskbar battery is unavailable on this Windows session.");
-        } else if enabled {
+        if enabled
+            && matches!(&self.devices.selection, Selection::Custom(picks) if picks.is_empty())
+        {
+            self.set_status("Battery display enabled, but no devices selected. Choose Auto pick or Show device.");
+        } else if enabled && self.taskbar_widget.is_none() {
             self.set_status(
-                "Taskbar battery enabled. If the compact strip cannot fit, look for the battery icon in the notification area or Show hidden icons.",
+                "Battery display enabled, but icon setup failed. Reopen the dashboard to retry.",
             );
+        } else if enabled {
+            self.set_status("Battery display enabled. See Devices for actual icon status; Windows controls notification-area placement.");
         } else {
             self.set_status("Taskbar battery disabled.");
         }
@@ -5523,6 +5786,16 @@ impl Dashboard {
         // content should keep its native card handles and keyboard focus.
         self.devices.dirty |= !self.devices.snapshot.same_content(&snapshot);
         self.devices.snapshot = snapshot;
+        if self.window_refresh_peripheral == Some(generation) {
+            self.window_refresh_peripheral = None;
+            self.set_window_refresh_status(
+                if matches!(self.devices.snapshot.state, ScanState::Ready) {
+                    "completed · battery reading"
+                } else {
+                    "completed · battery reading unavailable"
+                },
+            );
+        }
         self.devices.dirty |= self.devices.rendered_fresh != self.peripheral_reading_fresh();
         self.update_peripheral_text();
         self.update_taskbar_widget();
@@ -6141,6 +6414,11 @@ impl Dashboard {
         if notification == CBN_SELCHANGE as u16 {
             match id {
                 TOPOLOGY_DISPLAY | TOPOLOGY_MODE => {
+                    if id == TOPOLOGY_DISPLAY {
+                        unsafe {
+                            SendMessageW(self.advanced.topology_mode, CB_SETCURSEL, usize::MAX, 0);
+                        }
+                    }
                     self.rebuild_topology_sources();
                     self.update_topology_note();
                     self.reflow();
@@ -7068,12 +7346,12 @@ unsafe extern "system" fn window_proc(
                 dashboard.sync_map_selection();
                 dashboard.update_map_controls();
                 dashboard.update_advanced_controls();
+                dashboard.resume_window_refresh();
             }
             REVEAL_FOCUS if wparam == GetFocus() as usize => dashboard.reveal_focus(GetFocus()),
             WM_CLOSE => {
                 dashboard.map.cancel_drag();
-                dashboard.cancel_window_refresh();
-                dashboard.window_refresh_focus = None;
+                dashboard.cancel_hidden_window_refresh();
                 ShowWindow(hwnd, SW_HIDE);
                 dashboard.revert_hidden_preview();
                 dashboard.sync_peripheral_polling();
@@ -7109,7 +7387,7 @@ unsafe extern "system" fn window_proc(
                 dashboard.map.cancel_drag();
                 if wparam as u32 == SIZE_MINIMIZED {
                     dashboard.window_minimized = true;
-                    dashboard.cancel_window_refresh();
+                    dashboard.cancel_hidden_window_refresh();
                     dashboard.revert_hidden_preview();
                 } else {
                     dashboard.reflow();
@@ -7119,8 +7397,7 @@ unsafe extern "system" fn window_proc(
             }
             WM_SHOWWINDOW => {
                 if wparam == 0 {
-                    dashboard.cancel_window_refresh();
-                    dashboard.window_refresh_focus = None;
+                    dashboard.cancel_hidden_window_refresh();
                     dashboard.window_geometry = dashboard.read_window_geometry();
                 } else {
                     dashboard.observe_window_geometry();
@@ -7284,8 +7561,7 @@ unsafe extern "system" fn window_proc(
             }
             WM_COMMAND if wparam as u16 == IDCANCEL as u16 => {
                 dashboard.map.cancel_drag();
-                dashboard.cancel_window_refresh();
-                dashboard.window_refresh_focus = None;
+                dashboard.cancel_hidden_window_refresh();
                 ShowWindow(hwnd, SW_HIDE);
                 dashboard.revert_hidden_preview();
                 dashboard.sync_peripheral_polling();
@@ -7293,20 +7569,26 @@ unsafe extern "system" fn window_proc(
             WM_COMMAND if (DEVICES_TASKBAR..=DEVICE_TASKBAR_TOGGLE).contains(&(wparam as u16)) => {
                 dashboard.device_selection_command(wparam, lparam as HWND);
             }
-            WM_COMMAND => dashboard.command(wparam),
-            WM_HSCROLL if lparam != 0 => dashboard.slider_changed(lparam as HWND),
+            WM_COMMAND => {
+                dashboard.command(wparam);
+                dashboard.resume_window_refresh();
+            }
+            WM_HSCROLL if lparam != 0 => {
+                dashboard.slider_changed(lparam as HWND);
+                dashboard.resume_window_refresh();
+            }
             WM_VSCROLL if lparam == 0 => dashboard.scroll_message(wparam),
             WM_MOUSEWHEEL => dashboard.scroll_wheel(wparam, lparam),
             WM_KEYDOWN if wparam == VK_ESCAPE as usize => {
                 dashboard.map.cancel_drag();
-                dashboard.cancel_window_refresh();
-                dashboard.window_refresh_focus = None;
+                dashboard.cancel_hidden_window_refresh();
                 ShowWindow(hwnd, SW_HIDE);
                 dashboard.revert_hidden_preview();
                 dashboard.sync_peripheral_polling();
             }
             _ if msg == dashboard.taskbar_created && dashboard.taskbar_created != 0 => {
                 dashboard.add_tray_icon();
+                dashboard.ensure_taskbar_widget();
                 let fresh = dashboard.peripheral_reading_fresh();
                 if let Some(widget) = dashboard.taskbar_widget.as_mut() {
                     if !fresh {
@@ -7315,6 +7597,7 @@ unsafe extern "system" fn window_proc(
                     widget.explorer_restarted();
                 }
                 dashboard.sync_widget_timer();
+                dashboard.sync_peripheral_polling();
             }
             _ => {
                 // DefWindowProc synchronously sends WM_SIZE/WM_MOVE from
