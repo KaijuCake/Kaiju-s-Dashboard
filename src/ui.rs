@@ -4582,11 +4582,11 @@ impl Dashboard {
     fn toggle_peripheral_tray(&mut self) {
         let enabled = !self.battery_tray_enabled();
         if enabled && self.selection_load_failed {
-            self.set_status("Saved taskbar picks unavailable. Restart before enabling the widget.");
+            self.set_status("Saved picks unavailable. Restart.");
             return;
         }
         if self.preference_load_failed {
-            self.set_status("Taskbar battery preference unavailable. Restart to retry.");
+            self.set_status("Battery preferences unavailable.");
             return;
         }
         let result = match self.battery_preference.as_mut() {
