@@ -78,7 +78,7 @@ jobs:
           retention-days: 14
 
   publish-peripheral-beta:
-    name: Publish the reviewed peripheral-battery beta
+    name: Publish the reviewed v0.1.5 beta
     needs: [checks-linux, checks-windows]
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
@@ -86,11 +86,11 @@ jobs:
     permissions:
       contents: write
     concurrency:
-      group: dashboard-release-v0.1.4-beta.1
+      group: dashboard-release-v0.1.5-beta.1
       cancel-in-progress: false
     env:
       # Intentional one-shot release. Updating this tag is a separate release decision.
-      BETA_TAG: v0.1.4-beta.1
+      BETA_TAG: v0.1.5-beta.1
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -137,5 +137,5 @@ jobs:
 
           gh release create "$BETA_TAG" "$zip" "$zip.sha256" \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" "${verify[@]}" \
-            --title "Kaiju's Dashboard — Unified UI and peripheral battery beta (Windows)" --prerelease --latest=false \
-            --notes "Portable v0.1.4 beta for 64-bit Windows 10/11. Includes the unified accessible design, improved native sliders, Devices battery status, optional notification-area battery indicator, and read-only BatteryHub status snapshot interoperability. Retains saved arrangements, Windows audio, linked brightness, presets, modes, input/color choices, and timed rollback. Quit the old tray instance first, extract the ZIP, and open kaijus-dashboard.exe. No installer, bundled BatteryHub executable, or startup changes. Unsigned beta; SHA-256 provided. Native automated tests use mock devices, not actual monitor, audio or peripheral hardware. See the README for compatibility limitations."
+            --title "Kaiju's Dashboard — Adaptive UI and selectable device batteries (Windows)" --prerelease --latest=false \
+            --notes "Portable v0.1.5 beta for 64-bit Windows 10/11. Includes the adaptive Apple-inspired sidebar and compact navigation, responsive native controls and sliders, read-only Logitech HID++ battery reporting on compatible direct devices and selected receivers, and a visible taskbar widget with selectable device icons and battery readbacks. The widget shows only devices that fit in a verified vacant taskbar gap, or hides if Windows cannot provide a safe position. Optional BatteryHub snapshot interoperability remains read-only. Retains saved arrangements, Windows audio, linked brightness, presets, modes, input/color choices, and timed rollback. Quit the old tray instance first, extract the ZIP, and open kaijus-dashboard.exe. No installer, bundled BatteryHub executable, or startup changes. Unsigned beta; SHA-256 provided. Native automated tests use mock devices, not actual monitor, audio or peripheral hardware. Actual Logitech model/receiver compatibility and real taskbar placement depend on Windows and firmware; see the README for limitations."
