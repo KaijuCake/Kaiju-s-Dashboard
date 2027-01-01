@@ -2780,7 +2780,7 @@ impl Dashboard {
     }
 
     fn slider_value_width(&self, hwnd: HWND) -> i32 {
-        self.v(64)
+        self.px(64)
             .max(self.text_size(hwnd, "100%", None).cx + self.px(dt::RELATED))
     }
 
@@ -2915,19 +2915,40 @@ impl Dashboard {
                 y += row + self.px(dt::RELATED);
             } else {
                 let available = (w - value_w - gap).max(0);
-                let label_h = line.max(
-                    self.text_size(
-                        slider.label,
-                        &read_control_caption(slider.label),
-                        Some(available),
-                    )
-                    .cy,
-                );
-                l.place(slider.label, inside, y, available, label_h);
-                l.place(slider.value, inside + w - value_w, y, value_w, line);
-                y += label_h + self.px(dt::MICRO);
-                l.place(slider.track, inside, y, w, row);
-                y += row + self.px(dt::RELATED);
+                let caption = read_control_caption(slider.label);
+                let natural = self.text_size(slider.label, &caption, None).cx;
+                if natural <= available {
+                    // Compact row, but the entire caption and numeric
+                    // readback still fit side by side above the track.
+                    let label_h =
+                        line.max(self.text_size(slider.label, &caption, Some(available)).cy);
+                    l.place(slider.label, inside, y, available, label_h);
+                    l.place(slider.value, inside + w - value_w, y, value_w, line);
+                    y += label_h + self.px(dt::MICRO);
+                    l.place(slider.track, inside, y, w, row);
+                    y += row + self.px(dt::RELATED);
+                } else {
+                    // Large text: preserve the full label line rather than
+                    // allocating less space than its unbroken word needs.
+                    let label_h = line.max(self.text_size(slider.label, &caption, Some(w)).cy);
+                    l.place(slider.label, inside, y, w, label_h);
+                    y += label_h + self.px(dt::MICRO);
+                    if available >= self.px(112) {
+                        l.place(slider.track, inside, y, available, row);
+                        l.place(
+                            slider.value,
+                            inside + w - value_w,
+                            y + (row - line) / 2,
+                            value_w,
+                            line,
+                        );
+                    } else {
+                        l.place(slider.value, inside + w - value_w, y, value_w, line);
+                        y += line + self.px(dt::MICRO);
+                        l.place(slider.track, inside, y, w, row);
+                    }
+                    y += row + self.px(dt::RELATED);
+                }
             }
         }
         if card.sliders.is_empty() && card.details.is_none() {
@@ -3579,7 +3600,7 @@ impl Dashboard {
                 y += slider_row + self.px(dt::ROW_GAP);
             }
             FieldRow::Stacked { field, action } => {
-                if field.width >= self.v(112) + value_w + value_gap {
+                if field.width >= self.px(112) + value_w + value_gap {
                     let track_w = (field.width - value_w - value_gap).max(0);
                     l.place(a.audio_track, inside + field.x, y, track_w, slider_row);
                     l.place(
