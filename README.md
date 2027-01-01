@@ -4,14 +4,14 @@ A small, native Windows control center for multi-monitor setups. It uses the Win
 
 ## Download for Windows
 
-### [⬇ Download Kaiju's Dashboard for Windows (64-bit)](https://github.com/KaijuCake/Kaiju-s-Dashboard/releases/download/v0.1.2-beta.1/KaijusDashboard-Windows-x64.zip)
+### [⬇ Download Kaiju's Dashboard for Windows (64-bit)](https://github.com/KaijuCake/Kaiju-s-Dashboard/releases/download/v0.1.4-beta.1/KaijusDashboard-Windows-x64.zip)
 
 1. Download the ZIP and choose **Extract All**.
 2. Open `kaijus-dashboard.exe` in the extracted folder.
 
 Works on 64-bit Windows 10 and 11. No installer is needed. If replacing a running version, right-click its notification-area icon and choose **Quit** first.
 
-This is an unsigned beta, so Windows may show a publisher warning. Review the source or verify the download's [SHA-256 checksum](https://github.com/KaijuCake/Kaiju-s-Dashboard/releases/download/v0.1.2-beta.1/KaijusDashboard-Windows-x64.zip.sha256) before running it. See the [beta release page](https://github.com/KaijuCake/Kaiju-s-Dashboard/releases/tag/v0.1.2-beta.1) for release notes. If the new beta is still building, the [previous beta](https://github.com/KaijuCake/Kaiju-s-Dashboard/releases/tag/v0.1.1-beta.1) remains available.
+This is an unsigned beta, so Windows may show a publisher warning. Review the source or verify the download's [SHA-256 checksum](https://github.com/KaijuCake/Kaiju-s-Dashboard/releases/download/v0.1.4-beta.1/KaijusDashboard-Windows-x64.zip.sha256) before running it. See the [beta release page](https://github.com/KaijuCake/Kaiju-s-Dashboard/releases/tag/v0.1.4-beta.1) for release notes. If the new beta is still building, the [previous beta](https://github.com/KaijuCake/Kaiju-s-Dashboard/releases/tag/v0.1.2-beta.1) remains available.
 
 ## What it does
 
@@ -29,6 +29,12 @@ This is an unsigned beta, so Windows may show a publisher warning. Review the so
 ### Windows audio
 - Adjust and mute active Windows playback endpoints such as headphones, laptop speakers, and monitor audio output. System volume is independent of monitor hardware gain. The default multimedia endpoint is identified but never changed by the dashboard.
 
+### Peripheral batteries
+- Open **Devices** to see discovered Bluetooth and other peripherals, with battery percentages only when Windows reports a valid value. A USB receiver may expose the battery of its accessory through Windows; many proprietary receivers, wired devices and some Bluetooth devices do not. Missing battery data is shown as unavailable, and older readings after a failed check are labeled stale.
+- **Optional wider receiver support:** if [BatteryHub](https://github.com/krisgfx9/Wireless-Device-Battery-Monitor) is already running and its documented local status export is fresh, Devices uses that snapshot instead of polling the same hardware again. BatteryHub is a separate GPLv3 application, not bundled or launched by this dashboard. Without it, Windows metadata is used.
+- Right-click Kaiju’s Dashboard in the Windows notification area (under **Show hidden icons**, if needed) and enable **Peripheral battery icon** to show a separate, optional battery indicator. Its fill and tooltip summarize the lowest reported battery among connected devices; open it to view the whole Devices page. Turn it off from the same menu. This preference is saved locally and defaults to off.
+- Windows decides whether a notification-area icon appears directly on the taskbar or in overflow. Drag the battery icon out of Show hidden icons or use Windows' taskbar notification-area settings to make it visible. The dashboard does not move or force-pin taskbar icons, pair/connect devices, or issue Bluetooth GATT commands. It checks read-only Windows device metadata only while Devices is visible or the optional indicator is enabled, and does not block display rollback or other dashboard operations.
+
 ### Default global shortcuts
 
 While the dashboard is running (including in the tray):
@@ -41,9 +47,13 @@ Use the shortcut controls in the Displays section to reassign or disable binding
 
 The dashboard has a taskbar button when open and a notification-area icon for background access. Minimize to retain its taskbar button; close to hide in the tray. Right-click the tray icon and choose **Quit** to exit completely.
 
-A calmer, system-aware display deck uses a readable physical setup map, consistent native typography, explicitly selected pages, and semantic light/dark/contrast-theme colors. Scrolling uses a clipped native content panel and moves the content as a group rather than relaying out every control on every wheel or thumb movement. The tab bar and status remain visible, and monitor changes stay on the hardware worker.
+A calmer, system-aware display deck uses a readable physical setup map, consistent native typography, explicitly selected pages, and semantic light/dark/contrast-theme colors. The [dashboard design system](docs/UI_DESIGN_SYSTEM.md) defines the shared four-DIP spacing foundation, responsive grid, hierarchy, accessibility and control-state rules. Scrolling uses a clipped native content panel and moves the content as a group rather than relaying out every control on every wheel or thumb movement. The tab bar and status remain visible, and monitor changes stay on the hardware worker.
 
 Support depends on monitor firmware, GPU, driver and connection. Enable DDC/CI in the monitor's own menu if available. Windows audio and arrangement controls do not depend on DDC/CI. Slow monitor operations run off the UI thread; slider changes are coalesced to reduce hardware requests. Settings presets and layout profiles are stored locally under `%LOCALAPPDATA%\KaijusDashboard` with no cloud sync.
+
+## Contributing
+
+Before any change, read [CONTRIBUTING.md](CONTRIBUTING.md), [AGENTS.md](AGENTS.md) and the canonical [UI design system](docs/UI_DESIGN_SYSTEM.md). All contributions follow the same design tokens, native interaction and accessibility rules, hardware-safety constraints, and review gates.
 
 ## Build on Windows
 
@@ -73,7 +83,8 @@ The automated suite uses mock device backends and tests pure validation/storage 
 5. **Brightness:** drag rapidly in both directions, then return to the starting value. Observe actual monitor brightness and the settled value; test linked dim/brighten where monitors start at different levels or hit bounds. Save a preset, change values, restore; unplug a monitor and confirm it is skipped rather than changing a different display.
 6. **Windows audio:** pick two different output devices, move the volume slider quickly, mute/unmute and compare with Windows Sound Settings. Verify edits do not change the default endpoint or another device; unplug a USB/Bluetooth endpoint during a refresh and confirm safe errors rather than stale writes.
 7. **Input and color:** on a DDC/CI monitor, load its choices, compare with actual monitor controls, cancel an input switch and verify no change, then test a confirmed switch only when a physical input menu is accessible. Verify color changes read back and a lost connection is clearly reported.
-8. Confirm unsupported controls are disabled, no operation runs while a display preview is awaiting Keep/Revert, and the first beta still runs independently after quitting the review build.
+8. **Peripheral batteries:** compare readings to Windows Bluetooth & devices and the accessory vendor’s utility where available. Check that unknown, disconnected, and stale states do not look like current percentages. Toggle the separate tray icon, open Devices from the indicator, hide it, restart, and verify polling stops when neither view nor icon is active. Do not assume every wireless device exposes a percentage.
+9. Confirm unsupported controls are disabled, no operation runs while a display preview is awaiting Keep/Revert, and the first beta still runs independently after quitting the review build.
 
 ## License
 

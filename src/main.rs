@@ -2,10 +2,16 @@
 
 #[cfg(windows)]
 mod audio;
+#[cfg(any(windows, test))]
+mod batteryhub;
 #[cfg(windows)]
 mod commands;
 #[cfg(windows)]
 mod ddc_controls;
+#[cfg(windows)]
+mod design_grid;
+#[cfg(any(windows, test))]
+mod design_tokens;
 #[cfg(windows)]
 mod display_map;
 #[cfg(windows)]
@@ -17,9 +23,17 @@ mod model;
 #[cfg(windows)]
 mod monitors;
 #[cfg(windows)]
+mod peripheral_tray;
+#[cfg(windows)]
+mod peripheral_windows;
+#[cfg(any(windows, test))]
+mod peripherals;
+#[cfg(windows)]
 mod presets;
 #[cfg(windows)]
 mod profiles;
+#[cfg(windows)]
+mod slider_design;
 #[cfg(windows)]
 mod theme;
 #[cfg(windows)]

@@ -1,6 +1,6 @@
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{
-    Arc,
+    Arc, Condvar, Mutex,
     atomic::{AtomicBool, Ordering},
 };
 use std::thread::{self, JoinHandle};
@@ -28,32 +28,35 @@ pub struct Worker {
     commands: Option<Sender<Command>>,
     events: Receiver<Event>,
     thread: Option<JoinHandle<()>>,
+    peripheral_scanner: Option<PeripheralScanner>,
     stopping: Arc<AtomicBool>,
     wake_pending: Arc<AtomicBool>,
 }
 
 impl Worker {
-    pub fn new(wake: impl Fn() + Send + 'static) -> Self {
+    pub fn new(wake: impl Fn() + Send + Sync + 'static) -> Self {
         let (commands, queue) = mpsc::channel();
         let (outbox, events) = mpsc::channel();
         let stopping = Arc::new(AtomicBool::new(false));
         let wake_pending = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&stopping);
         let pending = Arc::clone(&wake_pending);
+        let publish = Arc::new(move |event| {
+            // Both independent producers share the same event wake latch.
+            // Publish first, then post one notification per undrained burst.
+            if outbox.send(event).is_ok() && !pending.swap(true, Ordering::AcqRel) {
+                wake();
+            }
+        });
+        let peripheral_scanner = PeripheralScanner::new(Arc::clone(&publish));
         let thread = thread::spawn(move || {
-            run(queue, &stop, |event| {
-                // Publish first. Only the first undrained event needs to post a
-                // Win32 message; a bounded UI drain schedules its continuation.
-                // The consumer clears/rechecks the latch when it sees empty.
-                if outbox.send(event).is_ok() && !pending.swap(true, Ordering::AcqRel) {
-                    wake();
-                }
-            });
+            run(queue, &stop, |event| publish(event));
         });
         Self {
             commands: Some(commands),
             events,
             thread: Some(thread),
+            peripheral_scanner: Some(peripheral_scanner),
             stopping,
             wake_pending,
         }
@@ -70,6 +73,7 @@ impl Worker {
                 commands: Some(commands),
                 events,
                 thread: None,
+                peripheral_scanner: None,
                 stopping: Arc::new(AtomicBool::new(false)),
                 wake_pending: Arc::new(AtomicBool::new(false)),
             },
@@ -79,6 +83,22 @@ impl Worker {
     }
 
     pub fn submit(&self, command: Command) {
+        // Peripheral enumeration is read-only and may stall inside an OS
+        // driver. It never shares the timed rollback/display/audio queue.
+        // The mock channel intentionally bypasses this routing.
+        if let Some(scanner) = &self.peripheral_scanner {
+            match command {
+                Command::ReadPeripherals { generation } => {
+                    scanner.request(generation);
+                    return;
+                }
+                Command::CancelPeripherals => {
+                    scanner.cancel();
+                    return;
+                }
+                _ => {}
+            }
+        }
         if let Some(commands) = &self.commands {
             let _ = commands.send(command);
         }
@@ -121,10 +141,127 @@ impl Worker {
 impl Drop for Worker {
     fn drop(&mut self) {
         self.stopping.store(true, Ordering::Release);
+        // Stop accepting/publishing peripheral work before waiting for the
+        // main worker's safety-critical rollback. A stuck WinRT enumeration
+        // must not prevent restoring the display or shutting down the app.
+        self.peripheral_scanner.take();
         self.commands.take();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+    }
+}
+
+// Prefer a fresh, validated companion export as one authoritative snapshot.
+// Do not merge companion and Windows identities or attempt a connection.
+// Missing, stale, malformed and empty exports return None or normalize to
+// empty, and therefore fall back to the existing local Windows enumeration.
+fn read_peripheral_snapshot() -> Result<crate::peripherals::PeripheralSnapshot, String> {
+    use crate::peripherals::PeripheralSnapshot;
+    if let Some(snapshot) = crate::batteryhub::read_default()
+        .map(PeripheralSnapshot::ready)
+        .filter(|snapshot| !snapshot.devices.is_empty())
+    {
+        return Ok(snapshot);
+    }
+    crate::peripheral_windows::scan().map(PeripheralSnapshot::ready)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ScanRequest {
+    generation: u64,
+    serial: u64,
+}
+
+#[derive(Default)]
+struct PeripheralInbox {
+    pending: Option<ScanRequest>,
+    latest: Option<ScanRequest>,
+    serial: u64,
+    stopped: bool,
+}
+
+// One worker thread, at most one active scan plus one pending latest request.
+// No polling loop or timers: the UI explicitly requests every scan. A
+// cancellation is immediate for queued work; the in-progress Windows call
+// may finish later, but its result is discarded. The serial invalidates a
+// canceled request even if a caller accidentally reuses its generation.
+struct PeripheralScanner {
+    inbox: Arc<(Mutex<PeripheralInbox>, Condvar)>,
+}
+
+impl PeripheralScanner {
+    fn new(publish: Arc<impl Fn(Event) + Send + Sync + 'static>) -> Self {
+        let inbox = Arc::new((Mutex::new(PeripheralInbox::default()), Condvar::new()));
+        let worker_inbox = Arc::clone(&inbox);
+        // The scanner can be idle forever without touching peripherals. No
+        // JoinHandle is kept: stop/drop must not wait for a device driver.
+        thread::spawn(move || {
+            let (lock, available) = &*worker_inbox;
+            loop {
+                let request = {
+                    let state = lock.lock().expect("peripheral inbox");
+                    let mut state = available
+                        .wait_while(state, |state| !state.stopped && state.pending.is_none())
+                        .expect("peripheral inbox");
+                    if state.stopped {
+                        return;
+                    }
+                    state.pending.take().expect("requested")
+                };
+                // Scanner work happens outside lock and on this dedicated
+                // thread. It may initialize its own WinRT apartment.
+                let result = read_peripheral_snapshot();
+                let state = lock.lock().expect("peripheral inbox");
+                if state.stopped {
+                    return;
+                }
+                if state.latest == Some(request) {
+                    // Serialize the publication boundary with cancel/request.
+                    // An already enqueued result predating a cancellation
+                    // is still generation-tagged; UI must reject stale events.
+                    publish(Event::Peripherals {
+                        generation: request.generation,
+                        result,
+                    });
+                }
+            }
+        });
+        Self { inbox }
+    }
+
+    fn request(&self, generation: u64) {
+        let (lock, available) = &*self.inbox;
+        let mut state = lock.lock().expect("peripheral inbox");
+        if state.stopped || state.latest.is_some_and(|r| r.generation == generation) {
+            return;
+        }
+        state.serial = state.serial.wrapping_add(1);
+        let request = ScanRequest {
+            generation,
+            serial: state.serial,
+        };
+        state.latest = Some(request);
+        state.pending = Some(request);
+        available.notify_one();
+    }
+
+    fn cancel(&self) {
+        let (lock, _) = &*self.inbox;
+        let mut state = lock.lock().expect("peripheral inbox");
+        state.latest = None;
+        state.pending = None;
+    }
+}
+
+impl Drop for PeripheralScanner {
+    fn drop(&mut self) {
+        let (lock, available) = &*self.inbox;
+        let mut state = lock.lock().expect("peripheral inbox");
+        state.stopped = true;
+        state.pending = None;
+        state.latest = None;
+        available.notify_one();
     }
 }
 
@@ -651,6 +788,9 @@ fn run(commands: Receiver<Command>, stopping: &AtomicBool, publish: impl Fn(Even
                 }
                 publish(Event::PresetFinished(result));
             }
+            // Production submits these directly to the dedicated scanner,
+            // never through the display/audio queue.
+            Ok(Command::ReadPeripherals { .. } | Command::CancelPeripherals) => {}
             Ok(Command::ReadAudio) => {
                 if trial.is_none() {
                     publish_audio(&mut audio, &publish);

@@ -175,6 +175,7 @@ impl Fixture {
             Page::Displays => 0,
             Page::Monitors => 1,
             Page::Audio => 2,
+            Page::Devices => 3,
         };
         let button = self.dashboard().advanced.nav[i];
         self.click(button);
@@ -334,6 +335,146 @@ fn assert_hidden(hwnd: HWND) {
         0,
         "hidden tab leaked a control"
     );
+}
+
+fn verify_native_slider_keyboard(f: &Fixture, track: HWND, id: &str) {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_END, VK_HOME, VK_RIGHT};
+    assert_eq!(unsafe { SendMessageW(track, TBM_GETRANGEMIN, 0, 0) }, 0);
+    assert_eq!(unsafe { SendMessageW(track, TBM_GETRANGEMAX, 0, 0) }, 100);
+    f.dashboard_mut().reveal_focus(track);
+    unsafe {
+        SetActiveWindow(f.hwnd);
+        SetFocus(track);
+    }
+    f.pump();
+    assert_eq!(unsafe { GetFocus() }, track);
+    f.drain_commands();
+    for (key, expected) in [(VK_RIGHT, 42), (VK_HOME, 0), (VK_END, 100)] {
+        unsafe {
+            SendMessageW(track, WM_KEYDOWN, key as usize, 0);
+            SendMessageW(track, WM_KEYUP, key as usize, 0);
+        }
+        f.pump();
+        assert_eq!(track_value(track), expected);
+        msaa_assertion(track, Some(expected));
+        assert_eq!(
+            full_control_text(f.dashboard().cards[0].sliders[0].value),
+            format!("{expected}%")
+        );
+        let commands = f.drain_commands();
+        let writes: Vec<_> = commands
+            .iter()
+            .filter_map(|command| match command {
+                Command::Set {
+                    id: target,
+                    setting: Setting::Brightness,
+                    percent,
+                    request,
+                } if target == id => Some((*percent, *request)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            writes.len(),
+            1,
+            "one keyboard value change must request one write"
+        );
+        assert_eq!(writes[0].0, expected);
+        assert_eq!(
+            commands
+                .iter()
+                .filter(|c| matches!(c, Command::Set { .. }))
+                .count(),
+            1
+        );
+        f.event(Event::SetResult {
+            id: id.to_owned(),
+            setting: Setting::Brightness,
+            percent: expected,
+            request: writes[0].1,
+            result: Ok(expected),
+        });
+    }
+
+    // Exercise the real common-control thumb hit rectangle and its native
+    // window proc. These are messages to our own mock HWND, not global input.
+    let mut thumb = RECT::default();
+    let mut channel = RECT::default();
+    unsafe {
+        SendMessageW(
+            track,
+            TBM_GETTHUMBRECT,
+            0,
+            (&mut thumb as *mut RECT) as isize,
+        );
+        SendMessageW(
+            track,
+            TBM_GETCHANNELRECT,
+            0,
+            (&mut channel as *mut RECT) as isize,
+        );
+    }
+    assert!(thumb.right > thumb.left && thumb.bottom > thumb.top);
+    assert!(channel.right > channel.left);
+    let point =
+        |x: i32, y: i32| -> isize { (x as u16 as usize | ((y as u16 as usize) << 16)) as isize };
+    let y = (thumb.top + thumb.bottom) / 2;
+    let start = point((thumb.left + thumb.right) / 2, y);
+    let middle = point((channel.left + channel.right) / 2, y);
+    f.drain_commands();
+    unsafe {
+        SendMessageW(track, WM_LBUTTONDOWN, 1, start);
+        SendMessageW(track, WM_MOUSEMOVE, 1, middle);
+    }
+    f.pump();
+    let dragged = track_value(track);
+    assert!(
+        (35..=65).contains(&dragged),
+        "native thumb did not drag to midpoint: {dragged}"
+    );
+    assert_eq!(
+        full_control_text(f.dashboard().cards[0].sliders[0].value),
+        format!("{dragged}%")
+    );
+    let writes = f.drain_commands();
+    assert_eq!(
+        writes
+            .iter()
+            .filter(|c| matches!(c, Command::Set { .. }))
+            .count(),
+        1,
+        "one native drag move must issue one coalescible brightness request"
+    );
+    let request = writes
+        .iter()
+        .find_map(|c| match c {
+            Command::Set {
+                id: target,
+                setting: Setting::Brightness,
+                percent,
+                request,
+            } if target == id && *percent == dragged => Some(*request),
+            _ => None,
+        })
+        .expect("drag did not target the selected mock brightness device");
+    unsafe {
+        SendMessageW(track, WM_LBUTTONUP, 0, middle);
+    }
+    f.pump();
+    assert_eq!(track_value(track), dragged);
+    assert!(
+        !f.drain_commands()
+            .iter()
+            .any(|c| matches!(c, Command::Set { .. })),
+        "native thumb release reissued unchanged brightness"
+    );
+    f.event(Event::SetResult {
+        id: id.to_owned(),
+        setting: Setting::Brightness,
+        percent: dragged,
+        request,
+        result: Ok(dragged),
+    });
 }
 
 fn track_value(hwnd: HWND) -> u8 {
@@ -716,7 +857,28 @@ fn native_dashboard_scroll_tabs_focus_and_mock_controls() {
     f.drain_commands();
     for percent in [40, 60, 40] {
         f.track_to(first_slider, percent);
+        assert_eq!(
+            full_control_text(f.dashboard().cards[0].sliders[0].value),
+            format!("{percent}%"),
+            "optimistic slider readout lags the track"
+        );
     }
+    // Native end-of-drag notifications must not duplicate the final request.
+    unsafe {
+        SendMessageW(
+            GetParent(first_slider),
+            WM_HSCROLL,
+            TB_THUMBPOSITION as usize | (40usize << 16),
+            first_slider as isize,
+        );
+        SendMessageW(
+            GetParent(first_slider),
+            WM_HSCROLL,
+            TB_ENDTRACK as usize,
+            first_slider as isize,
+        );
+    }
+    f.pump();
     let writes: Vec<_> = f
         .drain_commands()
         .into_iter()
@@ -766,6 +928,7 @@ fn native_dashboard_scroll_tabs_focus_and_mock_controls() {
         "latest hardware readback was not displayed"
     );
 
+    verify_native_slider_keyboard(&f, first_slider, &monitors[0].id);
     // The actual playback UI keeps monitor sliders distinct, blocks device
     // selector while a write is pending, and requires explicit re-selection
     // when a speaker is disconnected.
@@ -819,7 +982,7 @@ fn native_dashboard_scroll_tabs_focus_and_mock_controls() {
     // Repeat responsive layouts at a narrow client width and a 150%-DPI
     // proxy. Check native option row containment and no hidden-tab leakage.
     f.resize_client(480, 440);
-    for page in [Page::Displays, Page::Monitors, Page::Audio] {
+    for page in [Page::Displays, Page::Monitors, Page::Audio, Page::Devices] {
         f.tab(page);
         let d = f.dashboard();
         for nav in d.advanced.nav {
@@ -946,6 +1109,8 @@ fn native_dashboard_scroll_tabs_focus_and_mock_controls() {
     assert_eq!(f.dashboard().cards[0].sliders[0].track, first_slider);
     assert!(unsafe { IsWindow(first_slider) } != 0);
     // Design-only checks run through the same real fixture and mocked worker.
+    verify_device_page(&f);
+    verify_batteryhub_page(&f);
     verify_adaptive_design(&f);
     capture_design_previews(&f);
 
@@ -979,8 +1144,8 @@ fn native_dashboard_scroll_tabs_focus_and_mock_controls() {
 }
 
 // Design acceptance checks use actual HWND bounds and GDI font metrics.
-// The 20-DIP target and >=13-DIP text floor are desktop translations of the
-// skill's accessibility/layout/type guidelines, not claims of macOS compliance.
+// The native desktop target is 40 DIPs for buttons/edit rows and 48 for
+// sliders; font checks use actual GDI metrics, not screenshot inference.
 fn class_name(hwnd: HWND) -> String {
     let mut buffer = [0u16; 64];
     let count = unsafe { GetClassNameW(hwnd, buffer.as_mut_ptr(), buffer.len() as i32) };
@@ -1023,6 +1188,10 @@ fn logical_font_height(hwnd: HWND, dpi: u32) -> f64 {
 // Read the actual accessible name exposed by the native MSAA system, rather
 // than equating a visible caption or an internal annotation string with it.
 fn msaa_name(hwnd: HWND) -> String {
+    msaa_assertion(hwnd, None)
+}
+
+fn msaa_assertion(hwnd: HWND, slider: Option<u8>) -> String {
     use std::mem::ManuallyDrop;
     use windows::Win32::System::Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_I4};
     use windows::Win32::UI::Accessibility::{AccessibleObjectFromWindow, IAccessible};
@@ -1049,6 +1218,40 @@ fn msaa_name(hwnd: HWND) -> String {
                 }),
             },
         };
+        if let Some(expected) = slider {
+            let role = object
+                .get_accRole(&child)
+                .expect("native accessible slider role missing");
+            let role = &*role.Anonymous.Anonymous;
+            assert_eq!(role.vt, VT_I4);
+            // ROLE_SYSTEM_SLIDER = 0x33 (native MSAA contract).
+            assert_eq!(role.Anonymous.lVal, 0x33);
+            let state = object
+                .get_accState(&child)
+                .expect("native accessible slider state missing");
+            let state = &*state.Anonymous.Anonymous;
+            assert_eq!(state.vt, VT_I4);
+            let state = state.Anonymous.lVal;
+            if IsWindowEnabled(hwnd) == 0 {
+                assert_ne!(
+                    state & 0x1,
+                    0,
+                    "disabled slider missing STATE_SYSTEM_UNAVAILABLE"
+                );
+            } else if GetFocus() == hwnd {
+                assert_ne!(
+                    state & 0x4,
+                    0,
+                    "focused slider missing STATE_SYSTEM_FOCUSED"
+                );
+            }
+            let value = object
+                .get_accValue(&child)
+                .expect("native accessible slider value missing")
+                .to_string();
+            let numeric = value.trim().trim_end_matches('%').trim().parse::<u8>();
+            assert_eq!(numeric, Ok(expected), "wrong MSAA slider value: {value:?}");
+        }
         object
             .get_accName(&child)
             .expect("native accessible name missing")
@@ -1160,12 +1363,89 @@ fn assert_no_overlap(rects: &[(HWND, (i32, i32, i32, i32))]) {
     }
 }
 
+fn verify_fields(d: &Dashboard, dpi: u32) {
+    let a = &d.advanced;
+    for field in [
+        a.profile_name_label,
+        a.profile_choice_label,
+        a.hotkey_action_label,
+        a.hotkey_chord_label,
+        a.mode_display_label,
+        a.mode_pick_label,
+        a.preset_name_label,
+        a.preset_pick_label,
+        a.ddc_display_label,
+        a.ddc_input_label,
+        a.ddc_color_label,
+        a.audio_device_label,
+        a.audio_label,
+        a.audio_value,
+    ] {
+        verify_wrapping_note(field, dpi);
+    }
+    for card in &d.cards {
+        if let Some(details) = card.details {
+            verify_wrapping_note(details, dpi);
+        }
+        for slider in &card.sliders {
+            verify_wrapping_note(slider.label, dpi);
+            verify_wrapping_note(slider.value, dpi);
+            if unsafe { IsWindowVisible(slider.track) } != 0 {
+                assert_eq!(
+                    full_control_text(slider.value),
+                    format!("{}%", track_value(slider.track))
+                );
+            }
+        }
+    }
+    for field in [d.devices.summary, d.devices.last_checked, d.devices.note] {
+        verify_wrapping_note(field, dpi);
+    }
+    for card in &d.devices.cards {
+        verify_wrapping_note(card.detail, dpi);
+        verify_wrapping_note(card.battery, dpi);
+        if unsafe { IsWindowVisible(card.frame) } != 0 {
+            let frame = relative_rect(card.frame, d.content);
+            for handle in [Some(card.detail), Some(card.battery), card.bar]
+                .into_iter()
+                .flatten()
+            {
+                let r = relative_rect(handle, d.content);
+                assert!(
+                    r.0 >= frame.0 && r.1 >= frame.1 && r.2 <= frame.2 && r.3 <= frame.3,
+                    "peripheral card label or progress outside its frame: {r:?} vs {frame:?}"
+                );
+            }
+        }
+    }
+    if unsafe { IsWindowVisible(a.audio_track) } != 0
+        && unsafe { IsWindowEnabled(a.audio_track) } != 0
+    {
+        assert_eq!(
+            full_control_text(a.audio_value),
+            format!("{}%", track_value(a.audio_track))
+        );
+    }
+}
+
 fn verify_visible_controls(parent: HWND, dpi: u32) -> usize {
     let inner = client_rect(parent);
     let mut rects = Vec::new();
     for hwnd in interactive_direct_children(parent) {
         let r = relative_rect(hwnd, parent);
-        let minimum = ((20 * dpi + 95) / 96) as i32;
+        let class = class_name(hwnd);
+        let nominal = match class.to_ascii_lowercase().as_str() {
+            "button" | "edit" | "combobox" => 40,
+            "msctls_trackbar32" => 48,
+            _ => 20, // Map is sized to the actual clipped viewport.
+        };
+        // Native collapsed ComboBox bounds omit a few border pixels.
+        let edge = if class.eq_ignore_ascii_case("ComboBox") {
+            4
+        } else {
+            1
+        };
+        let minimum = (((nominal - edge) * dpi + 95) / 96) as i32;
         assert!(
             r.0 >= 0 && r.1 >= 0 && r.2 <= inner.right && r.3 <= inner.bottom,
             "native interactive control is outside its own layout surface: {} ({}) {r:?} inside {}x{} @ {dpi} DPI",
@@ -1176,18 +1456,17 @@ fn verify_visible_controls(parent: HWND, dpi: u32) -> usize {
         );
         assert!(
             r.2 - r.0 >= minimum && r.3 - r.1 >= minimum,
-            "interactive hit area smaller than 20 logical px @ {dpi} DPI: {} ({}) {r:?}",
+            "interactive hit area smaller than {nominal} logical px (native border tolerance) @ {dpi} DPI: {} ({}) {r:?}",
             full_control_text(hwnd),
             class_name(hwnd)
         );
-        let class = class_name(hwnd);
         if class.eq_ignore_ascii_case("Button") {
             let caption = full_control_text(hwnd);
             assert!(!caption.trim().is_empty(), "button has no text label");
             let measured = measured_button_width(hwnd, &caption);
-            // At least one logical pixel of free space either side; the
-            // owner-drawn button adds additional padding itself.
-            let padding = ((2 * dpi + 95) / 96) as i32;
+            // The owner-drawn button draws into an 8 DIP inset on both
+            // edges; merely fitting the underlying HWND is insufficient.
+            let padding = ((16 * dpi + 95) / 96) as i32;
             assert!(
                 measured + padding <= r.2 - r.0,
                 "button caption is clipped: {caption:?}, measured {measured}, available {}",
@@ -1226,6 +1505,640 @@ fn dpi_proxy(f: &Fixture, dpi: u32, client_w: i32, client_h: i32) {
     f.resize_client(client_w, client_h);
 }
 
+fn verify_monitor_grid(d: &Dashboard, paired: bool) {
+    assert!(d.cards.len() >= 2, "grid fixture needs two monitors");
+    let first = relative_rect(d.cards[0].frame, d.content);
+    let second = relative_rect(d.cards[1].frame, d.content);
+    if paired {
+        assert!(
+            first.2 < second.0 && first.1 == second.1 && first.3 == second.3,
+            "wide two-up monitor cards are not aligned: {first:?}, {second:?}"
+        );
+        assert!(
+            (first.2 - first.0 - (second.2 - second.0)).abs() <= 1,
+            "wide grid cells have unequal widths"
+        );
+    } else {
+        assert!(
+            first.0 == second.0 && first.2 == second.2 && first.3 < second.1,
+            "compact or large-text monitor cards must stack: {first:?}, {second:?}"
+        );
+    }
+    let frames: Vec<_> = d
+        .cards
+        .iter()
+        .map(|c| (c.frame, relative_rect(c.frame, d.content)))
+        .collect();
+    assert_no_overlap(&frames);
+    if paired && frames.len() % 2 == 1 {
+        let last = frames.last().unwrap().1;
+        assert_eq!(last.0, first.0);
+        assert_eq!(last.2, second.2, "unpaired final card must use full width");
+    }
+}
+
+fn mock_peripherals() -> crate::peripherals::PeripheralSnapshot {
+    use crate::peripherals::{
+        BatterySource, ConnectionStatus, DeviceCategory, PeripheralDevice, PeripheralSnapshot,
+        Transport,
+    };
+    let device = |id: &str, name: &str, category, transport, connection, battery: Option<u8>| {
+        PeripheralDevice {
+            id: format!("mock-peripheral-{id}"),
+            container_id: None,
+            name: name.to_owned(),
+            category,
+            transport,
+            connection,
+            battery,
+            source: if battery.is_some() {
+                BatterySource::WindowsDeviceProperty
+            } else {
+                BatterySource::Unknown
+            },
+            charging: None,
+        }
+    };
+    PeripheralSnapshot::ready(vec![
+        device(
+            "mouse",
+            "Mock mouse",
+            DeviceCategory::Mouse,
+            Transport::Bluetooth,
+            ConnectionStatus::Connected,
+            Some(12),
+        ),
+        device(
+            "keyboard",
+            "Mock keyboard",
+            DeviceCategory::Keyboard,
+            Transport::Wireless,
+            ConnectionStatus::Connected,
+            Some(74),
+        ),
+        device(
+            "headset",
+            "Mock wireless headset with a long descriptive product name",
+            DeviceCategory::Headset,
+            Transport::Bluetooth,
+            ConnectionStatus::Connected,
+            None,
+        ),
+        // An outdated PnP value must never be advertised as current.
+        device(
+            "controller",
+            "Mock disconnected controller",
+            DeviceCategory::Controller,
+            Transport::Bluetooth,
+            ConnectionStatus::Disconnected,
+            Some(3),
+        ),
+        device(
+            "paired",
+            "Mock paired controller",
+            DeviceCategory::Controller,
+            Transport::Bluetooth,
+            ConnectionStatus::Paired,
+            None,
+        ),
+        device(
+            "unknown",
+            "Mock other peripheral",
+            DeviceCategory::Other,
+            Transport::Unknown,
+            ConnectionStatus::Unknown,
+            None,
+        ),
+    ])
+}
+
+fn pending_peripheral_read(f: &Fixture) -> u64 {
+    let commands = f.drain_commands();
+    let reads: Vec<_> = commands
+        .iter()
+        .filter_map(|c| match c {
+            Command::ReadPeripherals { generation } => Some(*generation),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        reads.len(),
+        1,
+        "expected exactly one peripheral request; observed {reads:?}"
+    );
+    assert_eq!(f.dashboard().devices.pending, Some(reads[0]));
+    reads[0]
+}
+
+fn refresh_mock_peripheral_read(f: &Fixture) -> u64 {
+    f.drain_commands();
+    let refresh = f.dashboard().devices.refresh;
+    f.click(refresh);
+    pending_peripheral_read(f)
+}
+
+fn publish_mock_peripherals(f: &Fixture) {
+    // An entering Devices page might reuse a pending scan or a fresh cache.
+    // Respond to the real generation, never mutate the dashboard snapshot.
+    let pending = f.dashboard().devices.pending;
+    if let Some(generation) = pending {
+        f.event(Event::Peripherals {
+            generation,
+            result: Ok(mock_peripherals()),
+        });
+    }
+}
+
+fn device_text(d: &Dashboard) -> String {
+    d.devices
+        .handles()
+        .map(full_control_text)
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn mock_batteryhub_peripherals() -> crate::peripherals::PeripheralSnapshot {
+    use crate::peripherals::{
+        BatterySource, ConnectionStatus, DeviceCategory, PeripheralDevice, PeripheralSnapshot,
+        Transport,
+    };
+    PeripheralSnapshot::ready(vec![
+        PeripheralDevice {
+            id: "batteryhub:mock-live-keyboard".into(),
+            container_id: None,
+            name: "Mock receiver keyboard".into(),
+            category: DeviceCategory::Keyboard,
+            transport: Transport::Wireless,
+            connection: ConnectionStatus::Connected,
+            battery: Some(85),
+            source: BatterySource::BatteryHubSnapshot,
+            charging: None,
+        },
+        PeripheralDevice {
+            id: "batteryhub:mock-asleep-mouse".into(),
+            container_id: None,
+            name: "Mock asleep mouse".into(),
+            category: DeviceCategory::Mouse,
+            transport: Transport::Wireless,
+            connection: ConnectionStatus::Connected,
+            // Deliberately hostile stale cached value: it must normalize away
+            // before reaching the current readback or lowest battery icon.
+            battery: Some(3),
+            source: BatterySource::BatteryHubLastKnown,
+            charging: Some(true),
+        },
+        PeripheralDevice {
+            id: "mock-windows-headset".into(),
+            container_id: None,
+            name: "Mock Windows headset".into(),
+            category: DeviceCategory::Headset,
+            transport: Transport::Bluetooth,
+            connection: ConnectionStatus::Connected,
+            battery: Some(92),
+            source: BatterySource::WindowsDeviceProperty,
+            charging: None,
+        },
+    ])
+}
+
+fn verify_batteryhub_page(f: &Fixture) {
+    use crate::peripherals::{BatterySource, ConnectionStatus, PeripheralSnapshot, ScanState};
+    f.tab(Page::Displays);
+    f.drain_commands();
+    f.tab(Page::Devices);
+    let generation = pending_peripheral_read(f);
+    let snapshot = mock_batteryhub_peripherals();
+    assert_eq!(
+        snapshot.lowest_connected().and_then(|d| d.battery),
+        Some(85),
+        "last-known receiver percentage contaminated current minimum"
+    );
+    assert!(!snapshot.tooltip().contains("3%"));
+    assert!(snapshot.tooltip().contains("85%"));
+    let asleep = snapshot
+        .devices
+        .iter()
+        .find(|d| d.source == BatterySource::BatteryHubLastKnown)
+        .expect("last-known provider row retained");
+    assert_eq!(asleep.battery, None);
+    assert_eq!(asleep.charging, None);
+    assert_ne!(asleep.connection, ConnectionStatus::Connected);
+    f.event(Event::Peripherals {
+        generation,
+        result: Ok(snapshot.clone()),
+    });
+    {
+        let d = f.dashboard();
+        assert_eq!(d.devices.snapshot, snapshot);
+        assert!(full_control_text(d.devices.summary).contains("85%"));
+        assert_eq!(d.devices.cards.len(), snapshot.devices.len());
+        for (card, device) in d.devices.cards.iter().zip(&snapshot.devices) {
+            let detail = full_control_text(card.detail).to_lowercase();
+            let battery = full_control_text(card.battery);
+            assert!(
+                detail.contains(&device.source.label().to_lowercase()),
+                "source provenance missing from mock receiver card: {detail}"
+            );
+            match device.source {
+                BatterySource::BatteryHubSnapshot => {
+                    assert!(battery.contains("85%"));
+                    assert!(msaa_name(card.battery).contains("85%"));
+                    assert!(card.bar.is_some());
+                }
+                BatterySource::BatteryHubLastKnown => {
+                    assert!(battery.to_lowercase().contains("last known"));
+                    assert!(battery.to_lowercase().contains("out of date"));
+                    assert!(!battery.contains('%'));
+                    assert!(!battery.to_lowercase().contains("charging"));
+                    assert!(card.bar.is_none());
+                    assert!(!msaa_name(card.battery).contains('%'));
+                }
+                BatterySource::WindowsDeviceProperty => {
+                    assert!(battery.contains("92%"));
+                    assert!(card.bar.is_some());
+                }
+                _ => panic!("mock fixture has wrong provenance"),
+            }
+        }
+        verify_fields(&d, d.dpi);
+    }
+    let generation = refresh_mock_peripheral_read(f);
+    f.event(Event::Peripherals {
+        generation,
+        result: Err("Mock local provider became unavailable".into()),
+    });
+    let stale =
+        PeripheralSnapshot::failed(Some(&snapshot), "Mock local provider became unavailable");
+    {
+        let d = f.dashboard();
+        assert_eq!(d.devices.snapshot, stale);
+        assert!(matches!(d.devices.snapshot.state, ScanState::Stale(_)));
+        assert!(d.devices.snapshot.lowest_connected().is_none());
+        assert!(!d.devices.snapshot.tooltip().contains('%'));
+        assert!(d.devices.cards.iter().all(|c| c.bar.is_none()));
+        for (card, device) in d.devices.cards.iter().zip(&d.devices.snapshot.devices) {
+            let battery = full_control_text(card.battery);
+            if matches!(
+                device.source,
+                BatterySource::BatteryHubSnapshot | BatterySource::BatteryHubLastKnown
+            ) {
+                assert!(
+                    !battery.contains('%'),
+                    "expired provider report presented as numerical battery: {battery}"
+                );
+                assert!(battery.to_lowercase().contains("out of date"));
+            }
+        }
+        verify_fields(&d, d.dpi);
+    }
+    f.tab(Page::Displays);
+    f.drain_commands();
+}
+
+fn verify_device_page(f: &Fixture) {
+    use crate::peripherals::{ConnectionStatus, PeripheralSnapshot, ScanState};
+    let old = client_rect(f.hwnd);
+    let old_dpi = f.dashboard().dpi;
+    dpi_proxy(f, 96, 480, 600);
+    f.tab(Page::Displays);
+    assert_hidden(f.dashboard().devices.refresh);
+    f.drain_commands();
+    // A synthetic timer tick cannot wake peripheral scan on a hidden tab.
+    unsafe {
+        SendMessageW(f.hwnd, WM_TIMER, PERIPHERALS_TIMER, 0);
+    }
+    f.pump();
+    assert!(
+        !f.drain_commands()
+            .iter()
+            .any(|c| matches!(c, Command::ReadPeripherals { .. }))
+    );
+    f.tab(Page::Devices);
+    let first = pending_peripheral_read(f);
+    assert_visible(f.dashboard().devices.refresh);
+    assert_hidden(f.dashboard().map.hwnd);
+    assert_hidden(f.dashboard().advanced.audio_track);
+    assert_eq!(unsafe { IsWindowEnabled(f.dashboard().devices.refresh) }, 0);
+    // Duplicate timer/read requests are ignored while the first is in flight.
+    for _ in 0..3 {
+        unsafe {
+            SendMessageW(f.hwnd, WM_TIMER, PERIPHERALS_TIMER, 0);
+        }
+    }
+    f.pump();
+    assert!(
+        !f.drain_commands()
+            .iter()
+            .any(|c| matches!(c, Command::ReadPeripherals { .. }))
+    );
+    let ready = mock_peripherals();
+    f.event(Event::Peripherals {
+        generation: first,
+        result: Ok(ready.clone()),
+    });
+    {
+        let d = f.dashboard();
+        assert_eq!(d.devices.snapshot, ready);
+        assert_eq!(d.devices.cards.len(), ready.devices.len());
+        assert_eq!(d.devices.pending, None);
+        assert!(full_control_text(d.devices.summary).contains("12%"));
+        assert!(
+            !full_control_text(d.devices.last_checked)
+                .to_lowercase()
+                .contains("never")
+        );
+        assert!(
+            msaa_name(d.devices.refresh)
+                .to_lowercase()
+                .contains("refresh")
+        );
+        for (card, device) in d.devices.cards.iter().zip(&ready.devices) {
+            assert!(full_control_text(card.frame).contains(&device.name));
+            let detail = full_control_text(card.detail).to_lowercase();
+            let battery = full_control_text(card.battery).to_lowercase();
+            assert!(detail.contains(&device.category.label().to_lowercase()));
+            assert!(detail.contains(&device.transport.label().to_lowercase()));
+            assert!(detail.contains(&device.connection.label().to_lowercase()));
+            let acc = msaa_name(card.battery).to_lowercase();
+            if let Some(percent) = device.battery {
+                let exact = format!("{percent}%");
+                assert!(
+                    detail.contains(&device.source.label().to_lowercase()),
+                    "known battery source absent: {detail}"
+                );
+                assert!(
+                    battery.contains(&exact),
+                    "reported battery absent: {battery}"
+                );
+                assert!(
+                    acc.contains(&exact),
+                    "reported battery not exposed to MSAA: {acc}"
+                );
+                assert!(
+                    card.bar.is_some(),
+                    "known fresh battery has no progress indicator"
+                );
+                if percent == 12 {
+                    assert!(
+                        battery.contains("low") || detail.contains("low"),
+                        "low battery conveyed only by color or not at all"
+                    );
+                }
+            } else {
+                assert!(
+                    !battery.contains('%'),
+                    "unknown battery fabricated percent: {battery}"
+                );
+                assert!(
+                    card.bar.is_none(),
+                    "unknown battery fabricated progress bar"
+                );
+                assert!(
+                    acc.contains("not reported")
+                        || acc.contains("unknown")
+                        || acc.contains("unavailable")
+                );
+            }
+            if device.connection == ConnectionStatus::Disconnected {
+                assert!(detail.contains("disconnected"), "connection state missing");
+            }
+            if let Some(bar) = card.bar {
+                let name = msaa_name(bar).to_lowercase();
+                assert!(
+                    name.contains("battery") && name.contains(&device.battery.unwrap().to_string()),
+                    "progress indicator lost accessible name: {name}"
+                );
+                assert_eq!(
+                    unsafe { GetWindowLongW(bar, GWL_STYLE) } as u32 & WS_TABSTOP,
+                    0,
+                    "read-only battery bar incorrectly in keyboard tab loop"
+                );
+            }
+        }
+        verify_fields(&d, 96);
+    }
+    // The on-demand timer produces one fresh scanner request; identical
+    // readback retains the same native card handles (no UI teardown).
+    let native_battery = f.dashboard().devices.cards[0].battery;
+    f.drain_commands();
+    unsafe {
+        SendMessageW(f.hwnd, WM_TIMER, PERIPHERALS_TIMER, 0);
+    }
+    f.pump();
+    let timer = pending_peripheral_read(f);
+    assert!(timer > first);
+    unsafe {
+        SendMessageW(f.hwnd, WM_TIMER, PERIPHERALS_TIMER, 0);
+    }
+    f.pump();
+    assert!(
+        !f.drain_commands()
+            .iter()
+            .any(|c| matches!(c, Command::ReadPeripherals { .. }))
+    );
+    f.event(Event::Peripherals {
+        generation: timer,
+        result: Ok(ready.clone()),
+    });
+    assert_eq!(f.dashboard().devices.cards[0].battery, native_battery);
+    // Read-only cards scroll, without moving children relative to the canvas.
+    f.scroll_message(SB_TOP);
+    let card_handle = f.dashboard().devices.cards.last().unwrap().battery;
+    let card_before = relative_rect(card_handle, f.dashboard().content);
+    let guard = CountGuard::watch(card_handle);
+    let content_watch = CountGuard::watch(f.dashboard().content);
+    let view = f.dashboard().view;
+    assert!(
+        max_scroll(&scroll_info(view)) > 0,
+        "Devices fixture must overflow to exercise scrolling"
+    );
+    for _ in 0..100 {
+        unsafe {
+            SendMessageW(view, WM_VSCROLL, SB_LINEDOWN as usize, 0);
+            SendMessageW(view, WM_VSCROLL, SB_LINEUP as usize, 0);
+        }
+    }
+    f.pump();
+    assert_eq!(content_watch.counts.positions.get(), 200);
+    assert_eq!(f.dashboard().scroll, 0);
+    drop(content_watch);
+    assert_eq!(
+        relative_rect(card_handle, f.dashboard().content),
+        card_before
+    );
+    assert_eq!(
+        guard.counts.layout.get(),
+        0,
+        "device label reflowed during scroll"
+    );
+    drop(guard);
+    assert!(
+        !f.drain_commands()
+            .iter()
+            .any(|c| matches!(c, Command::ReadPeripherals { .. }))
+    );
+
+    // Leave while an explicit read is pending, then ignore a late response.
+    let canceled = refresh_mock_peripheral_read(f);
+    assert!(canceled > first);
+    f.tab(Page::Displays);
+    assert_hidden(native_battery);
+    let commands = f.drain_commands();
+    assert!(
+        commands
+            .iter()
+            .any(|c| matches!(c, Command::CancelPeripherals))
+    );
+    f.event(Event::Peripherals {
+        generation: canceled,
+        result: Ok(PeripheralSnapshot::ready(vec![])),
+    });
+    assert_eq!(
+        f.dashboard().devices.snapshot,
+        PeripheralSnapshot::default(),
+        "canceled result overwrote invalidated cache"
+    );
+    unsafe {
+        SendMessageW(f.hwnd, WM_TIMER, PERIPHERALS_TIMER, 0);
+    }
+    f.pump();
+    assert!(
+        !f.drain_commands()
+            .iter()
+            .any(|c| matches!(c, Command::ReadPeripherals { .. }))
+    );
+
+    f.tab(Page::Devices);
+    let next = pending_peripheral_read(f);
+    assert!(next > canceled);
+    f.event(Event::Peripherals {
+        generation: canceled,
+        result: Ok(PeripheralSnapshot::ready(vec![])),
+    });
+    assert_eq!(f.dashboard().devices.pending, Some(next));
+    assert_eq!(
+        f.dashboard().devices.snapshot,
+        PeripheralSnapshot::default()
+    );
+    assert!(
+        f.dashboard().devices.cards.is_empty(),
+        "reopening must not display paused stale readbacks"
+    );
+    f.event(Event::Peripherals {
+        generation: next,
+        result: Ok(ready.clone()),
+    });
+    let stale_read = refresh_mock_peripheral_read(f);
+    let stale = PeripheralSnapshot::failed(Some(&ready), "Mock device query failed");
+    f.event(Event::Peripherals {
+        generation: stale_read,
+        result: Err("Mock device query failed".into()),
+    });
+    {
+        let d = f.dashboard();
+        assert_eq!(d.devices.snapshot, stale);
+        assert!(matches!(d.devices.snapshot.state, ScanState::Stale(_)));
+        let text = device_text(&d);
+        assert!(
+            text.contains("stale") || text.contains("outdated"),
+            "cached data not marked stale"
+        );
+        assert!(text.contains("mock device query failed"));
+        assert!(
+            d.devices.cards.iter().all(|c| c.bar.is_none()),
+            "stale data rendered as current progress"
+        );
+        verify_fields(&d, 96);
+    }
+
+    let empty = refresh_mock_peripheral_read(f);
+    f.event(Event::Peripherals {
+        generation: empty,
+        result: Ok(PeripheralSnapshot::ready(vec![])),
+    });
+    {
+        let d = f.dashboard();
+        assert!(d.devices.cards.is_empty());
+        assert!(device_text(&d).contains("no supported peripherals"));
+    }
+    let error = refresh_mock_peripheral_read(f);
+    f.event(Event::Peripherals {
+        generation: error,
+        result: Err("Mock permission unavailable".into()),
+    });
+    {
+        let d = f.dashboard();
+        assert!(matches!(d.devices.snapshot.state, ScanState::Error(_)));
+        assert!(d.devices.cards.is_empty());
+        assert!(device_text(&d).contains("mock permission unavailable"));
+    }
+    let unsupported = refresh_mock_peripheral_read(f);
+    f.event(Event::Peripherals {
+        generation: unsupported,
+        result: Ok(PeripheralSnapshot::unsupported()),
+    });
+    {
+        let d = f.dashboard();
+        assert!(matches!(d.devices.snapshot.state, ScanState::Unsupported));
+        assert!(device_text(&d).contains("unavailable"));
+        assert!(d.devices.cards.is_empty());
+    }
+
+    // Closing the visible Devices page cancels the scan when the optional
+    // tray is off. The mock fixture never interacts with the Windows shell.
+    let hide = refresh_mock_peripheral_read(f);
+    unsafe {
+        SendMessageW(f.hwnd, WM_COMMAND, IDCANCEL as usize, 0);
+    }
+    f.pump();
+    assert_eq!(unsafe { IsWindowVisible(f.hwnd) }, 0);
+    assert!(
+        f.drain_commands()
+            .iter()
+            .any(|c| matches!(c, Command::CancelPeripherals))
+    );
+    f.event(Event::Peripherals {
+        generation: hide,
+        result: Ok(ready.clone()),
+    });
+    assert!(matches!(
+        f.dashboard().devices.snapshot.state,
+        ScanState::NotScanned
+    ));
+    unsafe {
+        SendMessageW(f.hwnd, WM_TIMER, PERIPHERALS_TIMER, 0);
+    }
+    f.pump();
+    assert!(
+        !f.drain_commands()
+            .iter()
+            .any(|c| matches!(c, Command::ReadPeripherals { .. }))
+    );
+    unsafe {
+        SendMessageW(f.hwnd, SHOW_DASHBOARD, 0, 0);
+    }
+    f.pump();
+    assert_visible(f.hwnd);
+    // Restore a fresh fixture state for the responsive/screenshot matrix.
+    let pending = f.dashboard().devices.pending;
+    if let Some(generation) = pending {
+        f.event(Event::Peripherals {
+            generation,
+            result: Ok(ready),
+        });
+    } else {
+        let generation = refresh_mock_peripheral_read(f);
+        f.event(Event::Peripherals {
+            generation,
+            result: Ok(ready),
+        });
+    }
+    f.tab(Page::Displays);
+    f.drain_commands();
+    dpi_proxy(f, old_dpi, old.right, old.bottom);
+}
+
 fn verify_adaptive_design(f: &Fixture) {
     let old_dpi = f.dashboard().dpi;
     let old_client = client_rect(f.hwnd);
@@ -1233,7 +2146,9 @@ fn verify_adaptive_design(f: &Fixture) {
     let mut controls = 0;
     for (dpi, logical_w, logical_h) in [
         (96, 480, 440),
+        (96, 600, 600),
         (96, 900, 720),
+        (96, 1200, 760),
         (120, 480, 440),
         (144, 480, 440),
         (144, 900, 720),
@@ -1242,14 +2157,29 @@ fn verify_adaptive_design(f: &Fixture) {
         let w = (logical_w * dpi / 96) as i32;
         let h = (logical_h * dpi / 96) as i32;
         dpi_proxy(f, dpi, w, h);
-        for page in [Page::Displays, Page::Monitors, Page::Audio] {
+        for page in [Page::Displays, Page::Monitors, Page::Audio, Page::Devices] {
             f.tab(page);
             if page == Page::Audio {
                 f.event(Event::Audio(Ok(audio_endpoints())));
+            } else if page == Page::Devices {
+                {
+                    let d = f.dashboard();
+                    verify_wrapping_note(d.devices.summary, d.dpi);
+                    verify_wrapping_note(d.devices.note, d.dpi);
+                }
+                publish_mock_peripherals(f);
             }
             let d = f.dashboard();
             controls += verify_visible_controls(f.hwnd, dpi);
             controls += verify_visible_controls(d.content, dpi);
+            verify_fields(&d, dpi);
+            if page == Page::Monitors {
+                if logical_w == 1200 {
+                    verify_monitor_grid(&d, true);
+                } else if logical_w == 480 {
+                    verify_monitor_grid(&d, false);
+                }
+            }
             for note in [
                 d.advanced.profile_note,
                 d.advanced.hotkey_hint,
@@ -1272,6 +2202,7 @@ fn verify_adaptive_design(f: &Fixture) {
                 Page::Displays => 0,
                 Page::Monitors => 1,
                 Page::Audio => 2,
+                Page::Devices => 3,
             };
             for (i, nav) in d.advanced.nav.into_iter().enumerate() {
                 assert_visible(nav);
@@ -1298,7 +2229,10 @@ fn verify_adaptive_design(f: &Fixture) {
             }
             let viewport = relative_rect(d.view, f.hwnd);
             assert!(
-                viewport.1 > relative_rect(d.advanced.nav[0], f.hwnd).3,
+                d.advanced
+                    .nav
+                    .iter()
+                    .all(|&nav| viewport.1 > relative_rect(nav, f.hwnd).3),
                 "header overlaps content"
             );
             assert!(
@@ -1311,16 +2245,22 @@ fn verify_adaptive_design(f: &Fixture) {
     // Exercise the actual Windows text-scale adapter through its test-only
     // cache. Large content scales fully; fixed chrome deliberately caps at
     // 150% so the scrollable workspace remains available. The largest
-    // preference is tested at regular width instead of forcing desktop
-    // typography into an unrealistically narrow two-column layout.
+    // preference is exercised at compact and regular widths.
     let previous_scale = crate::theme::set_text_scale_for_test(100);
-    for (scale, width, height) in [(150, 480, 440), (225, 900, 720)] {
+    for (scale, width, height) in [(150, 480, 440), (225, 480, 600), (225, 900, 720)] {
         crate::theme::set_text_scale_for_test(scale);
         dpi_proxy(f, 96, width, height);
-        for page in [Page::Displays, Page::Monitors, Page::Audio] {
+        for page in [Page::Displays, Page::Monitors, Page::Audio, Page::Devices] {
             f.tab(page);
             if page == Page::Audio {
                 f.event(Event::Audio(Ok(audio_endpoints())));
+            } else if page == Page::Devices {
+                {
+                    let d = f.dashboard();
+                    verify_wrapping_note(d.devices.summary, d.dpi);
+                    verify_wrapping_note(d.devices.note, d.dpi);
+                }
+                publish_mock_peripherals(f);
             }
             let d = f.dashboard();
             assert!(
@@ -1329,10 +2269,15 @@ fn verify_adaptive_design(f: &Fixture) {
             );
             controls += verify_visible_controls(f.hwnd, 96);
             controls += verify_visible_controls(d.content, 96);
+            verify_fields(&d, 96);
+            if page == Page::Monitors && scale == 225 {
+                verify_monitor_grid(&d, false);
+            }
             let body = match page {
                 Page::Displays => d.advanced.mode_read,
                 Page::Monitors => d.advanced.dim_all,
                 Page::Audio => d.advanced.audio_read,
+                Page::Devices => d.devices.refresh,
             };
             let logical = logical_font_height(body, 96);
             assert!(
@@ -1398,6 +2343,8 @@ fn verify_adaptive_design(f: &Fixture) {
                                 | Command::ReadAudio
                                 | Command::ReadModes { .. }
                                 | Command::ReadDdc { .. }
+                                | Command::ReadPeripherals { .. }
+                                | Command::CancelPeripherals
                         )),
                         "revealing or scrolling the map submitted a hardware write"
                     );
@@ -1567,6 +2514,166 @@ fn capture_client_bmp(hwnd: HWND, path: &std::path::Path) -> Result<(), String> 
     }
 }
 
+// Real Windows HICON decode + DrawIconEx, entirely in a memory DIB.
+// This is not a screenshot of the user's notification area, and never
+// invokes Shell_NotifyIconW. Columns are mock values, rows actual pixel sizes.
+fn capture_battery_icon_sheet(path: &std::path::Path) -> Result<(), String> {
+    let (width, height) = (440i32, 320i32);
+    unsafe {
+        let dc = CreateCompatibleDC(null_mut());
+        if dc.is_null() {
+            return Err("could not create icon preview DC".into());
+        }
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: height,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = null_mut();
+        let bitmap = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        if bitmap.is_null() || bits.is_null() {
+            if !bitmap.is_null() {
+                DeleteObject(bitmap.cast());
+            }
+            DeleteDC(dc);
+            return Err("could not create icon preview bitmap".into());
+        }
+        let old = SelectObject(dc, bitmap.cast());
+        let output = (|| -> Result<(), String> {
+            let p = crate::theme::current();
+            let rect = RECT {
+                left: 0,
+                top: 0,
+                right: width,
+                bottom: height,
+            };
+            let bg = CreateSolidBrush(p.background);
+            if bg.is_null() {
+                return Err("could not create icon preview background".into());
+            }
+            let filled = FillRect(dc, &rect, bg);
+            DeleteObject(bg.cast());
+            if filled == 0 {
+                return Err("could not fill icon preview".into());
+            }
+            SetBkMode(dc, TRANSPARENT as i32);
+            SetTextColor(dc, p.text);
+            let font = GetStockObject(DEFAULT_GUI_FONT);
+            let previous_font = SelectObject(dc, font);
+            let title = |x: i32, y: i32, text: &str| {
+                let utf16: Vec<u16> = text.encode_utf16().collect();
+                TextOutW(dc, x, y, utf16.as_ptr(), utf16.len() as i32);
+            };
+            let values = [
+                (Some(100), "100%"),
+                (Some(74), "74%"),
+                (Some(12), "12%"),
+                (Some(0), "0%"),
+                (None, "Unknown"),
+            ];
+            title(12, 8, "Mock tray battery icons — native sizes");
+            for (i, &(_, text)) in values.iter().enumerate() {
+                title(70 + i as i32 * 72, 32, text);
+            }
+            for (row, size) in [16, 24, 32, 64].into_iter().enumerate() {
+                let y = 52 + row as i32 * 65;
+                title(12, y + 8, &format!("{size}px"));
+                for (col, &(percent, _)) in values.iter().enumerate() {
+                    let icon = crate::peripheral_tray::preview_icon(percent, size);
+                    if icon.is_null() {
+                        return Err(format!(
+                            "native HICON creation failed: {size}px {percent:?}"
+                        ));
+                    }
+                    let drawn = DrawIconEx(
+                        dc,
+                        70 + col as i32 * 72,
+                        y,
+                        icon,
+                        size,
+                        size,
+                        0,
+                        null_mut(),
+                        DI_NORMAL,
+                    );
+                    DestroyIcon(icon);
+                    if drawn == 0 {
+                        return Err(format!("DrawIconEx failed: {size}px {percent:?}"));
+                    }
+                }
+            }
+            SelectObject(dc, previous_font);
+            GdiFlush();
+            let row_bytes = (width as usize * 3 + 3) & !3;
+            let image_bytes = row_bytes * height as usize;
+            let mut data = Vec::with_capacity(54 + image_bytes);
+            data.extend(b"BM");
+            data.extend(((54 + image_bytes) as u32).to_le_bytes());
+            data.extend(0u32.to_le_bytes());
+            data.extend(54u32.to_le_bytes());
+            data.extend(40u32.to_le_bytes());
+            data.extend(width.to_le_bytes());
+            data.extend(height.to_le_bytes());
+            data.extend(1u16.to_le_bytes());
+            data.extend(24u16.to_le_bytes());
+            data.extend(0u32.to_le_bytes());
+            data.extend((image_bytes as u32).to_le_bytes());
+            data.extend([0u8; 16]);
+            let raw = std::slice::from_raw_parts(bits.cast::<u32>(), (width * height) as usize);
+            for row in raw.chunks_exact(width as usize) {
+                for &pixel in row {
+                    data.extend([pixel as u8, (pixel >> 8) as u8, (pixel >> 16) as u8]);
+                }
+                data.resize(data.len() + row_bytes - width as usize * 3, 0);
+            }
+            std::fs::write(path, data).map_err(|e| format!("write battery icon preview: {e}"))
+        })();
+        SelectObject(dc, old);
+        DeleteObject(bitmap.cast());
+        DeleteDC(dc);
+        output
+    }
+}
+
+fn save_mock_preview(
+    f: &Fixture,
+    directory: &std::path::Path,
+    filename: &str,
+    captured: &mut usize,
+    unsupported: &mut usize,
+) {
+    let path = directory.join(filename);
+    match capture_client_bmp(f.hwnd, &path) {
+        Ok(()) => {
+            *captured += 1;
+            eprintln!("Native mock design preview: {}", path.display());
+        }
+        Err(error) => {
+            *unsupported += 1;
+            eprintln!("CAPTURE_UNAVAILABLE {filename}: {error}");
+        }
+    }
+}
+
+fn scroll_panel_into_preview(f: &Fixture, frame: HWND) {
+    let top = relative_rect(frame, f.dashboard().content).1;
+    f.dashboard_mut().scroll_to(top.saturating_sub(8));
+    f.pump();
+    let viewport = f.dashboard().view;
+    let rect = relative_rect(frame, viewport);
+    assert!(
+        rect.1 >= 0 && rect.1 < client_rect(viewport).bottom,
+        "panel is not visible after scrolling to it: {rect:?}"
+    );
+}
+
 fn capture_design_previews(f: &Fixture) {
     use crate::theme::{Palette, set_for_test};
     let screenshot_dir = std::env::var_os("KAJU_UI_SCREENSHOT_DIR").map(std::path::PathBuf::from);
@@ -1627,23 +2734,95 @@ fn capture_design_previews(f: &Fixture) {
             (Page::Displays, "regular", 900, 760),
             (Page::Monitors, "compact", 480, 600),
             (Page::Audio, "compact", 480, 440),
+            (Page::Displays, "compact", 480, 600),
+            (Page::Monitors, "wide", 1200, 760),
+            (Page::Audio, "wide", 1200, 760),
+            (Page::Devices, "compact", 480, 600),
+            (Page::Devices, "wide", 1200, 760),
         ] {
             dpi_proxy(f, 96, width, height);
             f.tab(page);
             if page == Page::Audio {
                 f.event(Event::Audio(Ok(audio_endpoints())));
+            } else if page == Page::Devices {
+                publish_mock_peripherals(f);
             }
             f.scroll_message(SB_TOP);
             f.pump();
             let d = f.dashboard();
             verify_visible_controls(f.hwnd, 96);
             verify_visible_controls(d.content, 96);
+            verify_fields(&d, 96);
+            let track = match page {
+                Page::Monitors => Some(d.cards[0].sliders[0].track),
+                Page::Audio => Some(d.advanced.audio_track),
+                Page::Displays | Page::Devices => None,
+            };
             drop(d);
+            if mode == "high-contrast" {
+                if let Some(track) = track {
+                    let enabled = unsafe { IsWindowEnabled(track) } != 0;
+                    if enabled {
+                        f.dashboard_mut().reveal_focus(track);
+                        unsafe {
+                            SetActiveWindow(f.hwnd);
+                            SetFocus(track);
+                        }
+                        f.pump();
+                        assert_eq!(unsafe { GetFocus() }, track);
+                        msaa_assertion(track, Some(track_value(track)));
+                        if layout == "compact" {
+                            if let Some(dir) = &screenshot_dir {
+                                let name = if page == Page::Audio {
+                                    "audio"
+                                } else {
+                                    "monitors"
+                                };
+                                save_mock_preview(
+                                    f,
+                                    dir,
+                                    &format!("dashboard-{name}-focused-high-contrast.bmp"),
+                                    &mut captured,
+                                    &mut unsupported,
+                                );
+                            }
+                        }
+                        unsafe {
+                            EnableWindow(track, 0);
+                        }
+                        f.pump();
+                        assert_eq!(unsafe { IsWindowEnabled(track) }, 0);
+                        msaa_assertion(track, Some(track_value(track)));
+                        if layout == "compact" {
+                            if let Some(dir) = &screenshot_dir {
+                                let name = if page == Page::Audio {
+                                    "audio"
+                                } else {
+                                    "monitors"
+                                };
+                                save_mock_preview(
+                                    f,
+                                    dir,
+                                    &format!("dashboard-{name}-disabled-high-contrast.bmp"),
+                                    &mut captured,
+                                    &mut unsupported,
+                                );
+                            }
+                        }
+                        unsafe {
+                            EnableWindow(track, 1);
+                        }
+                        f.pump();
+                        f.scroll_message(SB_TOP);
+                    }
+                }
+            }
             if let Some(dir) = &screenshot_dir {
                 let page_name = match page {
                     Page::Displays => "displays",
                     Page::Monitors => "monitors",
                     Page::Audio => "audio",
+                    Page::Devices => "devices",
                 };
                 let path = dir.join(format!("dashboard-{page_name}-{layout}-{mode}.bmp"));
                 match capture_client_bmp(f.hwnd, &path) {
@@ -1655,6 +2834,183 @@ fn capture_design_previews(f: &Fixture) {
                         unsupported += 1;
                         eprintln!("CAPTURE_UNAVAILABLE {mode} {page_name}: {error}");
                     }
+                }
+                if page == Page::Devices && layout == "wide" {
+                    let generation = refresh_mock_peripheral_read(f);
+                    f.event(Event::Peripherals {
+                        generation,
+                        result: Ok(mock_batteryhub_peripherals()),
+                    });
+                    f.scroll_message(SB_TOP);
+                    save_mock_preview(
+                        f,
+                        dir,
+                        &format!("dashboard-devices-provider-{mode}.bmp"),
+                        &mut captured,
+                        &mut unsupported,
+                    );
+                    let generation = refresh_mock_peripheral_read(f);
+                    f.event(Event::Peripherals {
+                        generation,
+                        result: Ok(mock_peripherals()),
+                    });
+                }
+                if page == Page::Devices && layout == "compact" {
+                    f.scroll_message(SB_BOTTOM);
+                    save_mock_preview(
+                        f,
+                        dir,
+                        &format!("dashboard-devices-disconnected-{mode}.bmp"),
+                        &mut captured,
+                        &mut unsupported,
+                    );
+                    if mode != "high-contrast" {
+                        let generation = refresh_mock_peripheral_read(f);
+                        let stale = crate::peripherals::PeripheralSnapshot::failed(
+                            Some(&mock_peripherals()),
+                            "Mock battery query timeout",
+                        );
+                        f.event(Event::Peripherals {
+                            generation,
+                            result: Ok(stale),
+                        });
+                        f.scroll_message(SB_TOP);
+                        save_mock_preview(
+                            f,
+                            dir,
+                            &format!("dashboard-devices-outdated-{mode}.bmp"),
+                            &mut captured,
+                            &mut unsupported,
+                        );
+                        let generation = refresh_mock_peripheral_read(f);
+                        f.event(Event::Peripherals {
+                            generation,
+                            result: Ok(mock_peripherals()),
+                        });
+                    }
+                }
+            }
+        }
+        if let Some(dir) = &screenshot_dir {
+            let path = dir.join(format!("dashboard-tray-battery-icons-{mode}.bmp"));
+            capture_battery_icon_sheet(&path).expect("native battery icon paint preview");
+            captured += 1;
+            eprintln!("Native mock battery icon sheet: {}", path.display());
+        }
+        // Deliberately expose the controls below the first viewport. These
+        // mock replies are identical to worker replies; no hardware calls.
+        if mode != "high-contrast" {
+            if let Some(dir) = &screenshot_dir {
+                dpi_proxy(f, 96, 900, 830);
+                f.tab(Page::Displays);
+                let (mode_combo, profile_frame, mode_frame) = {
+                    let d = f.dashboard();
+                    (
+                        d.advanced.mode_display,
+                        d.advanced.layout_frame,
+                        d.advanced.mode_frame,
+                    )
+                };
+                f.choose(mode_combo, 1);
+                let current = crate::layout::DisplayMode {
+                    width: 2560,
+                    height: 1440,
+                    refresh_hz: 60,
+                    rotation: 0,
+                };
+                f.event(Event::Modes {
+                    device_name: monitor(1).device_name,
+                    result: Ok(crate::layout::DisplayModes {
+                        current,
+                        available: vec![
+                            current,
+                            crate::layout::DisplayMode {
+                                refresh_hz: 120,
+                                ..current
+                            },
+                            crate::layout::DisplayMode {
+                                width: 1920,
+                                height: 1080,
+                                ..current
+                            },
+                        ],
+                    }),
+                });
+                assert!(
+                    f.dashboard().advanced.modes.is_some(),
+                    "preview mode mock was not accepted"
+                );
+                for (panel, name) in [
+                    (profile_frame, "saved-layouts"),
+                    (mode_frame, "display-modes"),
+                ] {
+                    scroll_panel_into_preview(f, panel);
+                    save_mock_preview(
+                        f,
+                        dir,
+                        &format!("dashboard-{name}-{mode}.bmp"),
+                        &mut captured,
+                        &mut unsupported,
+                    );
+                }
+                f.tab(Page::Monitors);
+                let (ddc_combo, preset_frame, ddc_frame) = {
+                    let d = f.dashboard();
+                    (
+                        d.advanced.ddc_display,
+                        d.advanced.preset_frame,
+                        d.advanced.ddc_frame,
+                    )
+                };
+                f.choose(ddc_combo, 1);
+                use crate::ddc_controls::{Choice, Controls, Selection};
+                f.event(Event::Ddc {
+                    id: monitor(1).id,
+                    result: Ok(Controls {
+                        input: Selection {
+                            current: Some(0x0f),
+                            choices: vec![
+                                Choice {
+                                    value: 0x0f,
+                                    label: "DisplayPort".into(),
+                                },
+                                Choice {
+                                    value: 0x11,
+                                    label: "HDMI".into(),
+                                },
+                            ],
+                        },
+                        color: Selection {
+                            current: Some(0x05),
+                            choices: vec![
+                                Choice {
+                                    value: 0x05,
+                                    label: "6500 K".into(),
+                                },
+                                Choice {
+                                    value: 0x08,
+                                    label: "9300 K".into(),
+                                },
+                            ],
+                        },
+                    }),
+                });
+                assert!(
+                    f.dashboard().advanced.ddc.is_some(),
+                    "preview DDC mock was not accepted"
+                );
+                for (panel, name) in [
+                    (preset_frame, "monitor-presets"),
+                    (ddc_frame, "input-and-color"),
+                ] {
+                    scroll_panel_into_preview(f, panel);
+                    save_mock_preview(
+                        f,
+                        dir,
+                        &format!("dashboard-{name}-{mode}.bmp"),
+                        &mut captured,
+                        &mut unsupported,
+                    );
                 }
             }
         }
