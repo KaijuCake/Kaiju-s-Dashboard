@@ -56,6 +56,13 @@ jobs:
       - name: Run locked Windows unit and integration tests (no hardware operations)
         shell: pwsh
         run: cargo test --locked --target x86_64-pc-windows-msvc
+      - name: Exercise native scroll, clipping, focus and control stability
+        shell: pwsh
+        run: |
+          $Result = cargo test --locked --target x86_64-pc-windows-msvc --bin kaijus-dashboard native_dashboard_scroll_tabs_focus_and_mock_controls -- --nocapture --test-threads=1 2>&1 | Tee-Object -Variable TestLog
+          $Result | ForEach-Object { Write-Host $_ }
+          if ($LASTEXITCODE -ne 0) { throw "Native UI smoke test failed." }
+          if (-not ($TestLog -match 'test result: ok\. 1 passed')) { throw "Native UI smoke test did not run exactly once." }
       - name: Build and verify the portable beta
         shell: pwsh
         run: |
@@ -70,8 +77,8 @@ jobs:
           compression-level: 0
           retention-days: 14
 
-  publish-feature-beta:
-    name: Publish the reviewed feature beta
+  publish-scroll-beta:
+    name: Publish the reviewed scroll-performance beta
     needs: [checks-linux, checks-windows]
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
@@ -79,11 +86,11 @@ jobs:
     permissions:
       contents: write
     concurrency:
-      group: dashboard-release-v0.1.1-beta.1
+      group: dashboard-release-v0.1.2-beta.1
       cancel-in-progress: false
     env:
       # Intentional one-shot release. Updating this tag is a separate release decision.
-      BETA_TAG: v0.1.1-beta.1
+      BETA_TAG: v0.1.2-beta.1
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -130,5 +137,5 @@ jobs:
 
           gh release create "$BETA_TAG" "$zip" "$zip.sha256" \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" "${verify[@]}" \
-            --title "Kaiju's Dashboard — Feature beta 2 (Windows)" --prerelease --latest=false \
-            --notes "Portable feature beta for 64-bit Windows 10/11. Includes saved arrangements and shortcuts, Windows audio, linked brightness and monitor presets, supported display modes, and supported monitor input/color selection. Quit the old tray instance first. Download the ZIP, extract it, and open kaijus-dashboard.exe. No installation or startup changes. Unsigned beta; SHA-256 provided. Native automated tests do not exercise live display or DDC hardware. See the README for verification and support limitations."
+            --title "Kaiju's Dashboard — Scroll and UI stability beta (Windows)" --prerelease --latest=false \
+            --notes "Portable scroll and UI stability beta for 64-bit Windows 10/11. Retains saved arrangements, Windows audio, linked brightness, presets, supported modes, and supported input/color choices while reducing repaint and layout churn during scrolling. Quit the old tray instance first. Download the ZIP, extract it, and open kaijus-dashboard.exe. No installation or startup changes. Unsigned beta; SHA-256 provided. Native automated tests do not exercise live display or DDC hardware. See the README for verification and support limitations."
