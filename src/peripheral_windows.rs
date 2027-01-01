@@ -144,6 +144,7 @@ fn normalize(m: Metadata) -> Option<PeripheralDevice> {
         transport: transport(&m.hardware_ids),
         connection,
         battery,
+        voltage_mv: None,
         source: if battery.is_some() {
             BatterySource::WindowsDeviceProperty
         } else {

@@ -28,6 +28,7 @@ fn d(
             ConnectionStatus::Disconnected
         },
         battery: p,
+        voltage_mv: None,
         source: BatterySource::WindowsDeviceProperty,
         charging: None,
     }
@@ -351,4 +352,47 @@ fn unchanged_auto_setting_is_nonwriting_and_checks_disk() {
         SelectionStore::load(path).unwrap().current(),
         &Selection::Custom(vec![])
     );
+}
+
+#[test]
+fn explicit_ghub_model_query_replaces_only_linked_native_pick_and_never_auto_migrates() {
+    let mut native = d(
+        "logitech-lightspeed:deadbeef-abcd-0000-0000-123456789abc:1:4087:000123ab",
+        "G903",
+        DeviceCategory::Mouse,
+        true,
+        Some(45),
+    );
+    native.source = BatterySource::LogitechVoltageEstimate;
+    native.voltage_mv = Some(3790);
+    native.transport = Transport::Wireless;
+    let mut ghub = d(
+        &format!("g903-model:{}", native.id),
+        "G903 G HUB",
+        DeviceCategory::Mouse,
+        true,
+        Some(61),
+    );
+    ghub.source = BatterySource::LogitechGHubQuery;
+    let keyboard = d(
+        "keyboard",
+        "Keyboard",
+        DeviceCategory::Keyboard,
+        true,
+        Some(90),
+    );
+    let snapshot = PeripheralSnapshot::ready(vec![native.clone(), ghub.clone(), keyboard.clone()]);
+    let auto = Selection::Auto;
+    assert_eq!(auto.entries(&snapshot, true)[0].percent, Some(45));
+    let chosen = auto.toggled(&snapshot, &ghub).unwrap();
+    assert_eq!(chosen.entries(&snapshot, true)[0].percent, Some(61));
+    assert_eq!(chosen.entries(&snapshot, true).len(), 1);
+    let chosen = chosen.toggled(&snapshot, &keyboard).unwrap();
+    assert_eq!(chosen.entries(&snapshot, true).len(), 2);
+    let gone = PeripheralSnapshot::ready(vec![native.clone(), keyboard]);
+    assert_eq!(chosen.entries(&gone, true)[0].percent, None);
+    let native_again = chosen.toggled(&snapshot, &native).unwrap();
+    assert_eq!(native_again.entries(&snapshot, true).len(), 2);
+    assert!(native_again.includes(&snapshot, &native));
+    assert!(!native_again.includes(&snapshot, &ghub));
 }

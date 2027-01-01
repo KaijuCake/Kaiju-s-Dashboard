@@ -135,11 +135,51 @@ fn foreground_conflict(
     }
 }
 
+// Explicitly opted-in independent overlay. Never covers the taskbar,
+// reserves desktop space, or modifies notification-area settings.
+fn floating_slot(
+    bar: Rect,
+    work: Rect,
+    monitor: Rect,
+    sizes: &[(i32, i32)],
+    gap: i32,
+) -> Option<(Rect, usize)> {
+    if gap < 0 || !monitor.contains(bar) || !monitor.contains(work) || bar.width() <= bar.height() {
+        return None;
+    }
+    let bottom_bar = bar.bottom == monitor.bottom;
+    let top_bar = bar.top == monitor.top;
+    if bottom_bar == top_bar {
+        return None;
+    }
+    let right = work.right.min(bar.right).checked_sub(gap)?;
+    sizes.iter().enumerate().find_map(|(index, &(w, h))| {
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        let (top, bottom) = if bottom_bar {
+            let bottom = bar.top.min(work.bottom).checked_sub(gap)?;
+            (bottom.checked_sub(h)?, bottom)
+        } else {
+            let top = bar.bottom.max(work.top).checked_add(gap)?;
+            (top, top.checked_add(h)?)
+        };
+        let rect = Rect {
+            left: right.checked_sub(w)?,
+            right,
+            top,
+            bottom,
+        };
+        (work.contains(rect) && !bar.intersects(rect)).then_some((rect, index))
+    })
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Anchor {
     pub rect: Rect,
     pub dpi: u32,
     pub taskbar_hwnd: usize,
+    pub floating: bool,
     shell_pid: u32,
     // Store the actual window (not its clipped/corroborated intersection)
     // and monitor observed alongside the accessibility snapshot. Geometry
@@ -160,8 +200,12 @@ impl Anchor {
         self.taskbar_window == taskbar_window
             && self.monitor == monitor
             && self.work_area == work_area
-            && taskbar_window.contains(self.rect)
             && monitor.contains(self.rect)
+            && if self.floating {
+                work_area.contains(self.rect) && !taskbar_window.intersects(self.rect)
+            } else {
+                taskbar_window.contains(self.rect)
+            }
     }
 }
 
@@ -844,10 +888,17 @@ mod native {
         {
             return false;
         }
+        let slot = if anchor.floating
+            && window_pid(unsafe { GetForegroundWindow() }) != Some(anchor.shell_pid)
+        {
+            None
+        } else {
+            Some(anchor.rect)
+        };
         foreground_conflict(
             foreground_frame(hwnd, shell),
             win_rect(info.rcMonitor),
-            Some(anchor.rect),
+            slot,
         )
         .is_none()
     }
@@ -864,6 +915,48 @@ mod native {
         desired_height_dip: i32,
     ) -> Result<Anchor, AnchorFailure> {
         find_anchor_options(&[(desired_width_dip, desired_height_dip)]).map(|(anchor, _)| anchor)
+    }
+
+    // A separate opt-in fallback uses fresh official geometry, independently
+    // of the accessibility tree. It stays within the existing work area.
+    pub fn find_floating_anchor(sizes: &[(i32, i32)]) -> Result<(Anchor, usize), AnchorFailure> {
+        if sizes.is_empty()
+            || sizes.len() > MAX_ANCHOR_OPTIONS
+            || sizes
+                .iter()
+                .any(|&(w, h)| !(1..=2048).contains(&w) || !(1..=512).contains(&h))
+        {
+            return Err(AnchorFailure::InvalidGeometry);
+        }
+        let bar = taskbar()?;
+        let sizes_px: Vec<_> = sizes
+            .iter()
+            .map(|&(w, h)| (dpi_px(w, bar.dpi), dpi_px(h, bar.dpi)))
+            .collect();
+        // Use actual window geometry for clipping; don't cover even an
+        // optical frame difference in the corroborated shell rectangle.
+        let (rect, index) = floating_slot(
+            bar.rect,
+            bar.work_area,
+            bar.monitor,
+            &sizes_px,
+            dpi_px(8, bar.dpi),
+        )
+        .ok_or(AnchorFailure::NoAvailableGap)?;
+        let anchor = Anchor {
+            rect,
+            dpi: bar.dpi,
+            taskbar_hwnd: bar.hwnd as usize,
+            floating: true,
+            shell_pid: bar.pid,
+            taskbar_window: bar.window,
+            monitor: bar.monitor,
+            work_area: bar.work_area,
+        };
+        if !anchor_still_safe(anchor) {
+            return Err(AnchorFailure::Obscured);
+        }
+        Ok((anchor, index))
     }
 
     /// Try ordered size alternatives against one cached UIA snapshot, not
@@ -930,6 +1023,7 @@ mod native {
                 rect,
                 dpi: bar.dpi,
                 taskbar_hwnd: bar.hwnd as usize,
+                floating: false,
                 shell_pid: bar.pid,
                 taskbar_window: bar.window,
                 monitor: bar.monitor,
@@ -941,7 +1035,7 @@ mod native {
 }
 
 #[cfg(windows)]
-pub use native::{anchor_still_safe, find_anchor, find_anchor_options};
+pub use native::{anchor_still_safe, find_anchor, find_anchor_options, find_floating_anchor};
 
 #[cfg(test)]
 mod tests {
@@ -1053,11 +1147,30 @@ mod tests {
     }
 
     #[test]
+    fn floating_fallback_stays_in_work_area_and_tries_smaller_sizes() {
+        let (slot, i) = floating_slot(BAR, WORK, MON, &[(3000, 32), (96, 36)], 8).unwrap();
+        assert_eq!(i, 1);
+        assert_eq!(slot, r(1816, 988, 1912, 1024));
+        assert!(WORK.contains(slot) && !BAR.intersects(slot));
+        let top = r(0, 0, 1920, 48);
+        let work = r(0, 48, 1920, 1080);
+        assert_eq!(
+            floating_slot(top, work, MON, &[(96, 36)], 8),
+            Some((r(1816, 56, 1912, 92), 0))
+        );
+        assert!(floating_slot(BAR, WORK, MON, &[(1920, 36)], 8).is_none());
+        assert!(
+            floating_slot(r(0, 0, 48, 1080), r(48, 0, 1920, 1080), MON, &[(96, 36)], 8).is_none()
+        );
+    }
+
+    #[test]
     fn a_moved_or_resized_bar_invalidates_cached_gap_even_when_it_contains_it() {
         let anchor = Anchor {
             rect: r(1498, 1040, 1586, 1072),
             dpi: 96,
             taskbar_hwnd: 1,
+            floating: false,
             shell_pid: 42,
             taskbar_window: BAR,
             monitor: MON,
@@ -1085,6 +1198,7 @@ mod tests {
             rect: r(1498, 1040, 1586, 1072),
             dpi: 96,
             taskbar_hwnd: 1,
+            floating: false,
             shell_pid: 42,
             taskbar_window: BAR,
             monitor: MON,

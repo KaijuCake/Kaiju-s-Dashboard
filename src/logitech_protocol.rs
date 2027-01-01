@@ -103,6 +103,7 @@ pub struct BatteryReading {
     pub charging: Option<bool>,
     /// A live voltage-derived estimate, never a reported percentage.
     pub estimated: bool,
+    pub voltage_mv: Option<u16>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -247,6 +248,7 @@ fn unified_battery(caps: [u8; 3], status: [u8; 3]) -> BatteryReading {
         percent,
         charging,
         estimated: false,
+        voltage_mv: None,
     }
 }
 
@@ -268,6 +270,7 @@ fn legacy_battery(caps: [u8; 3], status: [u8; 3]) -> Result<BatteryReading, Prob
         percent,
         charging,
         estimated: false,
+        voltage_mv: None,
     })
 }
 
@@ -295,7 +298,8 @@ fn voltage_battery(data: [u8; 3]) -> Result<BatteryReading, ProbeError> {
         }
     };
     // Overly precise readings are misleading, especially on external power.
-    // The firmware's critical flag bounds the numerical estimate at 10%.
+    // A confirmed full status is stronger evidence than a generic curve.
+    // The firmware's critical flag takes priority if flags conflict.
     const LANDMARKS: [(u16, u16); 7] = [
         (3500, 0),
         (3670, 10),
@@ -324,6 +328,8 @@ fn voltage_battery(data: [u8; 3]) -> Result<BatteryReading, ProbeError> {
     // invalidate an in-range voltage; the marked estimate remains useful.
     let percent = if flags & 0x20 != 0 {
         percent.min(10)
+    } else if flags & 0x87 == 0x81 {
+        100
     } else {
         percent
     };
@@ -331,6 +337,7 @@ fn voltage_battery(data: [u8; 3]) -> Result<BatteryReading, ProbeError> {
         percent: Some(percent),
         charging,
         estimated: true,
+        voltage_mv: Some(mv),
     })
 }
 
@@ -368,6 +375,7 @@ mod tests {
                 percent: Some(83),
                 charging: Some(true),
                 estimated: false,
+                voltage_mv: None,
             }
         );
         assert_eq!(&sent[0][..7], &[0x11, 0xff, 0, 0x19, 0, 0, 9]);
@@ -481,7 +489,8 @@ mod tests {
             BatteryReading {
                 percent: Some(50),
                 charging: Some(false),
-                estimated: true
+                estimated: true,
+                voltage_mv: Some(3805),
             }
         );
         assert_eq!(sent[0], [0x10, 1, 0, 0x17, 0, 0, 7]);
@@ -560,6 +569,13 @@ mod tests {
         assert_eq!(unknown_charge.percent, Some(50));
         assert_eq!(unknown_charge.charging, None);
         assert!(unknown_charge.estimated);
+        assert_eq!(unknown_charge.voltage_mv, Some(3805));
+        let full = voltage_battery([0x0e, 0xdd, 0x81]).unwrap();
+        assert_eq!((full.percent, full.charging), (Some(100), Some(false)));
+        assert_eq!(
+            voltage_battery([0x0e, 0xdd, 0xa1]).unwrap().percent,
+            Some(10)
+        );
         assert_eq!(
             voltage_battery([0x0e, 0xdd, 0x20]).unwrap().percent,
             Some(10)
@@ -578,6 +594,7 @@ mod tests {
                 percent: None,
                 charging: None,
                 estimated: false,
+                voltage_mv: None,
             }
         );
     }

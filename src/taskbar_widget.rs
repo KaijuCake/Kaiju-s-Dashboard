@@ -2,14 +2,16 @@
 //! Placement is a fresh verified observation from taskbar_anchor; do not
 //! manufacture a taskbar slot or move/reparent any shell HWND.
 use crate::design_tokens as dt;
+use crate::peripherals::DeviceCategory;
 use std::time::{Duration, Instant};
 
 // Compact category + numeric readback. Retain room for the widest ~100%
 // estimate in the system value font; the redundant meter is omitted.
-pub const WIDTH_DIP: i32 = 22 * dt::UNIT;
+pub const WIDTH_DIP: i32 = 24 * dt::UNIT;
 pub const MAX_VISIBLE: usize = 4;
-pub const MORE_DIP: i32 = 10 * dt::UNIT;
+pub const MORE_DIP: i32 = 12 * dt::UNIT;
 pub const HEIGHT_DIP: i32 = 8 * dt::UNIT;
+const GLYPH_DIP: i32 = 5 * dt::UNIT;
 const READING_MAX_AGE: Duration = Duration::from_secs(180);
 const ANCHOR_MAX_AGE: Duration = Duration::from_millis(2500);
 const FALLBACK_PROBE_INTERVAL: Duration = Duration::from_secs(5);
@@ -77,7 +79,73 @@ fn percent_label(p: Option<u8>, estimated: bool) -> String {
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct FallbackPresentation {
     level: Option<u8>,
+    category: DeviceCategory,
     tooltip: String,
+}
+
+// A purpose-made 16px tray raster, not a scaled-down strip. The upper
+// silhouette identifies the device; a high-contrast gauge below indicates
+// the level. Exact/estimated readbacks remain in the native tooltip.
+fn tray_pixels(category: DeviceCategory, level: Option<u8>) -> [u32; 256] {
+    let rows: [u16; 10] = match category {
+        DeviceCategory::Mouse => [
+            0x03c0, 0x07e0, 0x0660, 0x0660, 0x07e0, 0x07e0, 0x07e0, 0x07e0, 0x03c0, 0x0180,
+        ],
+        DeviceCategory::Keyboard => [
+            0, 0, 0x3ffc, 0x3ffc, 0x2924, 0x3ffc, 0x2924, 0x3ffc, 0x2814, 0x3ffc,
+        ],
+        DeviceCategory::Headset => [
+            0x03c0, 0x0e70, 0x1830, 0x1010, 0x3018, 0x783c, 0x783c, 0x783c, 0x3018, 0x0038,
+        ],
+        DeviceCategory::Controller => [
+            0, 0x0ff0, 0x1ff8, 0x372c, 0x23f4, 0x772e, 0x7ffe, 0x7ffe, 0x380c, 0x1008,
+        ],
+        DeviceCategory::Other => [
+            0, 0x0ff0, 0x1998, 0x318c, 0x366c, 0x366c, 0x318c, 0x1998, 0x0ff0, 0,
+        ],
+    };
+    let mut pixels = [0; 256];
+    let ink = |x: i32, y: i32| {
+        (0..16).contains(&x) && (0..10).contains(&y) && rows[y as usize] & (1 << (15 - x)) != 0
+    };
+    for y in 0..11 {
+        for x in 0..16 {
+            let near = (-1..=1).any(|dy| (-1..=1).any(|dx| ink(x + dx, y + dy)));
+            pixels[(y * 16 + x) as usize] = if ink(x, y) {
+                0xffffffff
+            } else if near {
+                0xff000000
+            } else {
+                0
+            };
+        }
+    }
+    for y in 12..16 {
+        for x in 0..16 {
+            pixels[y * 16 + x] = if y == 12 || y == 15 || x == 0 || x == 15 {
+                0xff000000
+            } else {
+                0xffdddddd
+            };
+        }
+    }
+    match level.filter(|&n| n <= 100) {
+        Some(n) => {
+            let filled = (14 * usize::from(n) + 50) / 100;
+            for y in 13..15 {
+                for x in 1..=14 {
+                    pixels[y * 16 + x] = if x <= filled { 0xff202020 } else { 0xffffffff };
+                }
+            }
+        }
+        None => {
+            for x in [5, 7, 9, 11] {
+                pixels[13 * 16 + x] = 0xff202020;
+                pixels[14 * 16 + x] = 0xff202020;
+            }
+        }
+    }
+    pixels
 }
 
 #[derive(Default)]
@@ -224,7 +292,7 @@ fn utf16_truncate(text: &str, limit: usize) -> String {
 mod native {
     use super::*;
     use crate::display_map::{fill, rounded, text};
-    use crate::peripherals::{DeviceCategory, PeripheralSnapshot};
+    use crate::peripherals::PeripheralSnapshot;
     use crate::taskbar_anchor::{self, Anchor, AnchorFailure};
     use crate::taskbar_selection::{Selection, WidgetEntry};
     use crate::theme;
@@ -402,14 +470,18 @@ mod native {
         let lowest = reading
             .entries
             .iter()
-            .filter_map(|entry| current(entry).map(|n| (n, entry.estimated)))
+            .filter_map(|entry| current(entry).map(|n| (n, entry.estimated, entry.category)))
             .min();
-        let level = lowest.map(|(n, _)| n);
+        let level = lowest.map(|(n, _, _)| n);
+        let category = lowest
+            .map(|(_, _, category)| category)
+            .or_else(|| reading.entries.first().map(|entry| entry.category))
+            .unwrap_or(DeviceCategory::Other);
         let total = reading.entries.len();
         let mut tooltip = if total > 1 {
             match lowest {
-                Some((n, true)) => format!("Kaiju battery, lowest ~{n}% estimated: "),
-                Some((n, false)) => format!("Kaiju battery, lowest {n}%: "),
+                Some((n, true, _)) => format!("Kaiju battery, lowest ~{n}% estimated: "),
+                Some((n, false, _)) => format!("Kaiju battery, lowest {n}%: "),
                 None => "Kaiju battery, all unknown: ".to_owned(),
             }
         } else {
@@ -443,6 +515,7 @@ mod native {
         }
         FallbackPresentation {
             level,
+            category,
             tooltip: utf16_truncate(&tooltip, 127),
         }
     }
@@ -451,7 +524,7 @@ mod native {
     // against light, dark and high contrast shell backgrounds. No number is
     // invented for unknown data; use an open slash instead. The Shell tooltip
     // carries exact/estimated percentages and actual device identities.
-    fn fallback_icon(level: Option<u8>) -> HICON {
+    fn fallback_icon(category: DeviceCategory, level: Option<u8>) -> HICON {
         let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.clamp(16, 64);
         let mut info = BITMAPINFO::default();
         info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
@@ -471,28 +544,11 @@ mod native {
                 return null_mut();
             }
             let pixels = std::slice::from_raw_parts_mut(bits.cast::<u32>(), (size * size) as usize);
-            pixels.fill(0);
-            let p = |n: i32| n * size / 16;
-            let mut draw = |x: i32, y: i32, right: i32, bottom: i32, argb: u32| {
-                for py in p(y)..p(bottom) {
-                    for px in p(x)..p(right) {
-                        pixels[(py * size + px) as usize] = argb;
-                    }
-                }
-            };
-            draw(0, 3, 14, 13, 0xff000000);
-            draw(1, 4, 13, 12, 0xffffffff);
-            draw(2, 5, 12, 11, 0xff000000);
-            draw(14, 6, 16, 10, 0xff000000);
-            draw(14, 7, 15, 9, 0xffffffff);
-            if let Some(value) = level.filter(|&p| p <= 100) {
-                let units = (8 * i32::from(value) + 50) / 100;
-                if units > 0 {
-                    draw(3, 6, 3 + units, 10, 0xffffffff);
-                }
-            } else {
-                for i in 0..4 {
-                    draw(5 + i, 9 - i, 6 + i, 10 - i, 0xffffffff);
+            let raster = tray_pixels(category, level);
+            for y in 0..size {
+                for x in 0..size {
+                    pixels[(y * size + x) as usize] =
+                        raster[((y * 16 / size) * 16 + x * 16 / size) as usize];
                 }
             }
             // Per-pixel alpha is the transparency authority. Initialize a
@@ -523,6 +579,85 @@ mod native {
                 DeleteObject(mask);
             }
             icon
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capture_tray_icons_for_test(path: &std::path::Path) -> Result<(), String> {
+        const W: i32 = 240;
+        const H: i32 = 96;
+        unsafe {
+            let mut info = BITMAPINFO::default();
+            info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            info.bmiHeader.biWidth = W;
+            info.bmiHeader.biHeight = -H;
+            info.bmiHeader.biPlanes = 1;
+            info.bmiHeader.biBitCount = 32;
+            info.bmiHeader.biCompression = BI_RGB;
+            let dc = CreateCompatibleDC(null_mut());
+            if dc.is_null() {
+                return Err("Could not allocate icon preview DC".into());
+            }
+            let mut bits = null_mut();
+            let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            if bitmap.is_null() || bits.is_null() {
+                if !bitmap.is_null() {
+                    DeleteObject(bitmap);
+                }
+                DeleteDC(dc);
+                return Err("Could not allocate icon preview bitmap".into());
+            }
+            let old = SelectObject(dc, bitmap);
+            let pixels = std::slice::from_raw_parts_mut(bits.cast::<u32>(), (W * H) as usize);
+            for y in 0..H {
+                let color = if y < H / 2 { 0xfff0f0f0 } else { 0xff202020 };
+                pixels[(y * W) as usize..((y + 1) * W) as usize].fill(color);
+            }
+            let categories = [
+                DeviceCategory::Mouse,
+                DeviceCategory::Keyboard,
+                DeviceCategory::Headset,
+                DeviceCategory::Controller,
+                DeviceCategory::Other,
+            ];
+            let mut ok = true;
+            for (i, cat) in categories.into_iter().enumerate() {
+                let icon = fallback_icon(cat, Some([64, 85, 42, 20, 100][i]));
+                if icon.is_null() {
+                    ok = false;
+                    continue;
+                }
+                for y in [0, H / 2] {
+                    let x = i as i32 * 48;
+                    ok &=
+                        DrawIconEx(dc, x + 16, y + 3, icon, 16, 16, 0, null_mut(), DI_NORMAL) != 0;
+                    ok &=
+                        DrawIconEx(dc, x + 12, y + 22, icon, 24, 24, 0, null_mut(), DI_NORMAL) != 0;
+                }
+                DestroyIcon(icon);
+            }
+            GdiFlush();
+            let mut bmp = Vec::new();
+            bmp.extend(b"BM");
+            bmp.extend((54u32 + W as u32 * H as u32 * 4).to_le_bytes());
+            bmp.extend([0u8; 4]);
+            bmp.extend(54u32.to_le_bytes());
+            bmp.extend(40u32.to_le_bytes());
+            bmp.extend(W.to_le_bytes());
+            bmp.extend((-H).to_le_bytes());
+            bmp.extend(1u16.to_le_bytes());
+            bmp.extend(32u16.to_le_bytes());
+            bmp.extend([0u8; 24]);
+            for pixel in pixels.iter() {
+                bmp.extend(pixel.to_le_bytes());
+            }
+            SelectObject(dc, old);
+            DeleteObject(bitmap);
+            DeleteDC(dc);
+            if !ok {
+                return Err("Native icon preview draw failed".into());
+            }
+            std::fs::write(path, bmp).map_err(|e| e.to_string())
         }
     }
 
@@ -567,7 +702,7 @@ mod native {
                     lf
                 };
                 lf.lfHeight = -px(
-                    dt::VALUE.size * self.text_scale.get() as i32 / 100,
+                    (dt::VALUE.size + 2) * self.text_scale.get() as i32 / 100,
                     self.dpi.get(),
                 );
                 lf.lfWeight = FW_SEMIBOLD as i32;
@@ -620,6 +755,8 @@ mod native {
     struct Request {
         epoch: u64,
         options: Vec<StripLayout>,
+        allow_floating: bool,
+        prefer_floating: bool,
     }
     struct Observation {
         epoch: u64,
@@ -641,16 +778,37 @@ mod native {
                     // A shell query can take a meaningful fraction of the
                     // anchor lifetime. Age the evidence from the beginning,
                     // not from the time its potentially stale snapshot returns.
-                    let at = Instant::now();
+                    let mut at = Instant::now();
                     let sizes: Vec<_> = r.options.iter().map(|o| (o.width, o.height)).collect();
-                    let anchor =
-                        taskbar_anchor::find_anchor_options(&sizes).and_then(|(anchor, index)| {
-                            r.options
-                                .get(index)
-                                .copied()
-                                .map(|layout| (anchor, layout))
-                                .ok_or(AnchorFailure::InvalidGeometry)
-                        });
+                    let result = if r.allow_floating && r.prefer_floating {
+                        taskbar_anchor::find_floating_anchor(&sizes)
+                    } else {
+                        let inline = taskbar_anchor::find_anchor_options(&sizes);
+                        if r.allow_floating
+                            && matches!(
+                                inline,
+                                Err(AnchorFailure::NoAvailableGap
+                                    | AnchorFailure::MissingTarget
+                                    | AnchorFailure::AmbiguousTarget
+                                    | AnchorFailure::IncompleteEvidence
+                                    | AnchorFailure::AccessibilityUnavailable
+                                    | AnchorFailure::Obscured
+                                    | AnchorFailure::InvalidGeometry)
+                            )
+                        {
+                            at = Instant::now();
+                            taskbar_anchor::find_floating_anchor(&sizes)
+                        } else {
+                            inline
+                        }
+                    };
+                    let anchor = result.and_then(|(anchor, index)| {
+                        r.options
+                            .get(index)
+                            .copied()
+                            .map(|layout| (anchor, layout))
+                            .ok_or(AnchorFailure::InvalidGeometry)
+                    });
                     if observed
                         .send(Observation {
                             epoch: r.epoch,
@@ -676,6 +834,8 @@ mod native {
         inflight: bool,
         enabled: bool,
         strip_preferred: bool,
+        floating_preferred: bool,
+        floating_active: bool,
         epoch: u64,
         observation: Option<(Anchor, StripLayout, Instant)>,
         placed: Option<(i32, i32, i32, i32, u32, usize)>,
@@ -787,6 +947,8 @@ mod native {
                 inflight: false,
                 enabled: false,
                 strip_preferred: true,
+                floating_preferred: false,
+                floating_active: false,
                 epoch: 0,
                 observation: None,
                 placed: None,
@@ -904,7 +1066,11 @@ mod native {
             } else if !self.strip_preferred {
                 "Separate strip not requested."
             } else if self.placed.is_some() {
-                "Safe compact strip active."
+                if self.floating_active {
+                    "Floating strip active above/below taskbar."
+                } else {
+                    "Safe compact strip active."
+                }
             } else {
                 self.anchor_reason.as_str()
             };
@@ -918,6 +1084,13 @@ mod native {
         pub fn set_strip_preferred(&mut self, prefer: bool) {
             if self.strip_preferred != prefer {
                 self.strip_preferred = prefer;
+                self.taskbar_created();
+            }
+        }
+
+        pub fn set_floating_preferred(&mut self, prefer: bool) {
+            if self.floating_preferred != prefer {
+                self.floating_preferred = prefer;
                 self.taskbar_created();
             }
         }
@@ -974,7 +1147,7 @@ mod native {
                 return;
             }
             self.fallback_retry_at = now + FALLBACK_RETRY_INTERVAL;
-            let mut icon = fallback_icon(presentation.level);
+            let mut icon = fallback_icon(presentation.category, presentation.level);
             if icon.is_null() {
                 // A graphics allocation fault should not prevent a useful
                 // native notification icon and its truthful battery tooltip.
@@ -1066,7 +1239,11 @@ mod native {
                 let visible = self.state.visible.get().min(total);
                 format!(
                     " {}{}",
-                    strip_status(visible, total),
+                    if self.floating_active {
+                        format!("Floating battery strip · {visible}/{total} selected. ")
+                    } else {
+                        strip_status(visible, total)
+                    },
                     if self.fallback.verified_at.is_some() {
                         " Native icon can remain in overflow."
                     } else {
@@ -1096,6 +1273,7 @@ mod native {
 
         fn withdraw(&mut self) {
             self.placed = None;
+            self.floating_active = false;
             if !self.hwnd.is_null() && unsafe { IsWindowVisible(self.hwnd) } != 0 {
                 unsafe {
                     ShowWindow(self.hwnd, SW_HIDE);
@@ -1240,7 +1418,12 @@ mod native {
                 match observation.anchor {
                     Ok((anchor, layout)) => {
                         self.observation = Some((anchor, layout, observation.at));
-                        self.anchor_reason = "A safe taskbar gap was verified.".into();
+                        self.anchor_reason = if anchor.floating {
+                            "Opted-in floating placement verified."
+                        } else {
+                            "A safe taskbar gap was verified."
+                        }
+                        .into();
                         self.status = strip_status(layout.visible, count);
                     }
                     Err(failure) => {
@@ -1264,10 +1447,12 @@ mod native {
                 )
             });
             if let Some(place) = place.filter(|p| p.2 > 0 && p.3 > 0) {
-                let layout = valid.expect("verified placement").1;
+                let (anchor, layout, _) = valid.expect("verified placement");
                 let layout_changed = self.state.visible.get() != layout.visible
                     || self.state.show_more.get() != layout.show_more;
-                let changed = self.placed != Some(place) || layout_changed;
+                let changed = self.placed != Some(place)
+                    || layout_changed
+                    || self.floating_active != anchor.floating;
                 if layout_changed {
                     self.state.visible.set(layout.visible);
                     self.state.show_more.set(layout.show_more);
@@ -1300,6 +1485,7 @@ mod native {
                                 self.next_probe_at = Instant::now();
                             }
                             self.placed = Some(place);
+                            self.floating_active = anchor.floating;
                             InvalidateRect(self.state.button.get(), null(), 0);
                         } else {
                             self.observation = None;
@@ -1328,6 +1514,8 @@ mod native {
                         .try_send(Request {
                             epoch: self.epoch,
                             options,
+                            allow_floating: self.floating_preferred,
+                            prefer_floating: self.floating_active,
                         })
                         .is_ok();
                     if self.inflight && self.placed.is_none() {
@@ -1542,7 +1730,7 @@ mod native {
                 current_percent(entry.percent, reading.scanned.map(|t| t.elapsed()))
             };
             let glyph_x = left + p(dt::MICRO);
-            let glyph_y = card.top + (card.bottom - card.top - p(dt::PANEL_INSET)) / 2;
+            let glyph_y = card.top + (card.bottom - card.top - p(GLYPH_DIP)) / 2;
             draw_category(
                 dc,
                 entry.category,
@@ -1555,7 +1743,7 @@ mod native {
             text(
                 dc,
                 RECT {
-                    left: glyph_x + p(dt::PANEL_INSET + dt::MICRO),
+                    left: glyph_x + p(GLYPH_DIP + dt::MICRO),
                     right: right - p(dt::MICRO),
                     top: card.top,
                     bottom: card.bottom,
@@ -1617,7 +1805,7 @@ mod native {
         surface: u32,
         ink: u32,
     ) {
-        let p = |n| px(n, dpi);
+        let p = |n| px((n * GLYPH_DIP + 8) / 16, dpi);
         let r = |x, y, w, h| RECT {
             left: left + p(x),
             top: top + p(y),
@@ -1877,6 +2065,7 @@ mod native {
         widget.enabled = true;
         widget.fallback.accepted(Some(FallbackPresentation {
             level: Some(50),
+            category: DeviceCategory::Mouse,
             tooltip: "50% mock".into(),
         }));
         widget.state.fallback_active.set(true);
@@ -1920,6 +2109,7 @@ mod native {
         };
         let first = fallback_presentation(&reading);
         assert_eq!(first.level, Some(50));
+        assert_eq!(first.category, DeviceCategory::Mouse);
         assert!(first.tooltip.contains("lowest ~50% estimated"));
         assert!(first.tooltip.contains("Mouse"));
         assert!(!first.tooltip.contains('\0'));
@@ -1927,13 +2117,14 @@ mod native {
         reading.entries.remove(0);
         let exact = fallback_presentation(&reading);
         assert_eq!(exact.level, Some(90));
+        assert_eq!(exact.category, DeviceCategory::Headset);
         assert!(exact.tooltip.contains("Headset") && exact.tooltip.contains("90%"));
         reading.source_deadline = Some(Instant::now());
         let expired = fallback_presentation(&reading);
         assert_eq!(expired.level, None);
         assert!(expired.tooltip.contains("unknown") && !expired.tooltip.contains("90"));
         for level in [Some(0), Some(50), Some(100), None] {
-            let icon = fallback_icon(level);
+            let icon = fallback_icon(DeviceCategory::Mouse, level);
             assert!(!icon.is_null(), "native fallback icon allocation failed");
             unsafe { DestroyIcon(icon) };
         }
@@ -2001,7 +2192,7 @@ mod native {
                         let slot = (card_width - more_width) / layout.visible as i32;
                         let content_width = slot
                             - px(dt::MICRO, dpi)
-                            - px(dt::PANEL_INSET + dt::MICRO, dpi)
+                            - px(GLYPH_DIP + dt::MICRO, dpi)
                             - px(dt::MICRO, dpi);
                         assert!(
                             percent.cx <= content_width && percent.cy <= card_height,
@@ -2151,6 +2342,8 @@ mod native {
 }
 #[cfg(windows)]
 pub use native::TaskbarWidget;
+#[cfg(all(windows, test))]
+pub(crate) use native::capture_tray_icons_for_test;
 
 #[cfg(test)]
 mod tests {
@@ -2203,13 +2396,44 @@ mod tests {
     }
 
     #[test]
+    fn category_tray_rasters_are_distinct_and_battery_gauge_handles_unknown() {
+        let categories = [
+            DeviceCategory::Mouse,
+            DeviceCategory::Keyboard,
+            DeviceCategory::Headset,
+            DeviceCategory::Controller,
+            DeviceCategory::Other,
+        ];
+        let icons: Vec<_> = categories
+            .iter()
+            .map(|c| tray_pixels(*c, Some(50)))
+            .collect();
+        for i in 0..icons.len() {
+            for j in 0..i {
+                assert_ne!(icons[i], icons[j]);
+            }
+        }
+        for c in categories {
+            let empty = tray_pixels(c, Some(0));
+            let full = tray_pixels(c, Some(100));
+            let unknown = tray_pixels(c, None);
+            assert_eq!(&empty[..192], &full[..192]);
+            assert_ne!(empty, full);
+            assert_ne!(unknown, empty);
+            assert_ne!(unknown, full);
+        }
+    }
+
+    #[test]
     fn fallback_registration_retries_fails_closed_and_restarts_after_explorer() {
         let first = FallbackPresentation {
             level: Some(56),
+            category: DeviceCategory::Mouse,
             tooltip: "G903: ~56% estimated".into(),
         };
         let unknown = FallbackPresentation {
             level: None,
+            category: DeviceCategory::Mouse,
             tooltip: "G903: unknown".into(),
         };
         let mut lifecycle = FallbackLifecycle::default();
@@ -2241,6 +2465,7 @@ mod tests {
         let now = Instant::now();
         let presentation = FallbackPresentation {
             level: None,
+            category: DeviceCategory::Mouse,
             tooltip: "unknown".into(),
         };
         let mut lifecycle = FallbackLifecycle::default();
@@ -2311,7 +2536,7 @@ mod tests {
                 strip_options(1, 100)[0].width,
                 strip_options(1, 100)[0].height
             ),
-            (88, 32)
+            (96, 32)
         );
         for scale in [100, 125, 150, 175, 200, 225] {
             let layout = strip_options(1, scale)[0];
@@ -2319,6 +2544,6 @@ mod tests {
             assert!(w >= WIDTH_DIP && h >= HEIGHT_DIP && w % dt::UNIT == 0 && h % dt::UNIT == 0);
         }
         let layout = strip_options(1, 225)[0];
-        assert_eq!((layout.width, layout.height), (200, 72));
+        assert_eq!((layout.width, layout.height), (216, 72));
     }
 }

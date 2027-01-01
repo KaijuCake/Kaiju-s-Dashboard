@@ -1539,6 +1539,7 @@ mod tests {
             transport: Transport::Unknown,
             connection: ConnectionStatus::Connected,
             battery: None,
+            voltage_mv: None,
             source: BatterySource::Unknown,
             charging: None,
         };
@@ -1596,6 +1597,7 @@ mod tests {
             transport: Transport::Usb,
             connection: ConnectionStatus::Connected,
             battery: Some(12),
+            voltage_mv: None,
             source: BatterySource::WindowsDeviceProperty,
             charging: None,
         };
@@ -1637,6 +1639,7 @@ mod tests {
             transport: Transport::Wireless,
             connection: ConnectionStatus::Connected,
             battery: Some(76),
+            voltage_mv: None,
             source: BatterySource::LogitechHidpp,
             charging: None,
         };

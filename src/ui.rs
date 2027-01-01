@@ -78,7 +78,7 @@ const PERIPHERALS_POLL_MS: u32 = 90_000;
 const DEVICE_NODES_CHANGED: WPARAM = 7;
 const PERIPHERAL_SUSPEND: WPARAM = 4;
 const PERIPHERAL_RESUME: WPARAM = 0x12;
-const PERIPHERAL_SOURCE_NOTE: &str = "Uses Windows and supported Logitech battery reports, or a recent local BatteryHub snapshot if BatteryHub is already running. Some devices do not report a level.";
+const PERIPHERAL_SOURCE_NOTE: &str = "Uses Windows and supported Logitech battery reports, or a recent local BatteryHub snapshot if BatteryHub is already running. Drag the battery icon out of Show hidden icons to pin it; Windows controls its location. Voltage-derived levels are estimates.";
 const TAB_DISPLAYS: u16 = 120;
 const TAB_MONITORS: u16 = 121;
 const TAB_DEVICES: u16 = 123;
@@ -120,6 +120,7 @@ const TOPOLOGY_PREVIEW: u16 = 167;
 const TOPOLOGY_PC_ONLY: u16 = 168;
 const TOPOLOGY_EXTERNAL_ONLY: u16 = 169;
 const TOPOLOGY_EXTEND_ALL: u16 = 170;
+const DEVICES_FLOAT: u16 = 171;
 
 const WINDOW_STYLE: u32 = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
 const WINDOW_EX_STYLE: u32 = WS_EX_APPWINDOW | WS_EX_CONTROLPARENT;
@@ -139,6 +140,7 @@ const TRAY_OPEN: i32 = 1101;
 const TRAY_QUIT: i32 = 1102;
 const TRAY_BATTERY_TOGGLE: i32 = 1103;
 const TRAY_STARTUP_TOGGLE: i32 = 1104;
+const TRAY_FLOAT_TOGGLE: i32 = 1105;
 const DEFERRED_WINDOW_TIMER: usize = 12;
 const DEFERRED_PERIPHERAL_TIMER: usize = 13;
 const WINDOW_SETTLE_TIMER: usize = 14;
@@ -656,6 +658,7 @@ struct DevicesUi {
     battery_diagnostic: HWND,
     window_diagnostic: HWND,
     taskbar_toggle: HWND,
+    floating_toggle: HWND,
     selection_auto: HWND,
     selection_clear: HWND,
     selection_status: HWND,
@@ -684,6 +687,7 @@ impl DevicesUi {
             battery_diagnostic: label(content, "Battery diagnostic: Off · auto · not read"),
             window_diagnostic: label(content, "Window refresh: no move or resize yet"),
             taskbar_toggle: button(content, "Show battery", DEVICES_TASKBAR),
+            floating_toggle: button(content, "Floating strip: Off", DEVICES_FLOAT),
             selection_auto: button(content, "Auto pick", DEVICES_AUTO),
             selection_clear: button(content, "Clear picks", DEVICES_CLEAR),
             selection_status: label(content, "Auto pick: lowest battery"),
@@ -733,6 +737,7 @@ impl DevicesUi {
             self.battery_diagnostic,
             self.window_diagnostic,
             self.taskbar_toggle,
+            self.floating_toggle,
             self.selection_auto,
             self.selection_clear,
             self.selection_status,
@@ -787,6 +792,10 @@ struct Dashboard {
     advanced: AdvancedUi,
     devices: DevicesUi,
     battery_preference: Option<Preference>,
+    floating_preference: Option<Preference>,
+    floating_load_failed: bool,
+    #[cfg(test)]
+    mock_floating_enabled: bool,
     selection_store: Option<SelectionStore>,
     preference_load_failed: bool,
     selection_load_failed: bool,
@@ -992,6 +1001,10 @@ impl Dashboard {
                 dashboard.set_status(&e);
             }
         }
+        match Preference::load_floating_default() {
+            Ok(pref) => dashboard.floating_preference = Some(pref),
+            Err(_) => dashboard.floating_load_failed = true,
+        }
         match SelectionStore::load_default() {
             Ok(store) => {
                 dashboard.devices.selection = store.current().clone();
@@ -1142,6 +1155,10 @@ impl Dashboard {
             advanced: AdvancedUi::new(hwnd, content)?,
             devices: DevicesUi::new(content)?,
             battery_preference: None,
+            floating_preference: None,
+            floating_load_failed: false,
+            #[cfg(test)]
+            mock_floating_enabled: false,
             selection_store: None,
             preference_load_failed: false,
             selection_load_failed: false,
@@ -2973,6 +2990,10 @@ impl Dashboard {
         let notification = (wparam >> 16) as u16;
         if id == TRAY_BATTERY_TOGGLE as u16 && notification == BN_CLICKED as u16 {
             self.toggle_peripheral_tray();
+            return;
+        }
+        if id == TRAY_FLOAT_TOGGLE as u16 && notification == BN_CLICKED as u16 {
+            self.toggle_floating_strip();
             return;
         }
         if id == TRAY_STARTUP_TOGGLE as u16 && notification == BN_CLICKED as u16 {
@@ -5272,6 +5293,9 @@ impl Dashboard {
                 y += row + self.px(dt::RELATED);
             }
         }
+        // Full-width preference remains readable even in the compact layout.
+        l.place(d.floating_toggle, inside, y, w, row);
+        y += row + self.px(dt::RELATED);
         let selection_h = self
             .v(dt::META.line)
             .max(
@@ -5372,6 +5396,48 @@ impl Dashboard {
             .is_some_and(Preference::enabled)
     }
 
+    fn floating_strip_enabled(&self) -> bool {
+        #[cfg(test)]
+        if self.floating_preference.is_none() {
+            return self.mock_floating_enabled;
+        }
+        self.floating_preference
+            .as_ref()
+            .is_some_and(Preference::enabled)
+    }
+
+    fn toggle_floating_strip(&mut self) {
+        let enabled = !self.floating_strip_enabled();
+        if self.floating_load_failed {
+            self.set_status("Floating strip preference unavailable.");
+            return;
+        }
+        let result = match self.floating_preference.as_mut() {
+            Some(pref) => pref.set(enabled),
+            #[cfg(test)]
+            None => {
+                self.mock_floating_enabled = enabled;
+                Ok(())
+            }
+            #[cfg(not(test))]
+            None => Err("Floating strip preference could not be read.".into()),
+        };
+        if let Err(e) = result {
+            self.set_status(&e);
+            return;
+        }
+        self.update_taskbar_widget();
+        self.update_selection_controls();
+        if self.advanced.page == Page::Devices {
+            self.reflow();
+        }
+        self.set_status(if enabled {
+            "Floating strip enabled. If no safe taskbar gap exists, the strip may cover a small part of the desktop above the taskbar."
+        } else {
+            "Floating strip disabled. The native notification icon remains available."
+        });
+    }
+
     fn widget_preference_ready(&self) -> bool {
         // Missing files load defaults, but corrupt/future settings are NOT
         // authorization to publish a different device. Fail closed when
@@ -5444,6 +5510,23 @@ impl Dashboard {
         );
         self.annotate(d.selection_clear, "Clear saved taskbar device picks");
         enable(d.taskbar_toggle, editable && can_toggle);
+        set_text(
+            d.floating_toggle,
+            if self.floating_load_failed {
+                "Floating strip unavailable"
+            } else if self.floating_strip_enabled() {
+                "Floating strip: On"
+            } else {
+                "Floating strip: Off"
+            },
+        );
+        self.annotate(d.floating_toggle, "Allow a separate readable battery strip above the taskbar when no free taskbar gap is available");
+        enable(
+            d.floating_toggle,
+            editable
+                && !self.floating_load_failed
+                && (self.floating_preference.is_some() || cfg!(test)),
+        );
         enable(
             d.selection_auto,
             editable && have_store && !d.selection.is_auto(),
@@ -5493,6 +5576,8 @@ impl Dashboard {
                         "Unavailable"
                     } else if included {
                         "Hide device"
+                    } else if device.source.is_ghub_query() {
+                        "Use G HUB reading"
                     } else {
                         "Show device"
                     },
@@ -5561,6 +5646,10 @@ impl Dashboard {
         let next = match wparam as u16 {
             DEVICES_TASKBAR if source == self.devices.taskbar_toggle => {
                 self.toggle_peripheral_tray();
+                return;
+            }
+            DEVICES_FLOAT if source == self.devices.floating_toggle => {
+                self.toggle_floating_strip();
                 return;
             }
             DEVICES_AUTO if source == self.devices.selection_auto => Ok(Selection::Auto),
@@ -5938,7 +6027,9 @@ impl Dashboard {
 
     fn update_taskbar_widget(&mut self) {
         let fresh = self.peripheral_reading_fresh();
+        let floating = self.floating_strip_enabled();
         if let Some(widget) = self.taskbar_widget.as_mut() {
+            widget.set_floating_preferred(floating);
             widget.update_selection(&self.devices.snapshot, &self.devices.selection, fresh);
             widget.refresh_theme();
             self.widget_reading_fresh = fresh;
@@ -6108,7 +6199,18 @@ impl Dashboard {
                         || is_logitech
                         || (device.battery.is_some() && device.is_connected())
                     {
-                        format!(" · {}", device.source.label())
+                        format!(
+                            " · {}{}",
+                            device.source.label(),
+                            if fresh && device.is_connected() && estimated {
+                                device
+                                    .voltage_mv
+                                    .map(|mv| format!(" · {mv} mV (raw)"))
+                                    .unwrap_or_default()
+                            } else {
+                                String::new()
+                            }
+                        )
                     } else {
                         String::new()
                     }
@@ -7082,6 +7184,7 @@ impl Dashboard {
             self.devices.taskbar_toggle,
             self.devices.selection_auto,
             self.devices.selection_clear,
+            self.devices.floating_toggle,
         ]);
         body.extend(self.devices.cards.iter().map(|card| card.taskbar_toggle));
         unsafe {
@@ -7601,9 +7704,17 @@ unsafe extern "system" fn window_proc(
                 if let Some(point) = dashboard.tray_event(wparam, lparam) {
                     let data = dashboard.tray_data();
                     let battery_enabled = dashboard.battery_tray_enabled();
+                    let floating_enabled = dashboard.floating_strip_enabled();
                     let startup = dashboard.startup_state().ok();
                     drop(dashboard);
-                    show_tray_menu(hwnd, point, data, battery_enabled, startup);
+                    show_tray_menu(
+                        hwnd,
+                        point,
+                        data,
+                        battery_enabled,
+                        floating_enabled,
+                        startup,
+                    );
                 }
             }
             SHOW_DEVICES_FROM_WIDGET => {
@@ -7851,7 +7962,10 @@ unsafe extern "system" fn window_proc(
                 dashboard.cancel_preview_for_user_hide();
                 dashboard.sync_peripheral_polling();
             }
-            WM_COMMAND if (DEVICES_TASKBAR..=DEVICE_TASKBAR_TOGGLE).contains(&(wparam as u16)) => {
+            WM_COMMAND
+                if (DEVICES_TASKBAR..=DEVICE_TASKBAR_TOGGLE).contains(&(wparam as u16))
+                    || wparam as u16 == DEVICES_FLOAT =>
+            {
                 dashboard.device_selection_command(wparam, lparam as HWND);
             }
             WM_COMMAND => {
@@ -8337,6 +8451,7 @@ fn show_tray_menu(
     point: POINT,
     data: NOTIFYICONDATAW,
     battery_enabled: bool,
+    floating_enabled: bool,
     startup: Option<crate::startup::StartupState>,
 ) {
     unsafe {
@@ -8355,6 +8470,17 @@ fn show_tray_menu(
                 },
             TRAY_BATTERY_TOGGLE as usize,
             w!("Show &battery on taskbar"),
+        );
+        AppendMenuW(
+            menu,
+            MF_STRING
+                | if floating_enabled {
+                    MF_CHECKED
+                } else {
+                    MF_UNCHECKED
+                },
+            TRAY_FLOAT_TOGGLE as usize,
+            w!("Allow &floating battery strip"),
         );
         let (flags, caption) = match startup {
             Some(crate::startup::StartupState::Off) => (MF_UNCHECKED, w!("&Launch at startup")),
@@ -8396,6 +8522,9 @@ fn show_tray_menu(
             }
             TRAY_BATTERY_TOGGLE => {
                 PostMessageW(hwnd, WM_COMMAND, TRAY_BATTERY_TOGGLE as usize, 0);
+            }
+            TRAY_FLOAT_TOGGLE => {
+                PostMessageW(hwnd, WM_COMMAND, TRAY_FLOAT_TOGGLE as usize, 0);
             }
             TRAY_STARTUP_TOGGLE => {
                 PostMessageW(hwnd, WM_COMMAND, TRAY_STARTUP_TOGGLE as usize, 0);

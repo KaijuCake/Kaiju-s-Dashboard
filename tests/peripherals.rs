@@ -22,6 +22,7 @@ fn device(
         },
         charging: None,
         battery,
+        voltage_mv: None,
         source: BatterySource::WindowsDeviceProperty,
     }
 }
@@ -497,4 +498,31 @@ fn exact_reading_wins_equal_level_tie_against_estimated() {
     let exact = device("z", None, "Exact", true, Some(50));
     let snapshot = PeripheralSnapshot::ready(vec![estimated, exact]);
     assert_eq!(snapshot.lowest_connected().unwrap().id, "z");
+}
+
+#[test]
+fn raw_voltage_is_bound_to_the_current_selected_estimate_not_an_exact_or_stale_row() {
+    let container = Some("deadbeef-abcd-0000-0000-123456789abc");
+    let mut estimate = device("hidpp", container, "G903", true, Some(50));
+    estimate.source = BatterySource::LogitechVoltageEstimate;
+    estimate.voltage_mv = Some(3805);
+    assert_eq!(
+        PeripheralSnapshot::ready(vec![estimate.clone()]).devices[0].voltage_mv,
+        Some(3805)
+    );
+    let exact = device("windows", container, "G903", true, Some(46));
+    let snapshot = PeripheralSnapshot::ready(vec![estimate.clone(), exact]);
+    assert_eq!(snapshot.devices[0].battery, Some(46));
+    assert_eq!(snapshot.devices[0].voltage_mv, None);
+    estimate.connection = ConnectionStatus::Disconnected;
+    assert_eq!(
+        PeripheralSnapshot::ready(vec![estimate.clone()]).devices[0].voltage_mv,
+        None
+    );
+    estimate.connection = ConnectionStatus::Connected;
+    estimate.voltage_mv = Some(9000);
+    assert_eq!(
+        PeripheralSnapshot::ready(vec![estimate]).devices[0].voltage_mv,
+        None
+    );
 }

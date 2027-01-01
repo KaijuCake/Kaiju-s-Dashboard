@@ -239,6 +239,7 @@ fn parse_snapshot_with_deadline(
                 transport: transport(via),
                 connection,
                 battery,
+                voltage_mv: None,
                 source,
                 charging: if current { charging } else { None },
             })

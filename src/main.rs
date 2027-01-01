@@ -12,6 +12,8 @@ mod design_grid;
 mod design_tokens;
 #[cfg(windows)]
 mod display_map;
+#[cfg(any(windows, test))]
+mod ghub_battery;
 #[cfg(windows)]
 mod icon;
 #[cfg(windows)]

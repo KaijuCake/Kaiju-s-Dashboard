@@ -440,6 +440,7 @@ fn receiver_row(
         transport: Transport::Wireless,
         connection: ConnectionStatus::Connected,
         battery: reading.percent,
+        voltage_mv: reading.voltage_mv,
         source: if reading.estimated {
             BatterySource::LogitechVoltageEstimate
         } else {
@@ -1255,6 +1256,7 @@ mod native {
                 if let Ok(Some(reading)) = io.probe(Target::Direct, is_ble, false) {
                     let mut row = existing.clone();
                     row.battery = reading.percent;
+                    row.voltage_mv = reading.voltage_mv;
                     row.charging = reading.charging;
                     row.source = if reading.estimated {
                         BatterySource::LogitechVoltageEstimate
@@ -1353,6 +1355,7 @@ mod tests {
             transport: Transport::Usb,
             connection: ConnectionStatus::Connected,
             battery: None,
+            voltage_mv: None,
             source: BatterySource::Unknown,
             charging: None,
         };
@@ -1376,6 +1379,7 @@ mod tests {
                 percent: Some(41),
                 charging: None,
                 estimated: false,
+                voltage_mv: None,
             },
         );
         let b = receiver_row(
@@ -1389,6 +1393,7 @@ mod tests {
                 percent: Some(41),
                 charging: None,
                 estimated: false,
+                voltage_mv: None,
             },
         );
         assert_ne!(a.id, b.id);
@@ -1420,6 +1425,7 @@ mod tests {
                     percent: Some(50),
                     charging: Some(false),
                     estimated: true,
+                    voltage_mv: Some(3805),
                 },
             );
             assert!(row.name.starts_with("G903 LIGHTSPEED"));
@@ -1626,6 +1632,7 @@ mod tests {
             transport: Transport::Bluetooth,
             connection: ConnectionStatus::Connected,
             battery: None,
+            voltage_mv: None,
             source: BatterySource::Unknown,
             charging: None,
         };

@@ -2759,6 +2759,7 @@ fn mock_peripherals() -> crate::peripherals::PeripheralSnapshot {
             transport,
             connection,
             battery,
+            voltage_mv: None,
             source: if battery.is_some() {
                 BatterySource::WindowsDeviceProperty
             } else {
@@ -2880,6 +2881,7 @@ fn mock_batteryhub_peripherals() -> crate::peripherals::PeripheralSnapshot {
             transport: Transport::Wireless,
             connection: ConnectionStatus::Connected,
             battery: Some(85),
+            voltage_mv: None,
             source: BatterySource::BatteryHubSnapshot,
             charging: None,
         },
@@ -2893,6 +2895,7 @@ fn mock_batteryhub_peripherals() -> crate::peripherals::PeripheralSnapshot {
             // Deliberately hostile stale cached value: it must normalize away
             // before reaching the current readback or lowest battery icon.
             battery: Some(3),
+            voltage_mv: None,
             source: BatterySource::BatteryHubLastKnown,
             charging: Some(true),
         },
@@ -2904,6 +2907,7 @@ fn mock_batteryhub_peripherals() -> crate::peripherals::PeripheralSnapshot {
             transport: Transport::Bluetooth,
             connection: ConnectionStatus::Connected,
             battery: Some(92),
+            voltage_mv: None,
             source: BatterySource::WindowsDeviceProperty,
             charging: None,
         },
@@ -3062,6 +3066,7 @@ fn mock_logitech_peripherals(
         transport: Transport::Wireless,
         connection: ConnectionStatus::Connected,
         battery: native,
+        voltage_mv: None,
         source: if native.is_some() {
             BatterySource::WindowsDeviceProperty
         } else {
@@ -3261,6 +3266,7 @@ fn mock_taskbar_devices() -> crate::peripherals::PeripheralSnapshot {
         transport: Transport::Bluetooth,
         connection: ConnectionStatus::Connected,
         battery,
+        voltage_mv: None,
         source: if battery.is_some() {
             BatterySource::WindowsDeviceProperty
         } else {
@@ -3430,6 +3436,15 @@ fn verify_native_device_selection(f: &Fixture) {
     f.click(toggle);
     assert!(!f.dashboard().mock_battery_enabled);
     assert_eq!(f.dashboard().devices.selection, chosen);
+    let float = f.dashboard().devices.floating_toggle;
+    assert_eq!(full_control_text(float), "Floating strip: Off");
+    f.click(float);
+    assert!(f.dashboard().mock_floating_enabled);
+    assert!(!f.dashboard().mock_battery_enabled);
+    assert_eq!(f.dashboard().devices.selection, chosen);
+    assert_eq!(full_control_text(float), "Floating strip: On");
+    f.click(float);
+    assert!(!f.dashboard().mock_floating_enabled);
 
     // Reject a queued command with an unrelated or null HWND; the actual
     // row identity is routed by the current native control, not caption.
@@ -5611,6 +5626,10 @@ fn verify_multi_widget_preview(f: &Fixture) {
     let screenshot_dir = std::env::var_os("KAJU_UI_SCREENSHOT_DIR").map(std::path::PathBuf::from);
     if let Some(dir) = &screenshot_dir {
         std::fs::create_dir_all(dir).expect("multi preview directory");
+        crate::taskbar_widget::capture_tray_icons_for_test(
+            &dir.join("dashboard-native-tray-categories.bmp"),
+        )
+        .expect("native category icon capture");
     }
     for (theme_name, palette) in [("light", Palette::light()), ("dark", Palette::dark())] {
         set_for_test(palette);
@@ -6147,6 +6166,64 @@ fn capture_design_previews(f: &Fixture) {
                         &mut captured,
                         &mut unsupported,
                     );
+                    // G HUB example is intentionally mocked, not a claim
+                    // about the user's installed device or vendor service.
+                    let generation = refresh_mock_peripheral_read(f);
+                    let mut mouse = mock_taskbar_devices()
+                        .devices
+                        .into_iter()
+                        .find(|d| d.category == crate::peripherals::DeviceCategory::Mouse)
+                        .unwrap();
+                    mouse.id =
+                        "logitech-lightspeed:deadbeef-abcd-0000-0000-123456789abc:1:4087:000123ab"
+                            .into();
+                    mouse.name = "G903 HERO (mock)".into();
+                    mouse.source = crate::peripherals::BatterySource::LogitechVoltageEstimate;
+                    mouse.transport = crate::peripherals::Transport::Wireless;
+                    mouse.battery = Some(45);
+                    mouse.voltage_mv = Some(3790);
+                    let mut query = mouse.clone();
+                    query.id = format!("g903-model:{}", mouse.id);
+                    query.name = "G903 HERO · G HUB (mock query)".into();
+                    query.battery = Some(61);
+                    query.voltage_mv = None;
+                    query.source = crate::peripherals::BatterySource::LogitechGHubQuery;
+                    let key = query.identity();
+                    let compared =
+                        crate::peripherals::PeripheralSnapshot::ready(vec![mouse, query]);
+                    f.event(Event::Peripherals {
+                        generation,
+                        result: Ok(compared),
+                    });
+                    assert!(device_text(&f.dashboard()).contains("3790 mv (raw)"));
+                    let gh = f
+                        .dashboard()
+                        .devices
+                        .cards
+                        .iter()
+                        .find(|card| card.identity == key)
+                        .unwrap()
+                        .taskbar_toggle;
+                    assert_eq!(full_control_text(gh), "Use G HUB reading");
+                    f.click(gh);
+                    assert_eq!(
+                        f.dashboard()
+                            .devices
+                            .selection
+                            .entries(&f.dashboard().devices.snapshot, true)[0]
+                            .percent,
+                        Some(61)
+                    );
+                    f.scroll_message(SB_BOTTOM);
+                    save_mock_preview(
+                        f,
+                        dir,
+                        &format!("dashboard-devices-ghub-compare-{mode}.bmp"),
+                        &mut captured,
+                        &mut unsupported,
+                    );
+                    let auto = f.dashboard().devices.selection_auto;
+                    f.click(auto);
                     let generation = refresh_mock_peripheral_read(f);
                     f.event(Event::Peripherals {
                         generation,
