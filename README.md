@@ -43,7 +43,7 @@ While the dashboard is running (including in the tray):
 
 Use the shortcut controls in the Displays section to reassign or disable bindings. Windows may refuse a shortcut already registered by another app; the dashboard reports that conflict rather than stealing it.
 
-The dashboard has a taskbar button when open and a notification-area icon for background access. Minimize to retain its taskbar button; close to hide in the tray. Right-click the tray icon and choose **Quit** to exit completely. Launching while the previous instance is starting or exiting retries briefly rather than opening a second dashboard.
+The dashboard has a taskbar button when open and a notification-area icon for background access. Minimize to retain its taskbar button; close to hide in the tray. Right-click the tray icon and choose **Quit** to exit completely. The **Launch at startup** item in that same menu is off by default. Enable it to register this extracted copy for the current Windows user and start quietly in the tray at sign-in. Windows Startup Apps can still disable it. If you move the EXE, turn startup off and back on from the new location. Launching while the previous instance is starting or exiting retries briefly rather than opening a second dashboard.
 
 A calmer, system-aware display deck uses a readable physical setup map, consistent native typography, explicitly selected pages, and semantic light/dark/contrast-theme colors. The [dashboard design system](docs/UI_DESIGN_SYSTEM.md) defines the shared four-DIP spacing foundation, responsive grid, hierarchy, accessibility and control-state rules. Scrolling uses a clipped native content panel and moves the content as a group rather than relaying out every control on every wheel or thumb movement. The navigation and status remain visible; when a long diagnostic exceeds the fixed footer, Details presents the full text. Monitor changes stay on the hardware worker.
 
@@ -68,7 +68,7 @@ To produce a unique, portable ZIP with a checksum, run from a checkout:
 .\scripts\PackageDashboard.ps1 -Target x86_64-pc-windows-msvc
 ```
 
-If you use the GNU toolchain, pass `-Target x86_64-pc-windows-gnu` instead. The ZIP contains the executable, the README, and available third-party license notices. Packaging verifies the root executable matches the built executable byte for byte and rejects ambiguous archive entries. It doesn't install a service or change startup settings. Extract before launching. If another version is already running, choose **Quit** from its tray menu first so the single-instance check can open the new version.
+If you use the GNU toolchain, pass `-Target x86_64-pc-windows-gnu` instead. The ZIP contains the executable, the README, and available third-party license notices. Packaging verifies the root executable matches the built executable byte for byte and rejects ambiguous archive entries. It doesn't install a service or enable startup automatically; registration requires the explicit tray toggle. Extract before launching. If another version is already running, choose **Quit** from its tray menu first so the single-instance check can open the new version.
 
 ## Windows verification checklist
 

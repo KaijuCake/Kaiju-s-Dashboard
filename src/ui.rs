@@ -138,6 +138,7 @@ const MAP_PRIMARY: u16 = 110;
 const TRAY_OPEN: i32 = 1101;
 const TRAY_QUIT: i32 = 1102;
 const TRAY_BATTERY_TOGGLE: i32 = 1103;
+const TRAY_STARTUP_TOGGLE: i32 = 1104;
 const DEFERRED_WINDOW_TIMER: usize = 12;
 const DEFERRED_PERIPHERAL_TIMER: usize = 13;
 
@@ -406,8 +407,8 @@ impl AdvancedUi {
             topology_source_label: label(view, "Duplicate from"),
             topology_source: combo(view, TOPOLOGY_SOURCE),
             topology_preview: button(view, "Preview change", TOPOLOGY_PREVIEW),
-            topology_pc_only: button(view, "PC screen only", TOPOLOGY_PC_ONLY),
-            topology_external_only: button(view, "Second screen only", TOPOLOGY_EXTERNAL_ONLY),
+            topology_pc_only: button(view, "PC only", TOPOLOGY_PC_ONLY),
+            topology_external_only: button(view, "External only", TOPOLOGY_EXTERNAL_ONLY),
             topology_extend_all: button(view, "Extend all", TOPOLOGY_EXTEND_ALL),
             topology_note: label(view, "Refresh to read connected displays."),
             topology: None,
@@ -765,6 +766,8 @@ struct Dashboard {
     selection_load_failed: bool,
     #[cfg(test)]
     mock_battery_enabled: bool,
+    #[cfg(test)]
+    mock_startup_state: crate::startup::StartupState,
     taskbar_widget: Option<TaskbarWidget>,
     widget_timer_running: bool,
     widget_reading_fresh: bool,
@@ -799,7 +802,7 @@ struct Dashboard {
     tray_v4: bool,
 }
 
-pub fn run() -> Result<(), String> {
+pub fn run(start_hidden: bool) -> Result<(), String> {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _com = LiveCom(CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) >= 0);
@@ -906,7 +909,13 @@ pub fn run() -> Result<(), String> {
             dashboard.sync_widget_timer();
             dashboard.resize_initial(true);
             dashboard.refresh_devices();
-            dashboard.show();
+            if start_hidden {
+                // Create the normal tray instance without activating the
+                // dashboard. Explicitly opted-in battery widgets may poll.
+                dashboard.sync_peripheral_polling();
+            } else {
+                dashboard.show();
+            }
         }
 
         let mut message = MSG::default();
@@ -1096,6 +1105,8 @@ impl Dashboard {
             selection_load_failed: false,
             #[cfg(test)]
             mock_battery_enabled: false,
+            #[cfg(test)]
+            mock_startup_state: crate::startup::StartupState::Off,
             taskbar_widget: None,
             widget_timer_running: false,
             widget_reading_fresh: false,
@@ -2527,6 +2538,10 @@ impl Dashboard {
         let notification = (wparam >> 16) as u16;
         if id == TRAY_BATTERY_TOGGLE as u16 && notification == BN_CLICKED as u16 {
             self.toggle_peripheral_tray();
+            return;
+        }
+        if id == TRAY_STARTUP_TOGGLE as u16 && notification == BN_CLICKED as u16 {
+            self.toggle_startup();
             return;
         }
         if self.advanced_command(id, notification) {
@@ -5157,6 +5172,48 @@ impl Dashboard {
         self.update_widget_status();
     }
 
+    fn startup_state(&self) -> Result<crate::startup::StartupState, String> {
+        #[cfg(test)]
+        {
+            Ok(self.mock_startup_state)
+        }
+        #[cfg(not(test))]
+        {
+            crate::startup::state()
+        }
+    }
+
+    fn toggle_startup(&mut self) {
+        use crate::startup::StartupState;
+        let result = self.startup_state().and_then(|previous| {
+            let enabled = !previous.enabled();
+            #[cfg(test)]
+            {
+                self.mock_startup_state = if enabled {
+                    StartupState::Current
+                } else {
+                    StartupState::Off
+                };
+                Ok(self.mock_startup_state)
+            }
+            #[cfg(not(test))]
+            {
+                crate::startup::set_enabled(enabled)
+            }
+        });
+        match result {
+            Ok(StartupState::Current) => self.set_status("Launch at startup: on."),
+            Ok(StartupState::Off) => self.set_status("Launch at startup: off."),
+            Ok(StartupState::OtherCopy) => self.set_status("Startup uses another copy."),
+            Err(error) => {
+                // The tray menu may be used while the main window is
+                // hidden; surface failures instead of silently dropping them.
+                self.show();
+                self.set_status(&error);
+            }
+        }
+    }
+
     fn toggle_peripheral_tray(&mut self) {
         let enabled = !self.battery_tray_enabled();
         if enabled && self.selection_load_failed {
@@ -6737,8 +6794,9 @@ unsafe extern "system" fn window_proc(
                 if let Some(point) = dashboard.tray_event(wparam, lparam) {
                     let data = dashboard.tray_data();
                     let battery_enabled = dashboard.battery_tray_enabled();
+                    let startup = dashboard.startup_state().ok();
                     drop(dashboard);
-                    show_tray_menu(hwnd, point, data, battery_enabled);
+                    show_tray_menu(hwnd, point, data, battery_enabled, startup);
                 }
             }
             SHOW_DEVICES_FROM_WIDGET => {
@@ -7432,7 +7490,13 @@ fn focus_outline(hdc: HDC, mut rect: RECT, color: u32, thickness: i32) {
     }
 }
 
-fn show_tray_menu(hwnd: HWND, point: POINT, data: NOTIFYICONDATAW, battery_enabled: bool) {
+fn show_tray_menu(
+    hwnd: HWND,
+    point: POINT,
+    data: NOTIFYICONDATAW,
+    battery_enabled: bool,
+    startup: Option<crate::startup::StartupState>,
+) {
     unsafe {
         let menu = CreatePopupMenu();
         if menu.is_null() {
@@ -7449,6 +7513,23 @@ fn show_tray_menu(hwnd: HWND, point: POINT, data: NOTIFYICONDATAW, battery_enabl
                 },
             TRAY_BATTERY_TOGGLE as usize,
             w!("Show &battery on taskbar"),
+        );
+        let (flags, caption) = match startup {
+            Some(crate::startup::StartupState::Off) => (MF_UNCHECKED, w!("&Launch at startup")),
+            Some(crate::startup::StartupState::Current) => (MF_CHECKED, w!("&Launch at startup")),
+            Some(crate::startup::StartupState::OtherCopy) => {
+                (MF_CHECKED, w!("&Launch at startup (other copy)"))
+            }
+            None => (
+                MF_GRAYED | MF_UNCHECKED,
+                w!("Launch at startup (unavailable)"),
+            ),
+        };
+        AppendMenuW(
+            menu,
+            MF_STRING | flags,
+            TRAY_STARTUP_TOGGLE as usize,
+            caption,
         );
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(menu, MF_STRING, TRAY_QUIT as usize, w!("&Quit"));
@@ -7473,6 +7554,9 @@ fn show_tray_menu(hwnd: HWND, point: POINT, data: NOTIFYICONDATAW, battery_enabl
             }
             TRAY_BATTERY_TOGGLE => {
                 PostMessageW(hwnd, WM_COMMAND, TRAY_BATTERY_TOGGLE as usize, 0);
+            }
+            TRAY_STARTUP_TOGGLE => {
+                PostMessageW(hwnd, WM_COMMAND, TRAY_STARTUP_TOGGLE as usize, 0);
             }
             _ => {
                 Shell_NotifyIconW(NIM_SETFOCUS, &data);

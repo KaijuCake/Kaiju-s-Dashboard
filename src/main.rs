@@ -40,6 +40,8 @@ mod profiles;
 mod single_instance;
 #[cfg(windows)]
 mod slider_design;
+#[cfg(any(windows, test))]
+mod startup;
 #[cfg(windows)]
 mod taskbar_anchor;
 #[cfg(any(windows, test))]
@@ -78,6 +80,7 @@ fn main() {
 
 #[cfg(windows)]
 fn run_dashboard() -> Result<(), String> {
+    let start_hidden = startup::launch_hidden(std::env::args_os());
     use std::ptr;
     use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
     use windows_sys::Win32::System::Threading::CreateMutexW;
@@ -104,6 +107,12 @@ fn run_dashboard() -> Result<(), String> {
             }
             if result != ERROR_ALREADY_EXISTS {
                 return Ok(Attempt::Primary(mutex));
+            }
+            if start_hidden {
+                // A delayed Windows sign-in launch must not interrupt
+                // an instance this user already opened.
+                unsafe { CloseHandle(mutex) };
+                return Ok(Attempt::Forwarded);
             }
 
             let window = unsafe { FindWindowW(ui::WINDOW_CLASS, ptr::null()) };
@@ -136,7 +145,7 @@ fn run_dashboard() -> Result<(), String> {
     let Some(mutex) = mutex else {
         return Ok(());
     };
-    let outcome = ui::run();
+    let outcome = ui::run(start_hidden);
     unsafe { CloseHandle(mutex) };
     outcome
 }

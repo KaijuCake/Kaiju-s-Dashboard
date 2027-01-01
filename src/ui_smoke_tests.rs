@@ -1124,6 +1124,7 @@ fn native_dashboard_scroll_tabs_focus_and_mock_controls() {
     verify_settings_name_entry(&f);
     verify_map_primary_preview(&f);
     verify_topology_preview(&f);
+    verify_startup_preference(&f);
     verify_color_readback(&f);
     verify_linked_brightness(&f);
     verify_monitor_inventory_failure(&f);
@@ -1798,6 +1799,24 @@ fn mock_topology() -> crate::topology_plan::TopologyInventory {
             },
         ],
     }
+}
+
+// The native tray command must be off on a fresh fixture and must
+// not send hardware work. The test-only startup store never touches HKCU.
+fn verify_startup_preference(f: &Fixture) {
+    use crate::startup::StartupState;
+    assert_eq!(f.dashboard().startup_state(), Ok(StartupState::Off));
+    f.drain_commands();
+    unsafe { SendMessageW(f.hwnd, WM_COMMAND, TRAY_STARTUP_TOGGLE as usize, 0) };
+    f.pump();
+    assert_eq!(f.dashboard().startup_state(), Ok(StartupState::Current));
+    assert!(f.dashboard().status_message.contains("startup: on"));
+    unsafe { SendMessageW(f.hwnd, WM_COMMAND, TRAY_STARTUP_TOGGLE as usize, 0) };
+    f.pump();
+    assert_eq!(f.dashboard().startup_state(), Ok(StartupState::Off));
+    assert!(f.dashboard().status_message.contains("startup: off"));
+    assert!(f.drain_commands().is_empty());
+    f.dashboard_mut().set_status("");
 }
 
 fn verify_topology_preview(f: &Fixture) {
