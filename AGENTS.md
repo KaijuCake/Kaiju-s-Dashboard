@@ -1,0 +1,22 @@
+# Kaiju's Dashboard — contributor and agent instructions
+
+These rules apply to **all** human and AI contributors working anywhere in this repository. Read this file and the entire [UI design system](docs/UI_DESIGN_SYSTEM.md) before planning or changing code. For prior design decisions, read [design review](docs/DESIGN_REVIEW.md) and [README](README.md). Review the relevant implementation and tests, and check the latest actual branch/commit and working tree. Do not base work on stale drafts or overwrite another contributor's changes.
+
+## Native UI and accessibility
+
+- Apple HIG is the foundation for hierarchy, clarity, accessibility and user agency. Fluent 2, Ant Design, Material 3, Atlassian and Carbon inform one product-specific system; do not mix style systems, import competing UI frameworks, or imitate macOS chrome. Use the existing Win32 HWNDs and system semantics where practical.
+- `src/design_tokens.rs`, `src/design_grid.rs`, `src/theme.rs`, and `docs/UI_DESIGN_SYSTEM.md` are canonical. One 4-DIP spacing scale, consistent gutters, type roles, 24-column responsive geometry, semantic palette and focus/disabled states. No ad hoc secondary scale or hard-coded competing colors. Measure actual font/caption requirements. Apply DPI exactly once, honor Windows text size, light/dark and contrast themes. Use native keyboard, accessible names/values, meaningful non-color state cues, stable readbacks, and clear unavailable/unsupported states.
+- New features must fit the same layout on compact and wide windows; stack when measured controls cannot fit. Preserve the fixed navigation/status and single clipped moving scroll canvas. Avoid expensive repaint/reflow on scroll, hover or slider movement. Do not add gratuitous animation, heavy UI dependencies, visual clutter or fake device data.
+- Reference the existing slider, grid, button, card, map, label and accessibility code. If a new component is needed, reuse shared tokens and document its intentional optical/native exceptions rather than inventing a separate style. Review every affected page and component for consistency.
+
+## Hardware, local settings, and privacy
+
+- Use documented Windows APIs. Distinguish supported values, unsupported values, disconnected devices, stale results and errors; never fabricate capabilities, percentages, identities or readbacks. Preserve stable device identities and reject stale/mismatched hardware requests.
+- Keep hardware and potentially blocking device I/O off the UI thread. Coalesce repeated requests, avoid unnecessary polling and radio/device wakeups, never pair/connect devices or change system settings without explicit user intent. Do not collect telemetry, expose device identifiers outside the app, or add hidden startup/shell changes.
+- Preserve the existing 15-second arrangement/mode/primary preview and rollback. Separate Windows audio from monitor audio, protect saved settings, and require explicit confirmation for input switching. Maintain local storage compatibility. The Windows shell controls notification area icon placement; do not manipulate private registry/shell layouts to force pinning.
+
+## Review and release gates
+
+- Coordinate one writer per shared file. Check `git status` and current upstream before editing; preserve concurrent work. Use a review branch/PR and build on the latest verified compatible candidate. Do not force-push, merge or publish a release/download without owner authorization.
+- Run `cargo fmt --all --check`, `cargo test --locked`, and the Windows target build/tests where accessible. Exercise the actual native application entry point with mocked devices: keyboard/Tab, mouse/drag, scroll and clipping, DPI and independent text scale up to 225%, light/dark/contrast, labels/readbacks, supported/disabled/empty/error states. Preserve the 200-scroll-reversal regression and hardware safety tests. Add focused tests for new behavior, not weaker assertions to hide failures.
+- Capture and inspect actual native mock screenshots for affected screens; concept art, compilation and pure tests alone are not visual verification. CI must not change real display/audio/peripheral hardware, register user hotkeys, change system settings, pair devices or use private data. Report test results, precise commit, and anything not verified on physical Windows hardware. Only update the public release link after a verified, owner-approved release.

@@ -46,6 +46,13 @@ pub enum Command {
     RemovePreset(String),
     ApplyPreset(String),
     ReadAudio,
+    /// Explicit read request from an active Devices page or enabled tray.
+    /// Generations are monotonically advanced by the UI.
+    ReadPeripherals {
+        generation: u64,
+    },
+    /// Drop queued scans and suppress any active request's result.
+    CancelPeripherals,
     SetAudioVolume {
         id: String,
         percent: u8,
@@ -93,6 +100,10 @@ pub enum Event {
     Presets(Result<Vec<String>, String>),
     PresetFinished(Result<String, String>),
     Audio(Result<Vec<crate::audio::AudioEndpoint>, String>),
+    Peripherals {
+        generation: u64,
+        result: Result<crate::peripherals::PeripheralSnapshot, String>,
+    },
     AudioVolume {
         id: String,
         percent: u8,

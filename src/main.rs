@@ -2,6 +2,8 @@
 
 #[cfg(windows)]
 mod audio;
+#[cfg(any(windows, test))]
+mod batteryhub;
 #[cfg(windows)]
 mod commands;
 #[cfg(windows)]
@@ -20,6 +22,12 @@ mod layout;
 mod model;
 #[cfg(windows)]
 mod monitors;
+#[cfg(windows)]
+mod peripheral_tray;
+#[cfg(windows)]
+mod peripheral_windows;
+#[cfg(any(windows, test))]
+mod peripherals;
 #[cfg(windows)]
 mod presets;
 #[cfg(windows)]

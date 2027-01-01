@@ -15,6 +15,57 @@ mod profile_impl;
 #[path = "../src/worker.rs"]
 mod worker;
 
+// These tests use the production mailbox and event model, but cannot call
+// WinRT. The mock scanner can deliberately stall like a slow device driver.
+#[path = "../src/peripherals.rs"]
+mod peripherals;
+mod batteryhub {
+    use crate::peripherals::PeripheralDevice;
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    };
+    pub static SNAPSHOT: Mutex<Option<Vec<PeripheralDevice>>> = Mutex::new(None);
+    pub static READS: AtomicUsize = AtomicUsize::new(0);
+    pub fn read_default() -> Option<Vec<PeripheralDevice>> {
+        READS.fetch_add(1, SeqCst);
+        SNAPSHOT.lock().unwrap().clone()
+    }
+    pub fn reset() {
+        *SNAPSHOT.lock().unwrap() = None;
+        READS.store(0, SeqCst);
+    }
+}
+mod peripheral_windows {
+    use crate::peripherals::PeripheralDevice;
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+    };
+    pub static SCANS: AtomicUsize = AtomicUsize::new(0);
+    pub static FINISHED: AtomicUsize = AtomicUsize::new(0);
+    pub static FAIL: AtomicBool = AtomicBool::new(false);
+    pub static FAIL_SCAN: AtomicUsize = AtomicUsize::new(0);
+    pub static GATE: Mutex<()> = Mutex::new(());
+
+    pub fn reset() {
+        SCANS.store(0, SeqCst);
+        FINISHED.store(0, SeqCst);
+        FAIL.store(false, SeqCst);
+        FAIL_SCAN.store(0, SeqCst);
+    }
+    pub fn scan() -> Result<Vec<PeripheralDevice>, String> {
+        let scan = SCANS.fetch_add(1, SeqCst) + 1;
+        let _g = GATE.lock().unwrap();
+        let result = if FAIL.load(SeqCst) || FAIL_SCAN.load(SeqCst) == scan {
+            Err("mock scan failed".into())
+        } else {
+            Ok(Vec::new())
+        };
+        FINISHED.fetch_add(1, SeqCst);
+        result
+    }
+}
 use std::path::PathBuf;
 use std::sync::Mutex;
 static FIXTURE: Mutex<Option<PathBuf>> = Mutex::new(None);
@@ -396,6 +447,8 @@ mod tests {
             layout::reset();
             monitors::reset();
             audio::reset();
+            peripheral_windows::reset();
+            batteryhub::reset();
             Self { _lock: lock, path }
         }
     }
@@ -895,12 +948,183 @@ mod tests {
     }
 
     #[test]
+    fn peripherals_are_demand_driven_and_latest_generation_is_the_only_result() {
+        let _f = Fixture::new();
+        let w = Worker::new(|| {});
+        w.submit(Command::Refresh);
+        await_event(&w, 3000, |e| matches!(e, Event::Presets(_)));
+        assert_eq!(peripheral_windows::SCANS.load(SeqCst), 0);
+        assert_eq!(batteryhub::READS.load(SeqCst), 0);
+        let gate = peripheral_windows::GATE.lock().unwrap();
+        w.submit(Command::ReadPeripherals { generation: 1 });
+        wait_until(|| peripheral_windows::SCANS.load(SeqCst) == 1);
+        for generation in 1..=300 {
+            w.submit(Command::ReadPeripherals { generation });
+        }
+        // Repeated same generation does not require a second read.
+        for _ in 0..100 {
+            w.submit(Command::ReadPeripherals { generation: 300 });
+        }
+        assert_eq!(peripheral_windows::SCANS.load(SeqCst), 1);
+        // A slow peripheral read never postpones rollback or hardware work.
+        start(&w, arrange());
+        w.submit(Command::RevertLayout);
+        await_event(&w, 3000, |e| matches!(e, Event::LayoutFinished(Ok(()))));
+        assert_eq!(layout::RESTORED.load(SeqCst), 1);
+        drop(gate);
+        // The first peripheral event must be the most recent generation,
+        // not the initial stalled read or any of the coalesced requests.
+        let event = await_event(&w, 3000, |e| matches!(e, Event::Peripherals { .. }));
+        assert!(matches!(
+            event,
+            Event::Peripherals {
+                generation: 300,
+                result: Ok(_)
+            }
+        ));
+        assert_eq!(peripheral_windows::SCANS.load(SeqCst), 2);
+        w.submit(Command::ReadPeripherals { generation: 300 });
+        w.submit(Command::ReadPeripherals { generation: 301 });
+        let event = await_event(&w, 3000, |e| matches!(e, Event::Peripherals { .. }));
+        assert!(matches!(
+            event,
+            Event::Peripherals {
+                generation: 301,
+                result: Ok(_)
+            }
+        ));
+        assert_eq!(peripheral_windows::SCANS.load(SeqCst), 3);
+    }
+
+    #[test]
+    fn companion_snapshot_is_authoritative_with_empty_and_missing_fallback() {
+        use peripherals::{
+            BatterySource, ConnectionStatus, DeviceCategory, PeripheralDevice, Transport,
+        };
+        let _f = Fixture::new();
+        let w = Worker::new(|| {});
+        let device = PeripheralDevice {
+            id: "batteryhub:headset-a".into(),
+            container_id: None,
+            name: "Fixture headset".into(),
+            category: DeviceCategory::Headset,
+            transport: Transport::Unknown,
+            connection: ConnectionStatus::Connected,
+            battery: None,
+            source: BatterySource::Unknown,
+            charging: None,
+        };
+        *batteryhub::SNAPSHOT.lock().unwrap() = Some(vec![device.clone()]);
+        w.submit(Command::ReadPeripherals { generation: 1 });
+        let event = await_event(&w, 3000, |e| matches!(e, Event::Peripherals { .. }));
+        assert!(matches!(
+            event,
+            Event::Peripherals { generation: 1, result: Ok(ref snapshot) }
+                if snapshot.devices == vec![device.clone()]
+        ));
+        assert_eq!(
+            peripheral_windows::SCANS.load(SeqCst),
+            0,
+            "fresh companion data must not initiate extra Windows reads"
+        );
+        assert_eq!(batteryhub::READS.load(SeqCst), 1);
+        // None models the companion adapter rejecting stale, unreadable or
+        // invalid snapshots. Empty and all-invalid identities also fall back.
+        let invalid = PeripheralDevice {
+            id: String::new(),
+            ..device
+        };
+        for (generation, companion) in [(2, None), (3, Some(vec![])), (4, Some(vec![invalid]))] {
+            *batteryhub::SNAPSHOT.lock().unwrap() = companion;
+            w.submit(Command::ReadPeripherals { generation });
+            let event = await_event(&w, 3000, |e| matches!(e, Event::Peripherals { .. }));
+            assert!(matches!(
+                event,
+                Event::Peripherals { generation: g, result: Ok(ref snapshot) }
+                    if g == generation && snapshot.devices.is_empty()
+            ));
+        }
+        assert_eq!(peripheral_windows::SCANS.load(SeqCst), 3);
+        assert_eq!(batteryhub::READS.load(SeqCst), 4);
+    }
+
+    #[test]
+    fn cancel_discards_pending_and_active_even_if_generation_reused() {
+        let _f = Fixture::new();
+        let w = Worker::new(|| {});
+        let gate = peripheral_windows::GATE.lock().unwrap();
+        w.submit(Command::ReadPeripherals { generation: 1 });
+        wait_until(|| peripheral_windows::SCANS.load(SeqCst) == 1);
+        w.submit(Command::ReadPeripherals { generation: 2 });
+        peripheral_windows::FAIL_SCAN.store(1, SeqCst);
+        w.submit(Command::CancelPeripherals);
+        // A new request proves canceled queued generation 2 is not replayed.
+        // Reuse 1 before releasing the old call to test the scanner's
+        // independent serial: the canceled old generation returns an error
+        // and only the subsequent successful read should be published.
+        w.submit(Command::ReadPeripherals { generation: 1 });
+        drop(gate);
+        let event = await_event(&w, 3000, |e| matches!(e, Event::Peripherals { .. }));
+        assert!(matches!(
+            event,
+            Event::Peripherals {
+                generation: 1,
+                result: Ok(_)
+            }
+        ));
+        assert_eq!(peripheral_windows::SCANS.load(SeqCst), 2);
+        assert_eq!(peripheral_windows::FINISHED.load(SeqCst), 2);
+        peripheral_windows::FAIL.store(true, SeqCst);
+        w.submit(Command::ReadPeripherals { generation: 3 });
+        let event = await_event(&w, 3000, |e| matches!(e, Event::Peripherals { .. }));
+        assert!(
+            matches!(event, Event::Peripherals { generation: 3, result: Err(ref e) } if e == "mock scan failed")
+        );
+        assert_eq!(peripheral_windows::SCANS.load(SeqCst), 3);
+    }
+
+    #[test]
+    fn shutdown_rolls_back_while_peripheral_driver_is_stalled() {
+        let _f = Fixture::new();
+        let w = Worker::new(|| {});
+        let gate = peripheral_windows::GATE.lock().unwrap();
+        w.submit(Command::ReadPeripherals { generation: 1 });
+        wait_until(|| peripheral_windows::SCANS.load(SeqCst) == 1);
+        w.submit(Command::ReadPeripherals { generation: 2 });
+        start(&w, arrange());
+        // The mock scan is deliberately blocked. Move Worker ownership to a
+        // helper and use a timeout so a regression fails rather than hanging.
+        let (done, completion) = std::sync::mpsc::channel();
+        let shutdown = thread::spawn(move || {
+            drop(w);
+            done.send(()).unwrap();
+        });
+        let result = completion.recv_timeout(Duration::from_secs(3));
+        drop(gate);
+        shutdown.join().unwrap();
+        assert!(result.is_ok(), "shutdown waited on the peripheral driver");
+        assert_eq!(layout::RESTORED.load(SeqCst), 1);
+        wait_until(|| peripheral_windows::FINISHED.load(SeqCst) == 1);
+        assert_eq!(peripheral_windows::SCANS.load(SeqCst), 1);
+    }
+
+    #[test]
     fn mock_worker_channel_uses_real_event_batch_api_without_hardware() {
         let (w, commands, events) = Worker::test_channel();
         w.submit(Command::ReadAudio);
         assert!(matches!(
             commands.recv_timeout(Duration::from_secs(1)),
             Ok(Command::ReadAudio)
+        ));
+        w.submit(Command::ReadPeripherals { generation: 7 });
+        assert!(matches!(
+            commands.recv_timeout(Duration::from_secs(1)),
+            Ok(Command::ReadPeripherals { generation: 7 })
+        ));
+        w.submit(Command::CancelPeripherals);
+        assert!(matches!(
+            commands.recv_timeout(Duration::from_secs(1)),
+            Ok(Command::CancelPeripherals)
         ));
         events.send(Event::Notice(Ok("mock".into()))).unwrap();
         let (batch, more) = w.take_events(16);

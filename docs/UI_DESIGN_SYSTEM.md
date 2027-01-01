@@ -166,6 +166,7 @@ native control semantics and keyboard interaction.
   incremental steps, native accessibility values, and pointer/wheel
   isolation. Distinguish requested pending state from confirmed hardware
   value; confirm no unexpected writes when the user scrolls.
+- Peripheral battery readings are read-only status, not sliders. Show a clear exact percentage or explicit unavailable/disconnected/stale state, a noninteractive semantic gauge only for current known values, persistent device/category labels, and keyboard-accessible manual refresh. The optional notification-area battery mark must be legible at small native icon sizes; it summarizes only confirmed connected readings and distinguishes unknown by shape/text. Use the Windows shell for placement. See [Peripheral battery reporting](PERIPHERAL_BATTERY.md).
 - Bring focused controls into view. Preserve logical Tab and Shift+Tab,
   mnemonics and popup scrolling. Do not let dragging or a clipped child
   steal unrelated page scroll. Keep viewport/header/footer stable.

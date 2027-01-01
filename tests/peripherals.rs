@@ -1,0 +1,295 @@
+#[path = "../src/peripherals.rs"]
+mod peripherals;
+use peripherals::*;
+
+fn device(
+    id: &str,
+    container: Option<&str>,
+    name: &str,
+    connected: bool,
+    battery: Option<u8>,
+) -> PeripheralDevice {
+    PeripheralDevice {
+        id: id.into(),
+        container_id: container.map(str::to_owned),
+        name: name.into(),
+        category: DeviceCategory::Mouse,
+        transport: Transport::Bluetooth,
+        connection: if connected {
+            ConnectionStatus::Connected
+        } else {
+            ConnectionStatus::Disconnected
+        },
+        charging: None,
+        battery,
+        source: BatterySource::WindowsDeviceProperty,
+    }
+}
+
+#[test]
+fn valid_bounds_and_unknown_reporting() {
+    let snapshot = PeripheralSnapshot::ready(vec![
+        device("zero", None, "Zero", true, Some(0)),
+        device("full", None, "Full", true, Some(100)),
+        device("invalid", None, "Invalid", true, Some(101)),
+        device("sentinel", None, "Sentinel", true, Some(255)),
+        device("disconnected", None, "Disconnected", false, Some(1)),
+        device("unknown", None, "Unknown", true, None),
+    ]);
+    assert_eq!(snapshot.lowest_connected().unwrap().battery, Some(0));
+    for d in &snapshot.devices {
+        match d.id.as_str() {
+            "zero" => assert_eq!(d.battery, Some(0)),
+            "full" => assert_eq!(d.battery, Some(100)),
+            _ => assert_eq!(d.battery, None),
+        }
+    }
+    assert!(snapshot.summary().contains("3 unknown"));
+}
+
+#[test]
+fn same_container_merges_interfaces_not_matching_names() {
+    let mut a = device(
+        "A",
+        Some("{DEADBEEF-ABCD-0000-0000-123456789ABC}"),
+        "Same",
+        true,
+        None,
+    );
+    a.category = DeviceCategory::Keyboard;
+    let b = device(
+        "B",
+        Some("deadbeef-abcd-0000-0000-123456789abc"),
+        "Same",
+        true,
+        Some(31),
+    );
+    let c = device("C", Some("other"), "Same", true, Some(16));
+    let d = device("A", None, "Same", true, Some(25));
+    let e = device(
+        "E",
+        Some("deadbeef-abcd-0000-0000-123456789abc"),
+        "Same",
+        false,
+        Some(1),
+    );
+    let input = vec![a, b, c, d, e];
+    let snapshot = PeripheralSnapshot::ready(input.clone());
+    assert_eq!(snapshot.devices.len(), 2);
+    let merged = snapshot
+        .devices
+        .iter()
+        .find(|d| d.container_id.as_deref() == Some("deadbeef-abcd-0000-0000-123456789abc"))
+        .unwrap();
+    assert_eq!(merged.battery, Some(25));
+    assert_eq!(snapshot.lowest_connected().unwrap().battery, Some(16));
+    assert_eq!(
+        snapshot,
+        PeripheralSnapshot::ready(input.into_iter().rev().collect())
+    );
+}
+
+#[test]
+fn invalid_and_missing_container_fall_back_to_instance_not_name() {
+    let all_zero = "{00000000-0000-0000-0000-000000000000}";
+    let snapshot = PeripheralSnapshot::ready(vec![
+        device("A", Some(all_zero), "Same", true, Some(45)),
+        device("B", Some(all_zero), "Same", true, Some(42)),
+        device("a", None, "Same", true, Some(40)),
+        device("", None, "Same", true, Some(1)),
+        device("bad\0id", None, "Same", true, Some(1)),
+    ]);
+    assert_eq!(snapshot.devices.len(), 2);
+    assert_eq!(snapshot.lowest_connected().unwrap().id, "a");
+    assert_eq!(snapshot.lowest_connected().unwrap().battery, Some(40));
+}
+
+#[test]
+fn stale_failures_do_not_look_current_and_recovery_replaces_cache() {
+    let ready = PeripheralSnapshot::ready(vec![device("a", None, "Mouse", true, Some(3))]);
+    let stale = PeripheralSnapshot::failed(Some(&ready), "Access denied");
+    assert_eq!(stale.devices, ready.devices);
+    assert!(matches!(stale.state, ScanState::Stale(_)));
+    assert!(stale.lowest_connected().is_none());
+    assert!(!stale.tooltip().contains("3%"));
+    assert!(stale.summary().contains("outdated"));
+    let again = PeripheralSnapshot::failed(Some(&stale), "Another failure");
+    assert_eq!(again.devices, ready.devices);
+    assert!(again.lowest_connected().is_none());
+    let fresh = PeripheralSnapshot::ready(vec![device("b", None, "Keyboard", true, Some(90))]);
+    assert_eq!(fresh.devices.len(), 1);
+    assert_eq!(fresh.lowest_connected().unwrap().battery, Some(90));
+}
+
+#[test]
+fn empty_unsupported_failure_unknown_and_unchecked_are_distinct() {
+    let states = [
+        PeripheralSnapshot::default(),
+        PeripheralSnapshot::unsupported(),
+        PeripheralSnapshot::failed(None, "Unavailable"),
+        PeripheralSnapshot::ready(vec![]),
+        PeripheralSnapshot::ready(vec![device("a", None, "A", false, Some(45))]),
+        PeripheralSnapshot::ready(vec![device("a", None, "A", true, None)]),
+    ];
+    let summaries: std::collections::BTreeSet<_> =
+        states.iter().map(PeripheralSnapshot::summary).collect();
+    assert_eq!(summaries.len(), states.len());
+    assert!(states.iter().all(|s| s.lowest_connected().is_none()));
+    assert!(matches!(
+        PeripheralSnapshot::failed(Some(&states[3]), "No result").state,
+        ScanState::Error(_)
+    ));
+}
+
+#[test]
+fn tooltip_respects_native_utf16_capacity_without_control_characters() {
+    let name = format!("Mouse\0\n\t {}", "🦎".repeat(150));
+    let snapshot = PeripheralSnapshot::ready(vec![device("a", None, &name, true, Some(17))]);
+    let tip = snapshot.tooltip();
+    assert!(tip.encode_utf16().count() <= 127);
+    assert!(tip.ends_with('…'));
+    assert!(tip.contains("17%"));
+    assert!(!tip.chars().any(char::is_control));
+    assert!(snapshot.devices[0].name.starts_with("Mouse 🦎"));
+    assert_ne!(DeviceCategory::Headset.label(), Transport::Usb.label());
+    assert_ne!(
+        BatterySource::WindowsDeviceProperty.label(),
+        BatterySource::Unknown.label()
+    );
+}
+
+#[test]
+fn grouping_and_order_are_stable_when_scan_enumeration_order_varies() {
+    let a = device("x", None, "same", true, Some(50));
+    let b = device("y", None, "Same", true, Some(50));
+    let c = device("z", None, "Before", false, None);
+    let sorted = PeripheralSnapshot::ready(vec![a.clone(), b.clone(), c.clone()]);
+    assert_eq!(
+        sorted
+            .devices
+            .iter()
+            .map(|d| d.id.as_str())
+            .collect::<Vec<_>>(),
+        ["x", "y", "z"]
+    );
+    assert_eq!(sorted.lowest_connected().unwrap().id, "x");
+    assert_eq!(sorted, PeripheralSnapshot::ready(vec![c, b, a]));
+}
+
+#[test]
+fn paired_unknown_and_conflicting_charging_are_not_invented() {
+    let mut paired = device("p", None, "Paired", true, Some(4));
+    paired.connection = ConnectionStatus::Paired;
+    paired.charging = Some(true);
+    let mut unknown = device("u", None, "Unknown", true, Some(5));
+    unknown.connection = ConnectionStatus::Unknown;
+    let s = PeripheralSnapshot::ready(vec![paired, unknown]);
+    assert!(
+        s.devices
+            .iter()
+            .all(|d| !d.is_connected() && d.battery.is_none() && d.charging.is_none())
+    );
+    assert_eq!(
+        s.devices[0].connection.label(),
+        "Paired · connection unknown"
+    );
+    assert!(s.lowest_connected().is_none());
+    assert!(s.summary().contains("connection status unknown"));
+    let mut a = device("a", Some("same"), "Headset", true, Some(10));
+    let mut b = device("b", Some("same"), "Headset", true, Some(12));
+    a.charging = Some(false);
+    b.charging = Some(true);
+    let s = PeripheralSnapshot::ready(vec![a.clone(), b.clone()]);
+    assert_eq!(s.devices[0].charging, None);
+    b.charging = None;
+    let s = PeripheralSnapshot::ready(vec![a, b]);
+    assert_eq!(s.devices[0].charging, Some(false));
+}
+
+#[test]
+fn batteryhub_source_preserved_without_fabricating_present_battery() {
+    let mut fresh = device("batteryhub:Mouse1", None, "Mouse", true, Some(85));
+    fresh.source = BatterySource::BatteryHubSnapshot;
+    let mut missing = fresh.clone();
+    missing.id = "batteryhub:Mouse2".into();
+    missing.battery = None;
+    let mut stale = fresh.clone();
+    stale.id = "batteryhub:Mouse3".into();
+    stale.source = BatterySource::BatteryHubLastKnown;
+    stale.battery = Some(1);
+    stale.charging = Some(true);
+    let snapshot = PeripheralSnapshot::ready(vec![fresh, missing, stale]);
+    assert_eq!(snapshot.lowest_connected().unwrap().battery, Some(85));
+    assert!(snapshot.tooltip().contains("85%"));
+    assert!(!snapshot.tooltip().contains("1%"));
+    let stale = snapshot
+        .devices
+        .iter()
+        .find(|d| d.source == BatterySource::BatteryHubLastKnown)
+        .unwrap();
+    assert_eq!(stale.connection, ConnectionStatus::Unknown);
+    assert!(stale.battery.is_none() && stale.charging.is_none() && !stale.is_connected());
+    let missing = snapshot
+        .devices
+        .iter()
+        .find(|d| d.id == "batteryhub:Mouse2")
+        .unwrap();
+    assert_eq!(missing.source, BatterySource::BatteryHubSnapshot);
+    assert!(missing.battery.is_none());
+    assert_eq!(missing.source.label(), "BatteryHub snapshot");
+    assert_eq!(stale.source.label(), "BatteryHub last known");
+}
+
+#[test]
+fn batteryhub_namespace_is_separate_exact_and_stable_across_freshness() {
+    let windows = device("batteryhub:Mouse", Some("same"), "Mouse", true, Some(80));
+    let mut upper = windows.clone();
+    upper.source = BatterySource::BatteryHubSnapshot;
+    upper.battery = Some(70);
+    let mut lower = upper.clone();
+    lower.id = "batteryhub:mouse".into();
+    lower.battery = Some(60);
+    let mut stale = upper.clone();
+    stale.source = BatterySource::BatteryHubLastKnown;
+    stale.battery = Some(2);
+    assert_eq!(stale.identity(), upper.identity());
+    assert_ne!(windows.identity(), upper.identity());
+    assert_ne!(lower.identity(), upper.identity());
+    let inputs = vec![windows, upper, lower, stale];
+    let snapshot = PeripheralSnapshot::ready(inputs.clone());
+    assert_eq!(snapshot.devices.len(), 3);
+    assert_eq!(snapshot.lowest_connected().unwrap().battery, Some(60));
+    assert_eq!(
+        snapshot,
+        PeripheralSnapshot::ready(inputs.into_iter().rev().collect())
+    );
+}
+
+#[test]
+fn direct_or_disconnected_companion_readings_cannot_enter_numeric_summary() {
+    let mut stale = device("batteryhub:Mouse", None, "Mouse", true, Some(1));
+    stale.source = BatterySource::BatteryHubLastKnown;
+    let raw = PeripheralSnapshot {
+        devices: vec![stale.clone()],
+        state: ScanState::Ready,
+    };
+    assert!(raw.lowest_connected().is_none());
+    assert!(!raw.summary().contains("1%"));
+    let mut current = stale.clone();
+    current.source = BatterySource::BatteryHubSnapshot;
+    current.connection = ConnectionStatus::Disconnected;
+    current.battery = Some(10);
+    stale.battery = Some(2);
+    let snapshot = PeripheralSnapshot::ready(vec![stale, current]);
+    assert_eq!(snapshot.devices.len(), 1);
+    assert_eq!(
+        snapshot.devices[0].source,
+        BatterySource::BatteryHubSnapshot
+    );
+    assert_eq!(
+        snapshot.devices[0].connection,
+        ConnectionStatus::Disconnected
+    );
+    assert!(snapshot.devices[0].battery.is_none());
+    assert!(snapshot.lowest_connected().is_none());
+}
