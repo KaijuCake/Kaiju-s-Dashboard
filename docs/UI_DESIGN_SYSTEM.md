@@ -194,7 +194,16 @@ native control semantics and keyboard interaction.
   desktop rectangles; cloned targets share a desktop source and do not imply
   independent control routes. Each topology action names its selected physical
   target/source, exposes an honest supported or unavailable state, and uses the
-  same timed Keep/Revert flow. Never silently apply a preview, register test hotkeys, or make changes to real hardware in UI automation.
+  same timed Keep/Revert flow. When a topology action removes the desktop
+  hosting this app, use fresh physical target/source evidence to place the
+  confirmation on a surviving monitor when available. If Windows transiently
+  minimizes the app during the switch, recover the confirmation at most once
+  in the initial settle interval; intentional user hide/minimize, missing or
+  unverified confirmation, Revert and timeout remain fail-closed. Re-read
+  transient native topology results only after an explicit apply; never relax
+  identity/mode checks or automatically repeat the hardware write. Keep the
+  exact error visible through the automatic post-preview refresh. Never silently
+  apply a preview, register test hotkeys, or make changes to real hardware in UI automation.
 - Use actual Windows names and values; explicitly mark unsupported,
   unavailable, pending or failed hardware settings. Show partial success
   honestly. Keep confirmation for input changes that can disconnect control.

@@ -11,7 +11,8 @@ use std::{
     mem::size_of,
     ptr::{null, null_mut},
     sync::atomic::AtomicBool,
-    time::Instant,
+    thread,
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     Devices::Display::*,
@@ -704,6 +705,37 @@ fn attributable_partial(original: &Capture, proposed: &Config, actual: &Capture)
     })
 }
 
+// Display route availability and the driver's reported modes can briefly
+// disagree immediately after a path is disabled (MS DISPLAYCONFIG_PATH_TARGET_INFO
+// documents asynchronous changes). Read only, never repeat SetDisplayConfig.
+// A Capture already checks the active paths twice. Preserve the same strict
+// physical identity, requested routes and supplied-mode checks, but allow a
+// bounded settle interval before classifying a failure/partial application.
+const PREVIEW_READ_ATTEMPTS: usize = 5;
+const PREVIEW_READ_GAP: Duration = Duration::from_millis(150);
+
+fn observe_preview(
+    original: &Capture,
+    plan: &TopologyPlan,
+    proposed: &Config,
+    mut read: impl FnMut() -> Result<Capture, String>,
+    mut wait: impl FnMut(),
+) -> Result<Capture, String> {
+    for attempt in 0..PREVIEW_READ_ATTEMPTS {
+        let actual = read();
+        if actual.as_ref().is_ok_and(|current| {
+            current.same_physical(original)
+                && current.requested(plan)
+                && matches_supplied(proposed, &current.active).unwrap_or(false)
+        }) || attempt + 1 == PREVIEW_READ_ATTEMPTS
+        {
+            return actual;
+        }
+        wait();
+    }
+    unreachable!("at least one post-apply observation")
+}
+
 pub struct TopologyPreview {
     original: Capture,
     plan: TopologyPlan,
@@ -741,7 +773,9 @@ pub fn preview(
     // No SDC_SAVE_TO_DATABASE, forced paths, or SDC_ALLOW_CHANGES in a trial.
     let result = proposed.set(SDC_APPLY, "preview the display topology");
     let mut error = result.err();
-    let observed = match Capture::read() {
+    let observed = match observe_preview(&original, &plan, &proposed, Capture::read, || {
+        thread::sleep(PREVIEW_READ_GAP)
+    }) {
         Ok(actual) if actual.same_active(&original) => {
             return Err(
                 error.unwrap_or_else(|| "Windows did not change the display topology.".into())
@@ -1111,6 +1145,90 @@ mod tests {
         after.active.fingerprint[0].source.2 += 1;
         assert!(!before.same_active(&after));
     }
+    #[test]
+    fn pause_waits_for_transient_old_and_incomplete_native_reads_without_reapplying() {
+        let before = fixture(&[(0, 0), (1, 1), (2, 2)]);
+        let plan = TopologyPlan {
+            active: vec![("DISPLAY-0".into(), rid(0)), ("DISPLAY-2".into(), rid(2))],
+        };
+        let proposed = proposal(&before, &plan, false).unwrap();
+        let final_state = fixture(&[(0, 0), (2, 2)]);
+        let mut reads = 0;
+        let mut waits = 0;
+        let actual = observe_preview(
+            &before,
+            &plan,
+            &proposed,
+            || {
+                reads += 1;
+                match reads {
+                    1 => Ok(before.clone()),
+                    2 => Err("An active route is temporarily unavailable".into()),
+                    3 => Ok(final_state.clone()),
+                    _ => panic!("verified preview should stop reading"),
+                }
+            },
+            || waits += 1,
+        )
+        .unwrap();
+        assert_eq!((reads, waits), (3, 2));
+        assert!(actual.requested(&plan));
+        assert!(matches_supplied(&proposed, &actual.active).unwrap());
+    }
+
+    #[test]
+    fn pause_observation_does_not_accept_foreign_hardware_or_mode_changes_early() {
+        let before = fixture(&[(0, 0), (1, 1), (2, 2)]);
+        let plan = TopologyPlan {
+            active: vec![("DISPLAY-0".into(), rid(0)), ("DISPLAY-2".into(), rid(2))],
+        };
+        let proposed = proposal(&before, &plan, false).unwrap();
+        let mut foreign = fixture(&[(0, 0), (2, 2)]);
+        foreign.identities.get_mut(&rid(11)).unwrap().id = "NEW-MONITOR".into();
+        let mut reads = 0;
+        let mut waits = 0;
+        let actual = observe_preview(
+            &before,
+            &plan,
+            &proposed,
+            || {
+                reads += 1;
+                Ok(foreign.clone())
+            },
+            || waits += 1,
+        )
+        .unwrap();
+        assert_eq!(reads, PREVIEW_READ_ATTEMPTS);
+        assert_eq!(waits, PREVIEW_READ_ATTEMPTS - 1);
+        assert!(!actual.same_physical(&before));
+        assert!(!attributable_partial(&before, &proposed, &actual));
+
+        let mut bad_signal = fixture(&[(0, 0), (2, 2)]);
+        let idx = unsafe {
+            bad_signal.active.config.paths[0]
+                .targetInfo
+                .Anonymous
+                .modeInfoIdx
+        } as usize;
+        let mut mode = unsafe { bad_signal.active.config.modes[idx].Anonymous.targetMode };
+        mode.targetVideoSignalInfo.pixelRate += 1;
+        bad_signal.active.config.modes[idx].Anonymous.targetMode = mode;
+        let mut reads = 0;
+        let actual = observe_preview(
+            &before,
+            &plan,
+            &proposed,
+            || {
+                reads += 1;
+                Ok(bad_signal.clone())
+            },
+            || {},
+        )
+        .unwrap();
+        assert_eq!(reads, PREVIEW_READ_ATTEMPTS);
+        assert!(!matches_supplied(&proposed, &actual.active).unwrap());
+    }
+
     #[test]
     fn reject_missing_or_malformed_native_identity_and_forced_route() {
         assert_eq!(wide_identity(&[65, 0]), Some("A".into()));

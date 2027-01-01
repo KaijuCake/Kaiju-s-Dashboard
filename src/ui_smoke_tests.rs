@@ -2067,6 +2067,12 @@ fn verify_topology_preview(f: &Fixture) {
             .any(|c| matches!(c, Command::KeepLayout))
     );
     finish(false, &cloned, Err("Mock clone map unavailable".into()));
+    assert!(
+        f.dashboard()
+            .status_message
+            .contains("Mock topology readback failed"),
+        "automatic topology/monitor refresh erased the verification failure"
+    );
 
     // A confirmed Extend preview can be kept; now the previously paused
     // target has its own source, and all three logical tiles are independent.
@@ -2100,12 +2106,100 @@ fn verify_topology_preview(f: &Fixture) {
     let pause = TopologyAction::Pause {
         target: "mock-target-2".into(),
     };
+    {
+        let d = f.dashboard();
+        assert_eq!(
+            d.topology_confirmation_target(&monitor(2).device_name, &extended, &pause)
+                .map(|tile| tile.device_name.as_str()),
+            Some(monitor(0).device_name.as_str()),
+            "window on the paused route should prefer the surviving primary"
+        );
+        assert!(
+            d.topology_confirmation_target(&monitor(0).device_name, &extended, &pause)
+                .is_none(),
+            "window already on a surviving route must not be moved unnecessarily"
+        );
+    }
     f.choose(display, 2);
     f.choose(mode, 2);
     submit(preview, &extended, pause.clone());
     let paused = projection(&extended, &pause);
-    pending(Ok(paused.clone()));
+
+    // Reproduce Windows minimizing the dashboard HWND while it removes
+    // the selected display. No WM_SYSCOMMAND from a user, no real topology
+    // change, and no explicit user action; only our own mock window.
+    unsafe { ShowWindow(f.hwnd, SW_MINIMIZE) };
+    f.pump();
+    assert_ne!(unsafe { IsIconic(f.hwnd) }, 0);
+    assert!(f.dashboard().layout_state == LayoutState::Applying);
+    assert!(
+        !f.drain_commands()
+            .iter()
+            .any(|c| matches!(c, Command::RevertLayout))
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    f.event(Event::TopologyPending {
+        deadline,
+        result: Ok(paused.clone()),
+    });
+    assert!(f.dashboard().layout_state == LayoutState::Previewing);
+    assert_eq!(unsafe { IsIconic(f.hwnd) }, 0);
+    assert_visible(f.hwnd);
+    assert!(enabled(f.dashboard().keep));
+    assert_eq!(
+        f.dashboard().preview_started,
+        Some(deadline),
+        "recovery extended the safety deadline"
+    );
+    assert!(
+        !f.drain_commands()
+            .iter()
+            .any(|c| matches!(c, Command::RevertLayout | Command::KeepLayout))
+    );
+    if let Some(dir) = std::env::var_os("KAJU_UI_SCREENSHOT_DIR") {
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).expect("pause preview screenshot directory");
+        capture_client_bmp(f.hwnd, &dir.join("pause-recovered-confirmation.bmp"))
+            .expect("capture recovered Pause confirmation");
+    }
     finish(true, &paused, Ok(current_tiles.clone()));
+
+    // An explicit user minimize must still cancel a preview immediately.
+    // This exercises WM_SYSCOMMAND, distinct from driver WM_SIZE above.
+    submit(extend_all, &paused, TopologyAction::ExtendAll);
+    pending(Ok(projection(&paused, &TopologyAction::ExtendAll)));
+    unsafe { SendMessageW(f.hwnd, WM_SYSCOMMAND, SC_MINIMIZE as usize, 0) };
+    f.pump();
+    assert!(f.dashboard().layout_state == LayoutState::Finishing);
+    assert_eq!(
+        f.drain_commands()
+            .iter()
+            .filter(|c| matches!(c, Command::RevertLayout))
+            .count(),
+        1,
+        "explicit minimize must issue one rollback"
+    );
+    f.events([
+        Event::LayoutFinished(Ok(())),
+        Event::DisplayMap(Ok(current_tiles.clone())),
+        Event::Topology(Ok(paused.clone())),
+    ]);
+    unsafe { SendMessageW(f.hwnd, SHOW_DASHBOARD, 0, 0) };
+    f.pump();
+    if !f.dashboard().refreshing {
+        unsafe { SendMessageW(f.hwnd, WM_TIMER, DISPLAY_REFRESH_TIMER, 0) };
+    }
+    f.events([
+        Event::Topology(Ok(paused.clone())),
+        Event::DisplayMap(Ok(current_tiles.clone())),
+        Event::Monitors(current_monitors.clone()),
+    ]);
+    assert!(
+        f.dashboard()
+            .status_message
+            .contains("confirmation window was hidden or minimized")
+    );
+    f.drain_commands();
 
     for (button, action) in [
         (pc, TopologyAction::PcOnly),

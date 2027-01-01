@@ -152,6 +152,7 @@ enum WindowAction {
     Show = 2,
     ShowDevices = 3,
     Quit = 4,
+    Minimize = 5,
 }
 
 impl WindowAction {
@@ -161,6 +162,7 @@ impl WindowAction {
             SHOW_DASHBOARD => Some(Self::Show),
             SHOW_DEVICES_FROM_WIDGET => Some(Self::ShowDevices),
             WM_CLOSE => Some(Self::Hide),
+            WM_SYSCOMMAND if wparam & 0xfff0 == SC_MINIMIZE as usize => Some(Self::Minimize),
             WM_COMMAND if wparam as u16 == IDCANCEL as u16 => Some(Self::Hide),
             WM_KEYDOWN if wparam == VK_ESCAPE as usize => Some(Self::Hide),
             _ => None,
@@ -173,6 +175,7 @@ impl WindowAction {
             2 => Some(Self::Show),
             3 => Some(Self::ShowDevices),
             4 => Some(Self::Quit),
+            5 => Some(Self::Minimize),
             _ => None,
         }
     }
@@ -202,6 +205,7 @@ impl WindowAction {
                 Self::Show => (SHOW_DASHBOARD, 0),
                 Self::ShowDevices => (SHOW_DEVICES_FROM_WIDGET, 0),
                 Self::Quit => (WM_COMMAND, TRAY_QUIT as usize),
+                Self::Minimize => (WM_SYSCOMMAND, SC_MINIMIZE as usize),
             };
             SendMessageW(hwnd, msg, wp, 0);
         }
@@ -764,6 +768,13 @@ struct Dashboard {
     preview_started: Option<Instant>,
     topology_preview_active: bool,
     topology_preview_verified: bool,
+    // A topology operation can remove the monitor under this HWND.
+    // Permit one short-lived recovery of an OS-minimized window, but never
+    // override a user hide/minimize or extend the worker's safety deadline.
+    topology_window_recovery_armed: bool,
+    topology_user_cancelled: bool,
+    layout_notice: Option<String>,
+    layout_cancel_message: Option<&'static str>,
     first_label: HWND,
     second_label: HWND,
     first: HWND,
@@ -1115,6 +1126,10 @@ impl Dashboard {
             preview_started: None,
             topology_preview_active: false,
             topology_preview_verified: false,
+            topology_window_recovery_armed: false,
+            topology_user_cancelled: false,
+            layout_notice: None,
+            layout_cancel_message: None,
             first_label,
             second_label,
             first,
@@ -2104,7 +2119,11 @@ impl Dashboard {
             set_text(self.empty, "Finding displays…");
         }
         self.update_arrangement();
-        self.set_status("Refreshing…");
+        // A failed setting change must remain readable during the automatic
+        // post-preview inventory refresh, rather than disappearing at once.
+        if self.layout_notice.is_none() {
+            self.set_status("Refreshing…");
+        }
         self.worker.submit(Command::Refresh);
     }
 
@@ -2195,7 +2214,7 @@ impl Dashboard {
             self.refreshing = false;
             self.update_arrangement();
             if self.layout_state == LayoutState::Idle {
-                self.set_status("");
+                self.set_status(&self.layout_notice.clone().unwrap_or_default());
             }
             self.schedule_display_refresh();
             if stale_header && self.advanced.page == Page::Monitors {
@@ -2439,7 +2458,7 @@ impl Dashboard {
         self.refreshing = false;
         self.update_arrangement();
         if self.layout_state == LayoutState::Idle {
-            self.set_status("");
+            self.set_status(&self.layout_notice.clone().unwrap_or_default());
         }
         self.schedule_display_refresh();
         if self.initial_resize {
@@ -2820,6 +2839,10 @@ impl Dashboard {
                 Event::TopologyPending { deadline, result } => {
                     self.topology_preview_active = true;
                     self.topology_preview_verified = result.is_ok();
+                    self.layout_notice = result
+                        .as_ref()
+                        .err()
+                        .map(|error| error.trim_end_matches(" Rollback is pending.").to_owned());
                     self.topology_result(result);
                     self.enter_preview(deadline);
                 }
@@ -2841,6 +2864,22 @@ impl Dashboard {
                     }
                     self.topology_preview_active = false;
                     self.topology_preview_verified = false;
+                    self.topology_window_recovery_armed = false;
+                    self.topology_user_cancelled = false;
+                    let cancel_message = self.layout_cancel_message.take();
+                    let verification_notice = self.layout_notice.take();
+                    let outcome = result
+                        .as_ref()
+                        .err()
+                        .cloned()
+                        .or_else(|| cancel_message.map(str::to_owned));
+                    self.layout_notice = match (verification_notice, outcome) {
+                        (Some(reason), Some(outcome)) => Some(format!("{reason} {outcome}")),
+                        (Some(reason), None) => {
+                            Some(format!("{reason} Previous display setup restored."))
+                        }
+                        (None, outcome) => outcome,
+                    };
                     self.advanced.topology = None;
                     self.advanced.topology_invalidated = false;
                     self.advanced.topology_loading = false;
@@ -2861,7 +2900,7 @@ impl Dashboard {
                     );
                     self.display_dirty = true;
                     self.update_arrangement();
-                    self.set_status(result.as_ref().err().map(String::as_str).unwrap_or(""));
+                    self.set_status(&self.layout_notice.clone().unwrap_or_default());
                     self.reflow();
                     if restore_focus {
                         unsafe {
@@ -2963,7 +3002,12 @@ impl Dashboard {
                 }
             }
             REFRESH if self.advanced.page == Page::Devices => self.request_peripherals(),
-            REFRESH => self.refresh_devices(),
+            REFRESH => {
+                if self.layout_state == LayoutState::Idle && !self.refreshing {
+                    self.layout_notice = None;
+                }
+                self.refresh_devices();
+            }
             RESET_MAP if self.layout_state == LayoutState::Idle => {
                 self.map.reset();
                 self.update_map_controls();
@@ -2979,6 +3023,7 @@ impl Dashboard {
                 let Some((expected, positions)) = self.map.proposal() else {
                     return;
                 };
+                self.layout_notice = None;
                 self.layout_state = LayoutState::Applying;
                 self.update_arrangement();
                 self.set_status("Applying layout preview…");
@@ -3003,6 +3048,7 @@ impl Dashboard {
                     first: first.into(),
                     second: second.into(),
                 });
+                self.layout_notice = None;
                 self.layout_state = LayoutState::Applying;
                 self.update_arrangement();
                 self.set_status("Swapping displays…");
@@ -3047,8 +3093,22 @@ impl Dashboard {
         }
     }
 
+    fn cancel_preview_for_user_hide(&mut self) {
+        // Explicit close/Escape/minimize during Applying is a cancellation,
+        // even if the Pending event has not reached this thread yet.
+        if self.topology_preview_active {
+            self.topology_user_cancelled = true;
+            self.topology_window_recovery_armed = false;
+        }
+        self.revert_hidden_preview();
+    }
+
     fn revert_hidden_preview(&mut self) {
         if self.layout_state == LayoutState::Previewing {
+            self.topology_window_recovery_armed = false;
+            self.layout_cancel_message = Some(
+                "Display preview reverted because the confirmation window was hidden or minimized.",
+            );
             self.worker.submit(Command::RevertLayout);
             self.layout_state = LayoutState::Finishing;
             self.preview_started = None;
@@ -3062,6 +3122,18 @@ impl Dashboard {
 
     fn update_preview_countdown(&mut self) {
         if self.layout_state == LayoutState::Previewing {
+            // A display driver can minimize the HWND after the first Pending
+            // message. Its subsequent WM_SIZE does not itself prove the user
+            // requested minimize. Recover once during the topology settle,
+            // otherwise roll back exactly as before.
+            if self.topology_preview_active && !self.window_refresh_visible() {
+                if !self.recover_topology_confirmation_window() {
+                    self.revert_hidden_preview();
+                    return;
+                }
+                self.reflow();
+                self.reveal_focus(self.revert);
+            }
             if let Some(deadline) = self.preview_started {
                 let duration = deadline.saturating_duration_since(Instant::now());
                 let remaining = duration.as_secs() + u64::from(duration.subsec_nanos() > 0);
@@ -4144,6 +4216,195 @@ impl Dashboard {
         }
     }
 
+    fn topology_window_recovery_allowed(&self) -> bool {
+        // Only the first three seconds of the actual 15-second trial are
+        // eligible; a late user minimize still cancels. No deadline reset.
+        self.topology_preview_active
+            && self.topology_window_recovery_armed
+            && !self.topology_user_cancelled
+            && self.preview_started.is_some_and(|deadline| {
+                deadline.saturating_duration_since(Instant::now())
+                    > std::time::Duration::from_secs(12)
+            })
+    }
+
+    fn recover_topology_confirmation_window(&mut self) -> bool {
+        if self.topology_user_cancelled {
+            return false;
+        }
+        unsafe {
+            if IsIconic(self.hwnd) != 0 {
+                if !self.topology_window_recovery_allowed() || IsWindowVisible(self.hwnd) == 0 {
+                    return false;
+                }
+                self.topology_window_recovery_armed = false;
+                ShowWindow(self.hwnd, SW_RESTORE);
+            }
+            if !self.window_refresh_visible() {
+                return false;
+            }
+            // Reacquire HMONITOR after the CCD change; a previously cached
+            // monitor may have disappeared. Keep the confirmation controls
+            // reachable on a surviving work area without moving other apps.
+            let monitor = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
+            self.fit_confirmation_window(monitor)
+        }
+    }
+
+    fn fit_confirmation_window(&mut self, monitor: HMONITOR) -> bool {
+        unsafe {
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let mut rect = RECT::default();
+            if monitor.is_null()
+                || GetMonitorInfoW(monitor, &mut info) == 0
+                || GetWindowRect(self.hwnd, &mut rect) == 0
+            {
+                return false;
+            }
+            let area = info.rcWork;
+            if IsZoomed(self.hwnd) != 0 {
+                if MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONULL) == monitor {
+                    return true;
+                }
+                ShowWindow(self.hwnd, SW_RESTORE);
+                if GetWindowRect(self.hwnd, &mut rect) == 0 {
+                    return false;
+                }
+            }
+            let width = (rect.right - rect.left).min(area.right - area.left);
+            let height = (rect.bottom - rect.top).min(area.bottom - area.top);
+            if width <= 0 || height <= 0 {
+                return false;
+            }
+            let x = rect.left.clamp(area.left, area.right - width);
+            let y = rect.top.clamp(area.top, area.bottom - height);
+            if (x, y, width, height)
+                != (
+                    rect.left,
+                    rect.top,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                )
+            {
+                if SetWindowPos(
+                    self.hwnd,
+                    null_mut(),
+                    x,
+                    y,
+                    width,
+                    height,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                ) == 0
+                {
+                    return false;
+                }
+            }
+            self.window_minimized = false;
+            self.window_geometry = self.read_window_geometry();
+            self.window_refresh_visible()
+                && MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONULL) == monitor
+        }
+    }
+
+    fn desktop_name(monitor: HMONITOR) -> Option<String> {
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        if monitor.is_null() || unsafe { GetMonitorInfoW(monitor, &mut info.monitorInfo) } == 0 {
+            return None;
+        }
+        let end = info.szDevice.iter().position(|&v| v == 0)?;
+        String::from_utf16(&info.szDevice[..end])
+            .ok()
+            .filter(|name| !name.is_empty())
+    }
+
+    // Use only current, physically matched independent display tiles, not
+    // a DISPLAY number alone or a guessed route when a clone map is absent.
+    fn topology_confirmation_target(
+        &self,
+        current: &str,
+        expected: &TopologyInventory,
+        action: &TopologyAction,
+    ) -> Option<&DisplayTile> {
+        if !self.map_fresh
+            || !self
+                .cards
+                .iter()
+                .any(|c| c.monitor.device_name.eq_ignore_ascii_case(current))
+        {
+            return None;
+        }
+        let plan = topology_plan::plan(expected, action).ok()?;
+        let survivors = self
+            .cards
+            .iter()
+            .filter_map(|card| {
+                let device = expected
+                    .devices
+                    .iter()
+                    .find(|d| d.id.eq_ignore_ascii_case(&card.monitor.id))?;
+                let source = device.active_source?;
+                if !plan
+                    .active
+                    .iter()
+                    .any(|(id, active)| id == &device.id && *active == source)
+                {
+                    return None;
+                }
+                self.matching_tile(&card.monitor)
+            })
+            .collect::<Vec<_>>();
+        if survivors
+            .iter()
+            .any(|t| t.device_name.eq_ignore_ascii_case(current))
+        {
+            return None;
+        }
+        survivors
+            .iter()
+            .copied()
+            .find(|t| t.primary)
+            .or_else(|| survivors.first().copied())
+    }
+
+    fn move_confirmation_before_topology(
+        &mut self,
+        expected: &TopologyInventory,
+        action: &TopologyAction,
+    ) {
+        let current = unsafe { MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONULL) };
+        let Some(name) = Self::desktop_name(current) else {
+            return;
+        };
+        let Some(target) = self.topology_confirmation_target(&name, expected, action) else {
+            return;
+        };
+        let Some(x) = i32::try_from(target.width / 2)
+            .ok()
+            .and_then(|x| target.x.checked_add(x))
+        else {
+            return;
+        };
+        let Some(y) = i32::try_from(target.height / 2)
+            .ok()
+            .and_then(|y| target.y.checked_add(y))
+        else {
+            return;
+        };
+        let survivor = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONULL) };
+        if Self::desktop_name(survivor)
+            .is_none_or(|name| !name.eq_ignore_ascii_case(&target.device_name))
+        {
+            return;
+        }
+        if survivor != current && self.fit_confirmation_window(survivor) {
+            self.reflow();
+        }
+    }
+
     fn enter_preview(&mut self, deadline: Instant) {
         self.switch_page(Page::Displays);
         self.layout_state = LayoutState::Previewing;
@@ -4154,6 +4415,10 @@ impl Dashboard {
         }
         if self.topology_preview_active {
             self.reanchor_topology_widget();
+            if !self.recover_topology_confirmation_window() {
+                self.revert_hidden_preview();
+                return;
+            }
         }
         self.update_arrangement();
         self.update_preview_countdown();
@@ -6206,6 +6471,19 @@ impl Dashboard {
     }
 
     fn begin_preview(&mut self, command: Command) {
+        self.layout_notice = None;
+        self.layout_cancel_message = None;
+        self.topology_user_cancelled = false;
+        self.topology_window_recovery_armed =
+            matches!(&command, Command::PreviewTopology { .. }) && self.window_refresh_visible();
+        if let Command::PreviewTopology { expected, action } = &command {
+            // If the chosen action will remove the dashboard's desktop,
+            // move it to a verified surviving desktop before Windows does.
+            // When routes cannot be correlated, use the post-apply recovery.
+            if self.topology_window_recovery_armed {
+                self.move_confirmation_before_topology(expected, action);
+            }
+        }
         self.switch_page(Page::Displays);
         self.layout_state = LayoutState::Applying;
         self.update_arrangement();
@@ -7353,7 +7631,7 @@ unsafe extern "system" fn window_proc(
                 dashboard.map.cancel_drag();
                 dashboard.cancel_hidden_window_refresh();
                 ShowWindow(hwnd, SW_HIDE);
-                dashboard.revert_hidden_preview();
+                dashboard.cancel_preview_for_user_hide();
                 dashboard.sync_peripheral_polling();
             }
             WM_DESTROY => {
@@ -7380,6 +7658,11 @@ unsafe extern "system" fn window_proc(
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 PostQuitMessage(0);
             }
+            WM_SYSCOMMAND if wparam & 0xfff0 == SC_MINIMIZE as usize => {
+                dashboard.cancel_preview_for_user_hide();
+                drop(dashboard);
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
             WM_ENTERSIZEMOVE => dashboard.begin_window_move(),
             WM_EXITSIZEMOVE => dashboard.end_window_move(),
             WM_MOVE => dashboard.observe_window_geometry(),
@@ -7388,7 +7671,9 @@ unsafe extern "system" fn window_proc(
                 if wparam as u32 == SIZE_MINIMIZED {
                     dashboard.window_minimized = true;
                     dashboard.cancel_hidden_window_refresh();
-                    dashboard.revert_hidden_preview();
+                    if !dashboard.topology_window_recovery_allowed() {
+                        dashboard.revert_hidden_preview();
+                    }
                 } else {
                     dashboard.reflow();
                     dashboard.observe_window_geometry();
@@ -7563,7 +7848,7 @@ unsafe extern "system" fn window_proc(
                 dashboard.map.cancel_drag();
                 dashboard.cancel_hidden_window_refresh();
                 ShowWindow(hwnd, SW_HIDE);
-                dashboard.revert_hidden_preview();
+                dashboard.cancel_preview_for_user_hide();
                 dashboard.sync_peripheral_polling();
             }
             WM_COMMAND if (DEVICES_TASKBAR..=DEVICE_TASKBAR_TOGGLE).contains(&(wparam as u16)) => {
@@ -7583,7 +7868,7 @@ unsafe extern "system" fn window_proc(
                 dashboard.map.cancel_drag();
                 dashboard.cancel_hidden_window_refresh();
                 ShowWindow(hwnd, SW_HIDE);
-                dashboard.revert_hidden_preview();
+                dashboard.cancel_preview_for_user_hide();
                 dashboard.sync_peripheral_polling();
             }
             _ if msg == dashboard.taskbar_created && dashboard.taskbar_created != 0 => {
