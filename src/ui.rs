@@ -2339,8 +2339,12 @@ impl Dashboard {
             self.title,
             if self.text_size(self.title, "Kaiju’s Dashboard", None).cx <= available_title {
                 "Kaiju’s Dashboard"
-            } else {
+            } else if self.text_size(self.title, "Dashboard", None).cx <= available_title {
                 "Dashboard"
+            } else {
+                // Very narrow, large-text chrome: the actual native window
+                // caption still carries the full product name.
+                "Kaiju"
             },
         );
         layout.place(self.title, padding, top, available_title, title_h);
@@ -5617,7 +5621,13 @@ unsafe extern "system" fn window_proc(
                 }
                 dashboard.sync_widget_timer();
             }
-            _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
+            _ => {
+                // DefWindowProc synchronously sends WM_SIZE/WM_MOVE from
+                // WM_WINDOWPOSCHANGED. Release state first; otherwise the
+                // nested real resize cannot borrow Dashboard and is lost.
+                drop(dashboard);
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
         }
     }
     0

@@ -398,6 +398,26 @@ fn verify_native_slider_keyboard(f: &Fixture, track: HWND, id: &str) {
 
     // Exercise the real common-control thumb hit rectangle and its native
     // window proc. These are messages to our own mock HWND, not global input.
+    // Re-reveal after the final readback, because a prior notification can
+    // reflow the canvas. The native thumb and channel must be fully inside
+    // the actual clipped viewport before exercising them.
+    f.dashboard_mut().reveal_focus(track);
+    f.pump();
+    assert_visible(track);
+    assert_ne!(unsafe { IsWindowEnabled(track) }, 0);
+    let view = f.dashboard().view;
+    let visible = relative_rect(track, view);
+    let viewport = client_rect(view);
+    let client = client_rect(track);
+    assert!(
+        visible.0 >= 0
+            && visible.1 >= 0
+            && visible.2 <= viewport.right
+            && visible.3 <= viewport.bottom,
+        "native drag fixture thumb is clipped: track {visible:?}, viewport {}x{}",
+        viewport.right,
+        viewport.bottom
+    );
     let mut thumb = RECT::default();
     let mut channel = RECT::default();
     unsafe {
@@ -416,21 +436,49 @@ fn verify_native_slider_keyboard(f: &Fixture, track: HWND, id: &str) {
     }
     assert!(thumb.right > thumb.left && thumb.bottom > thumb.top);
     assert!(channel.right > channel.left);
+    let thumb_tuple = (thumb.left, thumb.top, thumb.right, thumb.bottom);
+    let channel_tuple = (channel.left, channel.top, channel.right, channel.bottom);
+    assert!(
+        thumb.left >= 0
+            && thumb.top >= 0
+            && thumb.right <= client.right
+            && thumb.bottom <= client.bottom,
+        "native thumb rectangle outside track client: {thumb_tuple:?}, {}x{}",
+        client.right,
+        client.bottom
+    );
+    eprintln!(
+        "Native drag fixture: track {visible:?} viewport {}x{}, client {}x{}, thumb {thumb_tuple:?}, channel {channel_tuple:?}",
+        viewport.right, viewport.bottom, client.right, client.bottom
+    );
+
     let point =
         |x: i32, y: i32| -> isize { (x as u16 as usize | ((y as u16 as usize) << 16)) as isize };
     let y = (thumb.top + thumb.bottom) / 2;
     let start = point((thumb.left + thumb.right) / 2, y);
     let middle = point((channel.left + channel.right) / 2, y);
     f.drain_commands();
-    unsafe {
+    // Deliver this pointer gesture in one synchronous own-HWND transaction.
+    // A message queue pump *while the native thumb still holds capture* can
+    // dispatch unrelated desktop-origin mouse movement on a Windows runner
+    // and invalidate a synthetic pointer path. Query real control position
+    // and its synchronous parent notifications before releasing; then pump.
+    let (capture_down, capture_move, dragged) = unsafe {
         SendMessageW(track, WM_LBUTTONDOWN, 1, start);
+        let capture_down = GetCapture() == track;
         SendMessageW(track, WM_MOUSEMOVE, 1, middle);
-    }
-    f.pump();
-    let dragged = track_value(track);
+        (capture_down, GetCapture() == track, track_value(track))
+    };
+    eprintln!(
+        "Native drag fixture: captured on press {capture_down}, on move {capture_move}, immediate readback {dragged}"
+    );
+    assert!(
+        capture_down && capture_move,
+        "native thumb did not capture its own pointer gesture: down={capture_down}, move={capture_move}, thumb={thumb_tuple:?}, channel={channel_tuple:?}"
+    );
     assert!(
         (35..=65).contains(&dragged),
-        "native thumb did not drag to midpoint: {dragged}"
+        "native thumb did not drag to midpoint synchronously: {dragged}; thumb={thumb_tuple:?}, channel={channel_tuple:?}"
     );
     assert_eq!(
         full_control_text(f.dashboard().cards[0].sliders[0].value),
@@ -459,9 +507,18 @@ fn verify_native_slider_keyboard(f: &Fixture, track: HWND, id: &str) {
         .expect("drag did not target the selected mock brightness device");
     unsafe {
         SendMessageW(track, WM_LBUTTONUP, 0, middle);
+        assert_ne!(
+            GetCapture(),
+            track,
+            "native thumb did not release its pointer capture"
+        );
     }
     f.pump();
-    assert_eq!(track_value(track), dragged);
+    assert_eq!(
+        track_value(track),
+        dragged,
+        "released thumb readback changed after processing queued messages"
+    );
     assert!(
         !f.drain_commands()
             .iter()
