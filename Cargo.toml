@@ -1,6 +1,6 @@
 [package]
 name = "kaijus-dashboard"
-version = "0.1.6"
+version = "0.1.7"
 edition = "2024"
 description = "A lightweight native Windows dashboard for multiple monitors"
 license = "MIT"
