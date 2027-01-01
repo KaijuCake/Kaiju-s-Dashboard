@@ -2275,9 +2275,7 @@ impl Dashboard {
                     layout.place(self.empty, inside, y, w, empty_h);
                     y += empty_h + self.px(dt::SECTION_GAP);
                 } else {
-                    for card in &self.cards {
-                        y = self.layout_monitor_card(&mut layout, card, x, y, width, inside, w);
-                    }
+                    y = self.layout_monitor_cards(&mut layout, x, y, width);
                 }
                 y = self.layout_presets(&mut layout, x, y, width, inside, w);
                 y = self.layout_ddc(&mut layout, x, y, width, inside, w);
@@ -2563,13 +2561,89 @@ impl Dashboard {
             .max(self.text_size(hwnd, "100%", None).cx + self.px(dt::RELATED))
     }
 
-    fn layout_monitor_card(
+    // Measure both complete monitor cards before choosing a two-column row.
+    // At larger accessibility text sizes the required width rises naturally;
+    // navigation/child HWND order stays the same in either presentation.
+    fn monitor_card_fits(&self, card: &MonitorCard, width: i32) -> bool {
+        let w = width - 2 * self.px(dt::PANEL_INSET);
+        if w < self
+            .text_size(card.frame, &read_control_caption(card.frame), None)
+            .cx
+        {
+            return false;
+        }
+        let gap = self.px(dt::RELATED);
+        let label_w = card
+            .sliders
+            .iter()
+            .map(|slider| {
+                self.text_size(slider.label, &read_control_caption(slider.label), None)
+                    .cx
+            })
+            .max()
+            .unwrap_or(0)
+            .max(self.v(112));
+        let value_w = card
+            .sliders
+            .first()
+            .map(|slider| self.slider_value_width(slider.value))
+            .unwrap_or(self.v(64));
+        card.sliders.is_empty() || w >= label_w + value_w + self.v(128) + 2 * gap
+    }
+
+    fn layout_monitor_cards(&self, l: &mut PositionBatch, x: i32, top: i32, width: i32) -> i32 {
+        let pad = self.px(dt::PANEL_INSET).min(width / 5);
+        let full_w = (width - 2 * pad).max(0);
+        let columns = if width >= self.px(840) {
+            Grid::new(width, self.px(dt::GUTTER)).two_up(self.v(400))
+        } else {
+            None
+        };
+        let mut y = top;
+        let mut i = 0;
+        while i < self.cards.len() {
+            let card = &self.cards[i];
+            if let (Some([left, right]), Some(next)) = (columns, self.cards.get(i + 1)) {
+                if self.monitor_card_fits(card, left.width)
+                    && self.monitor_card_fits(next, right.width)
+                {
+                    let left_x = x + left.x;
+                    let right_x = x + right.x;
+                    let left_bottom = self.layout_monitor_card_body(
+                        l,
+                        card,
+                        y,
+                        left_x + pad,
+                        (left.width - 2 * pad).max(0),
+                    );
+                    let right_bottom = self.layout_monitor_card_body(
+                        l,
+                        next,
+                        y,
+                        right_x + pad,
+                        (right.width - 2 * pad).max(0),
+                    );
+                    let bottom = left_bottom.max(right_bottom);
+                    l.place(card.frame, left_x, y, left.width, bottom - y);
+                    l.place(next.frame, right_x, y, right.width, bottom - y);
+                    y = bottom + self.px(dt::SECTION_GAP);
+                    i += 2;
+                    continue;
+                }
+            }
+            let bottom = self.layout_monitor_card_body(l, card, y, x + pad, full_w);
+            l.place(card.frame, x, y, width, bottom - y);
+            y = bottom + self.px(dt::SECTION_GAP);
+            i += 1;
+        }
+        y
+    }
+
+    fn layout_monitor_card_body(
         &self,
         l: &mut PositionBatch,
         card: &MonitorCard,
-        x: i32,
         top: i32,
-        width: i32,
         inside: i32,
         w: i32,
     ) -> i32 {
@@ -2636,9 +2710,7 @@ impl Dashboard {
         if card.sliders.is_empty() && card.details.is_none() {
             y += self.px(dt::SECTION_GAP);
         }
-        let bottom = y + self.px(dt::ROW_GAP);
-        l.place(card.frame, x, top, width, bottom - top);
-        bottom + self.px(dt::SECTION_GAP)
+        y + self.px(dt::ROW_GAP)
     }
 
     fn page_visibility(&self) {
@@ -3076,9 +3148,16 @@ impl Dashboard {
         let dim_w = self.button_width(a.dim_all, self.v(120));
         let bright_w = self.button_width(a.brighten_all, self.v(120));
         if w >= dim_w + bright_w + gap {
-            let left = dim_w + (w - dim_w - bright_w - gap) / 2;
+            let preferred = self.v(192).max(dim_w).max(bright_w);
+            let available = (w - gap) / 2;
+            let (left, right) = if available >= dim_w.max(bright_w) {
+                let equal = preferred.min(available);
+                (equal, equal)
+            } else {
+                (dim_w, bright_w)
+            };
             l.place(a.dim_all, inside, y, left, row);
-            l.place(a.brighten_all, inside + left + gap, y, w - left - gap, row);
+            l.place(a.brighten_all, inside + left + gap, y, right, row);
             y += row + self.px(dt::RELATED);
         } else {
             l.place(a.dim_all, inside, y, w, row);
@@ -3164,23 +3243,23 @@ impl Dashboard {
         let slider_row = self.v(dt::SLIDER_COMFORT);
         let line = self.v(dt::BODY.line);
         let value_w = self.slider_value_width(a.audio_value).min(w.max(0));
-        let label_w = (w - value_w - gap).max(0);
-        let label_h = line.max(
-            self.text_size(
-                a.audio_label,
-                &read_control_caption(a.audio_label),
-                Some(label_w),
-            )
-            .cy,
-        );
-        l.place(a.audio_label, inside, y, label_w, label_h);
-        l.place(a.audio_value, inside + w - value_w, y, value_w, line);
-        y += label_h + self.px(dt::MICRO);
+        let value_gap = self.px(dt::RELATED);
+        // Volume and its exact level are a single control group. Put the
+        // value next to the native track; Mute is a separate action.
+        y = self.field_label(l, a.audio_label, inside, y, w);
         let mute_w = self.button_width(a.audio_mute, self.v(112));
         let grid = Grid::new(w, gap);
-        match grid.split_field(self.v(160), mute_w) {
+        match grid.split_field(self.v(128) + value_w + value_gap, mute_w) {
             FieldRow::Inline { field, action } => {
-                l.place(a.audio_track, inside + field.x, y, field.width, slider_row);
+                let track_w = (field.width - value_w - value_gap).max(0);
+                l.place(a.audio_track, inside + field.x, y, track_w, slider_row);
+                l.place(
+                    a.audio_value,
+                    inside + field.x + track_w + value_gap,
+                    y + (slider_row - line) / 2,
+                    value_w,
+                    line,
+                );
                 l.place(
                     a.audio_mute,
                     inside + action.x,
@@ -3191,8 +3270,29 @@ impl Dashboard {
                 y += slider_row + self.px(dt::ROW_GAP);
             }
             FieldRow::Stacked { field, action } => {
-                l.place(a.audio_track, inside + field.x, y, field.width, slider_row);
-                y += slider_row + self.px(dt::RELATED);
+                if field.width >= self.v(112) + value_w + value_gap {
+                    let track_w = (field.width - value_w - value_gap).max(0);
+                    l.place(a.audio_track, inside + field.x, y, track_w, slider_row);
+                    l.place(
+                        a.audio_value,
+                        inside + field.x + track_w + value_gap,
+                        y + (slider_row - line) / 2,
+                        value_w,
+                        line,
+                    );
+                    y += slider_row + self.px(dt::RELATED);
+                } else {
+                    l.place(
+                        a.audio_value,
+                        inside + field.x + field.width - value_w,
+                        y,
+                        value_w,
+                        line,
+                    );
+                    y += line + self.px(dt::MICRO);
+                    l.place(a.audio_track, inside + field.x, y, field.width, slider_row);
+                    y += slider_row + self.px(dt::RELATED);
+                }
                 l.place(a.audio_mute, inside + action.x, y, action.width, row);
                 y += row + self.px(dt::ROW_GAP);
             }

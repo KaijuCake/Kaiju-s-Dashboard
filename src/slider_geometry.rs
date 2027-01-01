@@ -123,15 +123,17 @@ mod tests {
     #[test]
     fn zero_and_max_fill_use_authoritative_endpoint_even_if_channel_extends() {
         let bounds = rect(0, 0, 240, 48);
-        let channel = rect(4, 22, 236, 26);
-        let min_thumb = rect(0, 8, 20, 40);
-        let max_thumb = rect(220, 8, 240, 40);
-        let min = layout(bounds, channel, min_thumb, 0, 0, 100, 4, 20).unwrap();
-        let max = layout(bounds, channel, max_thumb, 100, 0, 100, 4, 20).unwrap();
+        let channel = rect(4, 20, 236, 28);
+        let min_thumb = rect(0, 4, 24, 44);
+        let max_thumb = rect(216, 4, 240, 44);
+        let min = layout(bounds, channel, min_thumb, 0, 0, 100, 8, 24).unwrap();
+        let max = layout(bounds, channel, max_thumb, 100, 0, 100, 8, 24).unwrap();
         assert_eq!(min.fill, None);
         assert_eq!(max.fill, Some(max.track));
-        assert_eq!(min.knob, rect(0, 14, 20, 34));
-        assert_eq!(max.knob, rect(220, 14, 240, 34));
+        assert_eq!(min.knob, rect(0, 12, 24, 36));
+        assert_eq!(max.knob, rect(216, 12, 240, 36));
+        assert_eq!(min.track.height(), 8);
+        assert_eq!(max.track.height(), 8);
     }
 
     #[test]
@@ -143,8 +145,8 @@ mod tests {
             40,
             0,
             100,
-            4,
-            20,
+            8,
+            24,
         )
         .unwrap();
         assert_eq!(
@@ -152,8 +154,8 @@ mod tests {
             rect(97, 14, 113, 30),
             "visual circle fits the native 16px hit width"
         );
-        assert_eq!(g.track, rect(12, 20, 248, 24));
-        assert_eq!(g.fill, Some(rect(12, 20, 105, 24)));
+        assert_eq!(g.track, rect(12, 18, 248, 26));
+        assert_eq!(g.fill, Some(rect(12, 18, 105, 26)));
     }
 
     #[test]
@@ -166,13 +168,13 @@ mod tests {
             50,
             0,
             100,
-            8,
-            40,
+            16,
+            48,
         )
         .unwrap();
         assert_eq!(g.knob.width(), 26);
         assert_eq!(g.knob.height(), 26);
-        assert_eq!(g.track.height(), 8);
+        assert_eq!(g.track.height(), 16);
         assert!(
             layout(
                 bounds,

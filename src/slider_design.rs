@@ -28,10 +28,10 @@ use crate::theme::{self, Appearance, Palette};
 
 // Request a generously sized native thumb inside the 44–48 DIP slider row;
 // the actual rectangle returned by Windows is the final authority on size.
-const NATIVE_THUMB_LENGTH: i32 = dt::LARGE;
-const VISUAL_THUMB_SIZE: i32 = 5 * dt::UNIT;
-const INNER_DOT_SIZE: i32 = 2 * dt::UNIT;
-const TRACK_HEIGHT: i32 = dt::MICRO;
+const NATIVE_THUMB_LENGTH: i32 = dt::CONTROL_MIN;
+const VISUAL_THUMB_SIZE: i32 = dt::SECTION_GAP;
+const INNER_DOT_SIZE: i32 = dt::RELATED;
+const TRACK_HEIGHT: i32 = dt::RELATED;
 // windows-sys does not export this Win32 trackbar message (WM_USER).
 const TBM_GETPOS: u32 = WM_USER;
 
@@ -115,6 +115,7 @@ struct AppearanceState {
 fn draw_focus(dc: HDC, bounds: BoxRect, dpi: u32, color: u32) {
     let stroke = px(dt::FOCUS_BORDER, dpi);
     // The outline follows the actual keyboard control, not just the knob.
+    // Allow one optical border-width of clearance around its two-DIP stroke.
     let pad = stroke.saturating_add(px(dt::BORDER, dpi));
     let rect = RECT {
         left: bounds.left.saturating_add(pad),
@@ -185,11 +186,21 @@ fn draw_slider(
     };
     fill(dc, bounds.into(), p.surface);
     let track_outline = if high_contrast { p.text } else { p.border };
+    // Use the semantic control-boundary color as the solid inactive pill in
+    // normal appearances. This leaves a continuous, readable track rather
+    // than a hairline surrounding a barely visible neutral fill. Contrast
+    // themes keep a hollow track and solid system foreground active segment;
+    // disabled tracks are also visibly hollow, not merely desaturated.
+    let track_fill = if high_contrast || !state.enabled {
+        p.control
+    } else {
+        p.border
+    };
     rounded(
         dc,
         g.track.into(),
         g.track.height(),
-        p.control,
+        track_fill,
         track_outline,
         border,
     );
@@ -198,26 +209,49 @@ fn draw_slider(
         rounded(dc, active_track.into(), radius, active, active, border);
     }
 
-    let outline = if state.enabled { active } else { track_outline };
-    let interior = if state.enabled { p.raised } else { p.control };
-    let stroke = ring.min((g.knob.width() / 3).max(1));
-    rounded(dc, g.knob.into(), g.knob.width(), interior, outline, stroke);
+    let diameter = g.knob.width();
     if state.enabled {
-        // Ring + center dot directly show an adjustable value. Disabled
-        // controls retain the outline but are hollow, not only recolored.
-        let inner_size =
-            px(INNER_DOT_SIZE, dpi).min(g.knob.width().saturating_sub(stroke * 2 + border * 2));
-        if inner_size >= 2 {
-            let inner = g.knob.centered_square(inner_size);
-            rounded(
-                dc,
-                inner.into(),
-                inner.width(),
-                active,
-                active,
-                border.min(inner.width() / 2),
-            );
+        // A surface-colored separator makes the solid thumb easy to locate
+        // against both track segments. Its accent disk and contrasting core
+        // give it a stronger silhouette than the previous skinny outline.
+        // Every layer stays inside the actual native hit rectangle.
+        let gap = border.min((diameter / 5).max(1));
+        rounded(dc, g.knob.into(), diameter, p.surface, p.surface, gap);
+        let disk_size = diameter.saturating_sub(gap * 2);
+        if disk_size >= 2 {
+            let disk = g.knob.centered_square(disk_size);
+            rounded(dc, disk.into(), disk.width(), active, active, border);
+            let dot_size = px(INNER_DOT_SIZE, dpi).min(disk_size.saturating_sub(border * 4));
+            if dot_size >= 2 {
+                let dot = g.knob.centered_square(dot_size);
+                let core = if high_contrast {
+                    p.surface
+                } else {
+                    p.on_accent
+                };
+                rounded(
+                    dc,
+                    dot.into(),
+                    dot.width(),
+                    core,
+                    core,
+                    border.min(dot.width() / 2),
+                );
+            }
+        } else {
+            rounded(dc, g.knob.into(), diameter, active, active, border);
         }
+    } else {
+        // A hollow neutral knob is a shape change as well as a color change;
+        // the native enabled state remains exposed to accessibility tools.
+        rounded(
+            dc,
+            g.knob.into(),
+            diameter,
+            p.control,
+            track_outline,
+            ring.min((diameter / 3).max(1)),
+        );
     }
 
     if state.enabled && state.focused {
@@ -293,5 +327,182 @@ pub fn draw_notification(lparam: LPARAM) -> LRESULT {
         draw_slider(item.hdc, bounds.into(), g, dpi, theme::current(), state);
         RestoreDC(item.hdc, saved);
         CDRF_SKIPDEFAULT as LRESULT
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Offscreen DIB only: tests the real GDI paint routine and actual token
+    /// colors without creating a window or making any hardware command.
+    struct TestDib {
+        dc: HDC,
+        bitmap: HBITMAP,
+        previous: HGDIOBJ,
+    }
+
+    impl TestDib {
+        fn new() -> Self {
+            unsafe {
+                let dc = CreateCompatibleDC(std::ptr::null_mut());
+                assert!(!dc.is_null());
+                let info = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: 240,
+                        biHeight: -48,
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biCompression: BI_RGB,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let mut bits = std::ptr::null_mut();
+                let bitmap = CreateDIBSection(
+                    dc,
+                    &info,
+                    DIB_RGB_COLORS,
+                    &mut bits,
+                    std::ptr::null_mut(),
+                    0,
+                );
+                assert!(!bitmap.is_null());
+                let previous = SelectObject(dc, bitmap);
+                assert!(!previous.is_null() && previous as isize != -1);
+                Self {
+                    dc,
+                    bitmap,
+                    previous,
+                }
+            }
+        }
+
+        fn pixel(&self, x: i32, y: i32) -> u32 {
+            unsafe { GetPixel(self.dc, x, y) }
+        }
+    }
+
+    impl Drop for TestDib {
+        fn drop(&mut self) {
+            unsafe {
+                SelectObject(self.dc, self.previous);
+                DeleteDC(self.dc);
+                DeleteObject(self.bitmap);
+            }
+        }
+    }
+
+    #[test]
+    fn actual_gdi_slider_paints_track_thumb_disabled_and_focus_states() {
+        let dib = TestDib::new();
+        let bounds = BoxRect {
+            left: 0,
+            top: 0,
+            right: 240,
+            bottom: 48,
+        };
+        let channel = BoxRect {
+            left: 12,
+            top: 20,
+            right: 228,
+            bottom: 28,
+        };
+        let thumb = BoxRect {
+            left: 108,
+            top: 4,
+            right: 132,
+            bottom: 44,
+        };
+        let geometry = layout(bounds, channel, thumb, 50, 0, 100, 8, 24).unwrap();
+
+        let normal = AppearanceState {
+            enabled: true,
+            focused: false,
+            hovered: false,
+            pressed: false,
+        };
+        for p in [Palette::light(), Palette::dark()] {
+            draw_slider(dib.dc, bounds, geometry, 96, p, normal);
+            assert_eq!(dib.pixel(40, 24), p.accent);
+            assert_eq!(dib.pixel(40, 21), p.accent, "active pill is thick");
+            assert_eq!(dib.pixel(40, 26), p.accent);
+            assert_eq!(
+                dib.pixel(40, 19),
+                p.surface,
+                "track does not extend outside its 8 DIP geometry"
+            );
+            assert_eq!(dib.pixel(200, 24), p.border, "solid inactive pill");
+            assert_eq!(dib.pixel(200, 21), p.border);
+            assert_eq!(dib.pixel(200, 26), p.border);
+            assert_eq!(dib.pixel(120, 24), p.on_accent, "contrasting center core");
+            assert_eq!(
+                dib.pixel(120, 17),
+                p.accent,
+                "solid accent disk around core"
+            );
+            assert_eq!(dib.pixel(0, 0), p.surface);
+
+            draw_slider(
+                dib.dc,
+                bounds,
+                geometry,
+                96,
+                p,
+                AppearanceState {
+                    hovered: true,
+                    ..normal
+                },
+            );
+            assert_eq!(dib.pixel(40, 24), p.accent_hover);
+            draw_slider(
+                dib.dc,
+                bounds,
+                geometry,
+                96,
+                p,
+                AppearanceState {
+                    pressed: true,
+                    ..normal
+                },
+            );
+            assert_eq!(dib.pixel(40, 24), p.accent_pressed);
+            draw_slider(
+                dib.dc,
+                bounds,
+                geometry,
+                96,
+                p,
+                AppearanceState {
+                    enabled: false,
+                    ..normal
+                },
+            );
+            assert_eq!(
+                dib.pixel(120, 24),
+                p.control,
+                "disabled thumb remains hollow"
+            );
+            assert_eq!(dib.pixel(40, 24), p.disabled_text);
+
+            draw_slider(
+                dib.dc,
+                bounds,
+                geometry,
+                96,
+                p,
+                AppearanceState {
+                    focused: true,
+                    ..normal
+                },
+            );
+            assert!((2..=4).any(|y| dib.pixel(120, y) == p.focus));
+        }
+        let contrast = Palette::contrast_from_colors(0, 0x00FFFFFF, 0x0000FFFF, 0);
+        draw_slider(dib.dc, bounds, geometry, 96, contrast, normal);
+        assert_eq!(dib.pixel(40, 24), contrast.text);
+        assert_eq!(dib.pixel(200, 24), contrast.control);
+        assert_eq!(dib.pixel(120, 24), contrast.surface);
     }
 }

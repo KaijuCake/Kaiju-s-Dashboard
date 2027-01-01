@@ -87,8 +87,11 @@ coordinate system for distributing content, not 24 fixed-size columns. An
 are available when both their measured native minimums fit. At compact
 window width, or when accessibility text scale makes a row too wide, stack
 the same controls vertically in existing reading/tab order. At regular
-width use measured columns only where useful. Align panels and field
-labels; do not stretch actions or sliders just to fill a desktop window.
+width use measured columns only where useful. On Monitors, a shell of at
+least 840 DIP may show paired, equal-height 12-span cards when each has
+at least 400 text-scaled DIP and its heading, labels, readback and native
+slider fit; otherwise stack. An unpaired final card spans the full row.
+Align panels and field labels; do not stretch actions or sliders just to fill a desktop window.
 At wide width, keep a centered 960-DIP content bound.
 
 Navigation and status stay fixed; cards are inside the single clipped
@@ -155,7 +158,10 @@ native control semantics and keyboard interaction.
   readback, consistent visible track and usable hit area. A restrained pill track and
   round knob may use [Fluent shapes](https://fluent2.microsoft.design/shapes/)
   with paint-only [native custom draw](https://learn.microsoft.com/en-us/windows/win32/controls/nm-customdraw-trackbar)
-  while preserving the real native trackbar rectangle and accessibility. Use standard
+  while preserving the real native trackbar rectangle and accessibility. The
+  track is 8 DIP, the native thumb requests 40 DIP length, and the visible
+  thumb is up to 24 DIP within Windows-reported hit geometry. The value
+  stays adjacent to the track; mute is a distinct action. Use standard
   keyboard adjustment behavior, including Home/End and practical
   incremental steps, native accessibility values, and pointer/wheel
   isolation. Distinguish requested pending state from confirmed hardware

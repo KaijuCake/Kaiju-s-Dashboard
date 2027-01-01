@@ -1482,6 +1482,38 @@ fn dpi_proxy(f: &Fixture, dpi: u32, client_w: i32, client_h: i32) {
     f.resize_client(client_w, client_h);
 }
 
+fn verify_monitor_grid(d: &Dashboard, paired: bool) {
+    assert!(d.cards.len() >= 2, "grid fixture needs two monitors");
+    let first = relative_rect(d.cards[0].frame, d.content);
+    let second = relative_rect(d.cards[1].frame, d.content);
+    if paired {
+        assert!(
+            first.2 < second.0 && first.1 == second.1 && first.3 == second.3,
+            "wide two-up monitor cards are not aligned: {first:?}, {second:?}"
+        );
+        assert!(
+            (first.2 - first.0 - (second.2 - second.0)).abs() <= 1,
+            "wide grid cells have unequal widths"
+        );
+    } else {
+        assert!(
+            first.0 == second.0 && first.2 == second.2 && first.3 < second.1,
+            "compact or large-text monitor cards must stack: {first:?}, {second:?}"
+        );
+    }
+    let frames: Vec<_> = d
+        .cards
+        .iter()
+        .map(|c| (c.frame, relative_rect(c.frame, d.content)))
+        .collect();
+    assert_no_overlap(&frames);
+    if paired && frames.len() % 2 == 1 {
+        let last = frames.last().unwrap().1;
+        assert_eq!(last.0, first.0);
+        assert_eq!(last.2, second.2, "unpaired final card must use full width");
+    }
+}
+
 fn verify_adaptive_design(f: &Fixture) {
     let old_dpi = f.dashboard().dpi;
     let old_client = client_rect(f.hwnd);
@@ -1509,6 +1541,13 @@ fn verify_adaptive_design(f: &Fixture) {
             controls += verify_visible_controls(f.hwnd, dpi);
             controls += verify_visible_controls(d.content, dpi);
             verify_fields(&d, dpi);
+            if page == Page::Monitors {
+                if logical_w == 1200 {
+                    verify_monitor_grid(&d, true);
+                } else if logical_w == 480 {
+                    verify_monitor_grid(&d, false);
+                }
+            }
             for note in [
                 d.advanced.profile_note,
                 d.advanced.hotkey_hint,
@@ -1588,6 +1627,9 @@ fn verify_adaptive_design(f: &Fixture) {
             controls += verify_visible_controls(f.hwnd, 96);
             controls += verify_visible_controls(d.content, 96);
             verify_fields(&d, 96);
+            if page == Page::Monitors && scale == 225 {
+                verify_monitor_grid(&d, false);
+            }
             let body = match page {
                 Page::Displays => d.advanced.mode_read,
                 Page::Monitors => d.advanced.dim_all,
@@ -1826,6 +1868,38 @@ fn capture_client_bmp(hwnd: HWND, path: &std::path::Path) -> Result<(), String> 
     }
 }
 
+fn save_mock_preview(
+    f: &Fixture,
+    directory: &std::path::Path,
+    filename: &str,
+    captured: &mut usize,
+    unsupported: &mut usize,
+) {
+    let path = directory.join(filename);
+    match capture_client_bmp(f.hwnd, &path) {
+        Ok(()) => {
+            *captured += 1;
+            eprintln!("Native mock design preview: {}", path.display());
+        }
+        Err(error) => {
+            *unsupported += 1;
+            eprintln!("CAPTURE_UNAVAILABLE {filename}: {error}");
+        }
+    }
+}
+
+fn scroll_panel_into_preview(f: &Fixture, frame: HWND) {
+    let top = relative_rect(frame, f.dashboard().content).1;
+    f.dashboard_mut().scroll_to(top.saturating_sub(8));
+    f.pump();
+    let viewport = f.dashboard().view;
+    let rect = relative_rect(frame, viewport);
+    assert!(
+        rect.1 >= 0 && rect.1 < client_rect(viewport).bottom,
+        "panel is not visible after scrolling to it: {rect:?}"
+    );
+}
+
 fn capture_design_previews(f: &Fixture) {
     use crate::theme::{Palette, set_for_test};
     let screenshot_dir = std::env::var_os("KAJU_UI_SCREENSHOT_DIR").map(std::path::PathBuf::from);
@@ -1919,12 +1993,44 @@ fn capture_design_previews(f: &Fixture) {
                         f.pump();
                         assert_eq!(unsafe { GetFocus() }, track);
                         msaa_assertion(track, Some(track_value(track)));
+                        if layout == "compact" {
+                            if let Some(dir) = &screenshot_dir {
+                                let name = if page == Page::Audio {
+                                    "audio"
+                                } else {
+                                    "monitors"
+                                };
+                                save_mock_preview(
+                                    f,
+                                    dir,
+                                    &format!("dashboard-{name}-focused-high-contrast.bmp"),
+                                    &mut captured,
+                                    &mut unsupported,
+                                );
+                            }
+                        }
                         unsafe {
                             EnableWindow(track, 0);
                         }
                         f.pump();
                         assert_eq!(unsafe { IsWindowEnabled(track) }, 0);
                         msaa_assertion(track, Some(track_value(track)));
+                        if layout == "compact" {
+                            if let Some(dir) = &screenshot_dir {
+                                let name = if page == Page::Audio {
+                                    "audio"
+                                } else {
+                                    "monitors"
+                                };
+                                save_mock_preview(
+                                    f,
+                                    dir,
+                                    &format!("dashboard-{name}-disabled-high-contrast.bmp"),
+                                    &mut captured,
+                                    &mut unsupported,
+                                );
+                            }
+                        }
                         unsafe {
                             EnableWindow(track, 1);
                         }
@@ -1949,6 +2055,123 @@ fn capture_design_previews(f: &Fixture) {
                         unsupported += 1;
                         eprintln!("CAPTURE_UNAVAILABLE {mode} {page_name}: {error}");
                     }
+                }
+            }
+        }
+        // Deliberately expose the controls below the first viewport. These
+        // mock replies are identical to worker replies; no hardware calls.
+        if mode != "high-contrast" {
+            if let Some(dir) = &screenshot_dir {
+                dpi_proxy(f, 96, 900, 830);
+                f.tab(Page::Displays);
+                let (mode_combo, profile_frame, mode_frame) = {
+                    let d = f.dashboard();
+                    (
+                        d.advanced.mode_display,
+                        d.advanced.layout_frame,
+                        d.advanced.mode_frame,
+                    )
+                };
+                f.choose(mode_combo, 1);
+                let current = crate::layout::DisplayMode {
+                    width: 2560,
+                    height: 1440,
+                    refresh_hz: 60,
+                    rotation: 0,
+                };
+                f.event(Event::Modes {
+                    device_name: monitor(1).device_name,
+                    result: Ok(crate::layout::DisplayModes {
+                        current,
+                        available: vec![
+                            current,
+                            crate::layout::DisplayMode {
+                                refresh_hz: 120,
+                                ..current
+                            },
+                            crate::layout::DisplayMode {
+                                width: 1920,
+                                height: 1080,
+                                ..current
+                            },
+                        ],
+                    }),
+                });
+                assert!(
+                    f.dashboard().advanced.modes.is_some(),
+                    "preview mode mock was not accepted"
+                );
+                for (panel, name) in [
+                    (profile_frame, "saved-layouts"),
+                    (mode_frame, "display-modes"),
+                ] {
+                    scroll_panel_into_preview(f, panel);
+                    save_mock_preview(
+                        f,
+                        dir,
+                        &format!("dashboard-{name}-{mode}.bmp"),
+                        &mut captured,
+                        &mut unsupported,
+                    );
+                }
+                f.tab(Page::Monitors);
+                let (ddc_combo, preset_frame, ddc_frame) = {
+                    let d = f.dashboard();
+                    (
+                        d.advanced.ddc_display,
+                        d.advanced.preset_frame,
+                        d.advanced.ddc_frame,
+                    )
+                };
+                f.choose(ddc_combo, 1);
+                use crate::ddc_controls::{Choice, Controls, Selection};
+                f.event(Event::Ddc {
+                    id: monitor(1).id,
+                    result: Ok(Controls {
+                        input: Selection {
+                            current: Some(0x0f),
+                            choices: vec![
+                                Choice {
+                                    value: 0x0f,
+                                    label: "DisplayPort".into(),
+                                },
+                                Choice {
+                                    value: 0x11,
+                                    label: "HDMI".into(),
+                                },
+                            ],
+                        },
+                        color: Selection {
+                            current: Some(0x05),
+                            choices: vec![
+                                Choice {
+                                    value: 0x05,
+                                    label: "6500 K".into(),
+                                },
+                                Choice {
+                                    value: 0x08,
+                                    label: "9300 K".into(),
+                                },
+                            ],
+                        },
+                    }),
+                });
+                assert!(
+                    f.dashboard().advanced.ddc.is_some(),
+                    "preview DDC mock was not accepted"
+                );
+                for (panel, name) in [
+                    (preset_frame, "monitor-presets"),
+                    (ddc_frame, "input-and-color"),
+                ] {
+                    scroll_panel_into_preview(f, panel);
+                    save_mock_preview(
+                        f,
+                        dir,
+                        &format!("dashboard-{name}-{mode}.bmp"),
+                        &mut captured,
+                        &mut unsupported,
+                    );
                 }
             }
         }
