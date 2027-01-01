@@ -164,7 +164,29 @@ fn read_peripheral_snapshot() -> Result<crate::peripherals::PeripheralSnapshot, 
     {
         return Ok(snapshot);
     }
-    crate::peripheral_windows::scan().map(PeripheralSnapshot::ready)
+    // The Windows property inventory remains useful even when a Logitech
+    // receiver does not expose a battery percentage. The supplementary
+    // provider can query only validated HID++ battery getters on its own
+    // eligible collections; never poll those while the companion owns the
+    // snapshot. Container identities, not names, determine deduplication.
+    let native = crate::peripheral_windows::scan();
+    let direct = crate::logitech_windows::scan(native.as_deref().unwrap_or(&[]));
+    match (native, direct) {
+        (Ok(mut windows), Ok(logitech)) => {
+            windows.extend(logitech);
+            Ok(PeripheralSnapshot::ready(windows))
+        }
+        (Ok(windows), Err(error)) => Ok(PeripheralSnapshot::ready(windows)
+            .with_provider_note(format!("Logitech battery query unavailable: {error}"))),
+        (Err(error), Ok(logitech)) if !logitech.is_empty() => {
+            Ok(PeripheralSnapshot::ready(logitech)
+                .with_provider_note(format!("Windows battery inventory unavailable: {error}")))
+        }
+        (Err(error), Ok(_)) => Err(error),
+        (Err(windows), Err(logitech)) => Err(format!(
+            "{windows}; Logitech battery query unavailable: {logitech}"
+        )),
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

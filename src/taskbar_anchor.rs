@@ -1,0 +1,872 @@
+//! Read-only primary taskbar anchor. There is no supported API to pin a
+//! notification icon at a chosen position. This module instead validates a
+//! real, currently unoccupied gap next to the accessibility-reported caret
+//! (or a corroborated notification region) for our OWN separate window.
+//! https://learn.microsoft.com/en-us/windows/desktop/shell/abm-gettaskbarpos
+//! https://learn.microsoft.com/en-us/windows/win32/shell/abm-getstate
+//! https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-cachingforclients
+//! https://learn.microsoft.com/en-us/windows/desktop/WinAuto/uiauto-threading
+//! https://devblogs.microsoft.com/oldnewthing/20250929-00/?p=111637
+//! Shell class/automation names are implementation details, not guaranteed
+//! identifiers. Unknown/ambiguous builds fail closed rather than guess.
+
+use std::fmt;
+
+/// Physical, signed screen coordinates (including negative desktop origins).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Rect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl Rect {
+    pub fn width(self) -> i32 {
+        self.right.saturating_sub(self.left).max(0)
+    }
+    pub fn height(self) -> i32 {
+        self.bottom.saturating_sub(self.top).max(0)
+    }
+    pub fn valid(self) -> bool {
+        self.left < self.right && self.top < self.bottom
+    }
+    pub fn contains(self, other: Self) -> bool {
+        self.valid()
+            && other.valid()
+            && self.left <= other.left
+            && self.top <= other.top
+            && self.right >= other.right
+            && self.bottom >= other.bottom
+    }
+    pub fn intersects(self, other: Self) -> bool {
+        self.valid()
+            && other.valid()
+            && self.left < other.right
+            && other.left < self.right
+            && self.top < other.bottom
+            && other.top < self.bottom
+    }
+}
+
+/// Accept only small coordinate discrepancies between independent official
+/// appbar and real window bounds. The usable area is their intersection,
+/// clipped to the primary monitor; never extend beyond either observation.
+fn corroborated_bar(official: Rect, window: Rect, monitor: Rect, tolerance: i32) -> Option<Rect> {
+    if !official.valid() || !window.valid() || !monitor.valid() || tolerance < 0 {
+        return None;
+    }
+    let near = |a: i32, b: i32| (i64::from(a) - i64::from(b)).abs() <= i64::from(tolerance);
+    if !near(official.left, window.left)
+        || !near(official.top, window.top)
+        || !near(official.right, window.right)
+        || !near(official.bottom, window.bottom)
+        || !(near(official.top, monitor.top) || near(official.bottom, monitor.bottom))
+    {
+        return None;
+    }
+    let r = Rect {
+        left: official.left.max(window.left).max(monitor.left),
+        top: official.top.max(window.top).max(monitor.top),
+        right: official.right.min(window.right).min(monitor.right),
+        bottom: official.bottom.min(window.bottom).min(monitor.bottom),
+    };
+    r.valid().then_some(r)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Anchor {
+    pub rect: Rect,
+    pub dpi: u32,
+    pub taskbar_hwnd: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AnchorFailure {
+    TaskbarUnavailable,
+    AutoHide,
+    UnsupportedOrientation,
+    Fullscreen,
+    AccessibilityUnavailable,
+    MissingTarget,
+    AmbiguousTarget,
+    IncompleteEvidence,
+    InvalidGeometry,
+    NoAvailableGap,
+}
+
+impl fmt::Display for AnchorFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::TaskbarUnavailable => "Primary taskbar unavailable.",
+            Self::AutoHide => "Taskbar is set to automatically hide.",
+            Self::UnsupportedOrientation => "No horizontal primary taskbar is available.",
+            Self::Fullscreen => "Taskbar widget is hidden during fullscreen activity.",
+            Self::AccessibilityUnavailable => {
+                "Windows taskbar accessibility information is unavailable."
+            }
+            Self::MissingTarget => {
+                "The taskbar notification region could not be identified safely."
+            }
+            Self::AmbiguousTarget => "The taskbar notification-region location is ambiguous.",
+            Self::IncompleteEvidence => {
+                "Windows did not report enough taskbar controls to verify a free space."
+            }
+            Self::InvalidGeometry => "Taskbar geometry is unavailable or changed.",
+            Self::NoAvailableGap => {
+                "There is not enough free taskbar space next to the notification area."
+            }
+        })
+    }
+}
+
+impl std::error::Error for AnchorFailure {}
+
+/// Place exactly to the left of the verified target, with fixed clearance
+/// around the placement. Do not shift over other controls, shrink the
+/// requested width, or guess at another position when it does not fit.
+pub fn layout_anchor(
+    taskbar: Rect,
+    monitor: Rect,
+    target: Rect,
+    occupied: &[Rect],
+    desired_width_px: i32,
+    desired_height_px: i32,
+    gap_px: i32,
+) -> Result<Rect, AnchorFailure> {
+    if !monitor.contains(taskbar)
+        || !taskbar.contains(target)
+        || desired_width_px <= 0
+        || desired_height_px <= 0
+        || gap_px < 0
+    {
+        return Err(AnchorFailure::InvalidGeometry);
+    }
+    if taskbar.width() <= taskbar.height() {
+        return Err(AnchorFailure::UnsupportedOrientation);
+    }
+    // At least one visible control outside and left of the target provides
+    // positive evidence that the accessibility snapshot is not tray-only.
+    if !occupied
+        .iter()
+        .any(|r| taskbar.intersects(*r) && r.right <= target.left)
+    {
+        return Err(AnchorFailure::IncompleteEvidence);
+    }
+    let left_bound = i64::from(taskbar.left);
+    let top_bound = i64::from(taskbar.top);
+    let bottom_bound = i64::from(taskbar.bottom);
+    let width = i64::from(desired_width_px);
+    let height = i64::from(desired_height_px);
+    let gap = i64::from(gap_px);
+    let right = i64::from(target.left) - gap;
+    let left = right - width;
+    if left - gap < left_bound || height > bottom_bound - top_bound {
+        return Err(AnchorFailure::NoAvailableGap);
+    }
+    let y = ((i64::from(target.top) + i64::from(target.bottom) - height) / 2)
+        .clamp(top_bound, bottom_bound - height);
+    let result = Rect {
+        left: left as i32,
+        top: y as i32,
+        right: right as i32,
+        bottom: (y + height) as i32,
+    };
+    // Horizontal clearance protects adjacent taskbar hit areas; target
+    // itself is half-open and may begin at the rightmost boundary.
+    let clearance = Rect {
+        left: (left - gap) as i32,
+        right: (right + gap) as i32,
+        ..result
+    };
+    if !taskbar.contains(result) || occupied.iter().any(|r| clearance.intersects(*r)) {
+        return Err(AnchorFailure::NoAvailableGap);
+    }
+    Ok(result)
+}
+
+/// Match only known class/automation identities or an exact English
+/// accessibility name on a verified shell button. The names are not a
+/// public Shell contract, so unsupported/localized providers can use the
+/// separately validated region fallback, never a loose substring match.
+fn caret_identity(class: &str, id: &str, name: &str, button: bool, shell_process: bool) -> bool {
+    if !button || !shell_process {
+        return false;
+    }
+    let known_class = ["ChevronIconView", "SystemTray.ChevronIconView"]
+        .iter()
+        .any(|value| class.eq_ignore_ascii_case(value));
+    let known_id = [
+        "ChevronIconView",
+        "SystemTrayOverflowButton",
+        "NotificationOverflowButton",
+    ]
+    .iter()
+    .any(|value| id.eq_ignore_ascii_case(value));
+    known_class || known_id || name.eq_ignore_ascii_case("Show hidden icons")
+}
+
+/// Conservative structural identities observed in Windows 11 UIA trees.
+/// Require a matching shell process and actual cached children before
+/// treating one as a container rather than an interactive custom control.
+fn region_identity(class: &str, id: &str) -> bool {
+    [
+        "SystemTrayFrame",
+        "SystemTray.SystemTrayFrame",
+        "TrayNotifyWnd",
+    ]
+    .iter()
+    .any(|x| class.eq_ignore_ascii_case(x) || id.eq_ignore_ascii_case(x))
+}
+
+fn structural_identity(class: &str, id: &str) -> bool {
+    region_identity(class, id)
+        || [
+            "TaskbarFrame",
+            "Taskbar.TaskbarFrame",
+            "Taskbar.TaskList",
+            "TaskList",
+        ]
+        .iter()
+        .any(|x| class.eq_ignore_ascii_case(x) || id.eq_ignore_ascii_case(x))
+}
+
+fn choose_target(
+    taskbar: Rect,
+    carets: &[Rect],
+    region: Option<Rect>,
+    occupied: &[Rect],
+) -> Result<Rect, AnchorFailure> {
+    let mut unique = Vec::new();
+    for &rect in carets {
+        if !taskbar.contains(rect) {
+            continue;
+        }
+        if !unique.contains(&rect) {
+            unique.push(rect);
+        }
+    }
+    match unique.as_slice() {
+        [only] => return Ok(*only),
+        [] => {}
+        _ => return Err(AnchorFailure::AmbiguousTarget),
+    }
+    // A native notification-region window corroborates actual UIA controls
+    // inside it; reject a whole-bar or empty placeholder container.
+    if let Some(region) = region.filter(|r| {
+        taskbar.contains(*r)
+            && r.width() < taskbar.width() / 2
+            && occupied.iter().any(|control| r.contains(*control))
+    }) {
+        return Ok(region);
+    }
+    Err(AnchorFailure::MissingTarget)
+}
+
+#[cfg(windows)]
+mod native {
+    use super::*;
+    use crate::design_tokens;
+    use std::{
+        mem::size_of,
+        ptr::null_mut,
+        time::{Duration, Instant},
+    };
+    use windows::{
+        Win32::{
+            Foundation::HWND as UiaHwnd,
+            System::Com::{
+                CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+                CoUninitialize,
+            },
+            UI::Accessibility::*,
+        },
+        core::Interface,
+    };
+    use windows_sys::{
+        Win32::{
+            Foundation::{HWND, RECT},
+            Graphics::Gdi::{
+                GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromWindow,
+            },
+            UI::{
+                HiDpi::GetDpiForWindow,
+                Shell::{
+                    ABM_GETSTATE, ABM_GETTASKBARPOS, ABS_AUTOHIDE, APPBARDATA, SHAppBarMessage,
+                },
+                WindowsAndMessaging::{
+                    FindWindowExW, FindWindowW, GetClassNameW, GetForegroundWindow, GetShellWindow,
+                    GetWindowRect, GetWindowThreadProcessId, IsWindowVisible, MONITORINFOF_PRIMARY,
+                },
+            },
+        },
+        w,
+    };
+
+    const MAX_CONTROLS: i32 = 512;
+    const MAX_QUERY_AGE: Duration = Duration::from_millis(1400);
+
+    struct ComApartment;
+    impl ComApartment {
+        fn enter() -> Result<Self, AnchorFailure> {
+            unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok() }
+                .map_err(|_| AnchorFailure::AccessibilityUnavailable)?;
+            Ok(Self)
+        }
+    }
+    impl Drop for ComApartment {
+        fn drop(&mut self) {
+            unsafe { CoUninitialize() };
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    struct Taskbar {
+        hwnd: HWND,
+        pid: u32,
+        rect: Rect,
+        monitor: Rect,
+        dpi: u32,
+    }
+
+    fn win_rect(r: RECT) -> Rect {
+        Rect {
+            left: r.left,
+            top: r.top,
+            right: r.right,
+            bottom: r.bottom,
+        }
+    }
+
+    fn window_rect(hwnd: HWND) -> Option<Rect> {
+        if hwnd.is_null() {
+            return None;
+        }
+        let mut r = RECT::default();
+        if unsafe { GetWindowRect(hwnd, &mut r) } == 0 {
+            return None;
+        }
+        let r = win_rect(r);
+        r.valid().then_some(r)
+    }
+
+    fn window_pid(hwnd: HWND) -> Option<u32> {
+        if hwnd.is_null() {
+            return None;
+        }
+        let mut pid = 0;
+        if unsafe { GetWindowThreadProcessId(hwnd, &mut pid) } == 0 || pid == 0 {
+            None
+        } else {
+            Some(pid)
+        }
+    }
+
+    fn fullscreen_activity(taskbar: HWND, shell: HWND, monitor: Rect) -> bool {
+        let foreground = unsafe { GetForegroundWindow() };
+        if foreground.is_null() || foreground == taskbar || foreground == shell {
+            return false;
+        }
+        // Desktop WorkerW can fill the monitor after Show Desktop. It is
+        // not a game/fullscreen app: require the same Shell process and
+        // exact known desktop class before exempting it.
+        if window_pid(foreground).is_some_and(|pid| Some(pid) == window_pid(shell)) {
+            let mut name = [0u16; 64];
+            let n = unsafe { GetClassNameW(foreground, name.as_mut_ptr(), name.len() as i32) };
+            if n > 0
+                && matches!(
+                    String::from_utf16_lossy(&name[..n as usize]).as_str(),
+                    "Progman" | "WorkerW"
+                )
+            {
+                return false;
+            }
+        }
+        window_rect(foreground).is_some_and(|r| r.contains(monitor))
+    }
+
+    /// Read-only taskbar geometry, corroborated by the genuine Shell window,
+    /// official appbar position and primary monitor bounds. Never register
+    /// an appbar or send a state/position change to Windows.
+    fn taskbar() -> Result<Taskbar, AnchorFailure> {
+        let mut appbar = APPBARDATA {
+            cbSize: size_of::<APPBARDATA>() as u32,
+            ..Default::default()
+        };
+        if unsafe { SHAppBarMessage(ABM_GETSTATE, &mut appbar) } & ABS_AUTOHIDE as usize != 0 {
+            return Err(AnchorFailure::AutoHide);
+        }
+        if unsafe { SHAppBarMessage(ABM_GETTASKBARPOS, &mut appbar) } == 0 {
+            return Err(AnchorFailure::TaskbarUnavailable);
+        }
+        let rect = win_rect(appbar.rc);
+        if !rect.valid() {
+            return Err(AnchorFailure::InvalidGeometry);
+        }
+        if rect.width() <= rect.height() {
+            return Err(AnchorFailure::UnsupportedOrientation);
+        }
+        let hwnd = unsafe { FindWindowW(w!("Shell_TrayWnd"), std::ptr::null()) };
+        let shell = unsafe { GetShellWindow() };
+        let pid = window_pid(hwnd).ok_or(AnchorFailure::TaskbarUnavailable)?;
+        if window_pid(shell) != Some(pid) || unsafe { IsWindowVisible(hwnd) } == 0 {
+            return Err(AnchorFailure::TaskbarUnavailable);
+        }
+        let actual = window_rect(hwnd).ok_or(AnchorFailure::InvalidGeometry)?;
+        let dpi = unsafe { GetDpiForWindow(hwnd) };
+        if !(48..=768).contains(&dpi) {
+            return Err(AnchorFailure::InvalidGeometry);
+        }
+        let mut monitor = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) };
+        if mon.is_null()
+            || unsafe { GetMonitorInfoW(mon, &mut monitor) } == 0
+            || monitor.dwFlags & MONITORINFOF_PRIMARY == 0
+        {
+            return Err(AnchorFailure::TaskbarUnavailable);
+        }
+        let monitor = win_rect(monitor.rcMonitor);
+        // A small per-monitor-aware frame difference is acceptable only
+        // within both the official and actual taskbar rectangle.
+        let rect = corroborated_bar(rect, actual, monitor, dpi_px(2, dpi))
+            .ok_or(AnchorFailure::InvalidGeometry)?;
+        // A real foreground window filling the monitor takes priority over
+        // the widget, including borderless games. Never force an overlay.
+        if fullscreen_activity(hwnd, shell, monitor) {
+            return Err(AnchorFailure::Fullscreen);
+        }
+        Ok(Taskbar {
+            hwnd,
+            pid,
+            rect,
+            monitor,
+            dpi,
+        })
+    }
+
+    fn region(bar: Taskbar) -> Option<Rect> {
+        // Legacy class is only corroboration; unknown builds must fail
+        // closed if UIA doesn't expose the actual overflow caret.
+        let hwnd =
+            unsafe { FindWindowExW(bar.hwnd, null_mut(), w!("TrayNotifyWnd"), std::ptr::null()) };
+        if window_pid(hwnd) != Some(bar.pid) || unsafe { IsWindowVisible(hwnd) } == 0 {
+            return None;
+        }
+        window_rect(hwnd).filter(|r| bar.rect.contains(*r))
+    }
+
+    fn uia<T>(result: windows::core::Result<T>) -> Result<T, AnchorFailure> {
+        result.map_err(|_| AnchorFailure::AccessibilityUnavailable)
+    }
+
+    fn controls(bar: Taskbar) -> Result<(Vec<Rect>, Vec<Rect>, Vec<Rect>), AnchorFailure> {
+        let _com = ComApartment::enter()?;
+        let start = Instant::now();
+        unsafe {
+            let automation: IUIAutomation = uia(CoCreateInstance(
+                &CUIAutomation8,
+                None,
+                CLSCTX_INPROC_SERVER,
+            ))?;
+            let limits: IUIAutomation2 = uia(automation.cast())?;
+            uia(limits.SetConnectionTimeout(300))?;
+            uia(limits.SetTransactionTimeout(750))?;
+            let root = uia(automation.ElementFromHandle(UiaHwnd(bar.hwnd)))?;
+            let condition = uia(automation.ControlViewCondition())?;
+            let cache = uia(automation.CreateCacheRequest())?;
+            uia(cache.SetAutomationElementMode(AutomationElementMode_None))?;
+            uia(cache.SetTreeScope(TreeScope(TreeScope_Element.0 | TreeScope_Children.0)))?;
+            for id in [
+                UIA_BoundingRectanglePropertyId,
+                UIA_ControlTypePropertyId,
+                UIA_IsOffscreenPropertyId,
+                UIA_IsKeyboardFocusablePropertyId,
+                UIA_AutomationIdPropertyId,
+                UIA_ClassNamePropertyId,
+                UIA_NamePropertyId,
+                UIA_ProcessIdPropertyId,
+            ] {
+                uia(cache.AddProperty(id))?;
+            }
+            let elements = uia(root.FindAllBuildCache(TreeScope_Descendants, &condition, &cache))?;
+            let count = uia(elements.Length())?;
+            if count <= 0 || count > MAX_CONTROLS {
+                return Err(AnchorFailure::IncompleteEvidence);
+            }
+            let mut carets = Vec::new();
+            let mut occupied = Vec::new();
+            let mut regions = Vec::new();
+            for i in 0..count {
+                if start.elapsed() > MAX_QUERY_AGE {
+                    return Err(AnchorFailure::AccessibilityUnavailable);
+                }
+                let element = uia(elements.GetElement(i))?;
+                if uia(element.CachedIsOffscreen())?.as_bool() {
+                    continue;
+                }
+                let r = uia(element.CachedBoundingRectangle())?;
+                let rect = Rect {
+                    left: r.left,
+                    top: r.top,
+                    right: r.right,
+                    bottom: r.bottom,
+                };
+                if !bar.rect.intersects(rect) {
+                    continue;
+                }
+                let role = uia(element.CachedControlType())?;
+                let class = uia(element.CachedClassName())?.to_string();
+                let id = uia(element.CachedAutomationId())?.to_string();
+                let name = uia(element.CachedName())?.to_string();
+                let pid = uia(element.CachedProcessId())?;
+                if caret_identity(
+                    &class,
+                    &id,
+                    &name,
+                    role == UIA_ButtonControlTypeId,
+                    pid == bar.pid as i32,
+                ) {
+                    carets.push(rect);
+                }
+                let focusable = uia(element.CachedIsKeyboardFocusable())?.as_bool();
+                let structural =
+                    if !focusable && pid == bar.pid as i32 && structural_identity(&class, &id) {
+                        // Cached children, not another remote provider query.
+                        // Corroborate the named container with a real visible
+                        // descendant, otherwise treat it as potentially occupied.
+                        element.GetCachedChildren().ok().is_some_and(|children| {
+                            children.Length().ok().is_some_and(|count| {
+                                (1..=MAX_CONTROLS).contains(&count)
+                                    && (0..count).any(|i| {
+                                        let Ok(child) = children.GetElement(i) else {
+                                            return false;
+                                        };
+                                        let Ok(hidden) = child.CachedIsOffscreen() else {
+                                            return false;
+                                        };
+                                        let Ok(r) = child.CachedBoundingRectangle() else {
+                                            return false;
+                                        };
+                                        !hidden.as_bool()
+                                            && rect.contains(Rect {
+                                                left: r.left,
+                                                top: r.top,
+                                                right: r.right,
+                                                bottom: r.bottom,
+                                            })
+                                    })
+                            })
+                        })
+                    } else {
+                        false
+                    };
+                if structural && region_identity(&class, &id) && bar.rect.contains(rect) {
+                    regions.push(rect);
+                }
+                // Control view includes structural containers. Their full
+                // area may be blank, so do not count non-leaf grouping
+                // containers. Count *all other* visible control rectangles,
+                // including text, custom controls, disabled buttons, etc.
+                if !structural
+                    && (focusable
+                        || ![
+                            UIA_PaneControlTypeId,
+                            UIA_GroupControlTypeId,
+                            UIA_ToolBarControlTypeId,
+                            UIA_ListControlTypeId,
+                            UIA_WindowControlTypeId,
+                            UIA_TreeControlTypeId,
+                            UIA_TabControlTypeId,
+                            UIA_MenuControlTypeId,
+                        ]
+                        .contains(&role))
+                {
+                    occupied.push(rect);
+                }
+            }
+            Ok((carets, occupied, regions))
+        }
+    }
+
+    /// Fast read-only Win32 check usable immediately before positioning our
+    /// own window. Full background probing still verifies auto-hide state
+    /// and accessibility occupancy. No cross-process provider or appbar
+    /// message is issued here.
+    pub fn anchor_still_safe(anchor: Anchor) -> bool {
+        let hwnd = unsafe { FindWindowW(w!("Shell_TrayWnd"), std::ptr::null()) };
+        let shell = unsafe { GetShellWindow() };
+        if hwnd.is_null()
+            || hwnd as usize != anchor.taskbar_hwnd
+            || window_pid(hwnd).is_none()
+            || window_pid(hwnd) != window_pid(shell)
+            || unsafe { IsWindowVisible(hwnd) } == 0
+            || unsafe { GetDpiForWindow(hwnd) } != anchor.dpi
+            || !window_rect(hwnd).is_some_and(|r| r.contains(anchor.rect))
+        {
+            return false;
+        }
+        let mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) };
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if mon.is_null()
+            || unsafe { GetMonitorInfoW(mon, &mut info) } == 0
+            || info.dwFlags & MONITORINFOF_PRIMARY == 0
+            || !win_rect(info.rcMonitor).contains(anchor.rect)
+        {
+            return false;
+        }
+        !fullscreen_activity(hwnd, shell, win_rect(info.rcMonitor))
+    }
+
+    fn dpi_px(dip: i32, dpi: u32) -> i32 {
+        ((i64::from(dip) * i64::from(dpi) + 48) / 96).clamp(0, i64::from(i32::MAX)) as i32
+    }
+
+    /// UI Automation providers can block. Call on a dedicated background
+    /// worker, never on a dashboard/UI/polling/rollback thread. No focus,
+    /// invoke, click, event registration or foreign window mutation.
+    pub fn find_anchor(
+        desired_width_dip: i32,
+        desired_height_dip: i32,
+    ) -> Result<Anchor, AnchorFailure> {
+        if !(1..=512).contains(&desired_width_dip) || !(1..=512).contains(&desired_height_dip) {
+            return Err(AnchorFailure::InvalidGeometry);
+        }
+        let start = Instant::now();
+        let bar = taskbar()?;
+        let (carets, occupied, mut regions) = controls(bar)?;
+        if let Some(legacy) = region(bar) {
+            regions.push(legacy);
+        }
+        // Prefer the outer corroborated region if nested, rather than risk
+        // sitting inside a larger notification area. Disjoint plausible
+        // regions are ambiguous; a verified caret still takes precedence.
+        regions.retain(|r| {
+            bar.rect.contains(*r)
+                && r.width() < bar.rect.width() / 2
+                && occupied.iter().any(|c| r.contains(*c))
+        });
+        let fallback = regions
+            .iter()
+            .copied()
+            .find(|r| regions.iter().all(|other| r.contains(*other)));
+        if carets.is_empty() && !regions.is_empty() && fallback.is_none() {
+            return Err(AnchorFailure::AmbiguousTarget);
+        }
+        let target = choose_target(bar.rect, &carets, fallback, &occupied)?;
+        let rect = layout_anchor(
+            bar.rect,
+            bar.monitor,
+            target,
+            &occupied,
+            dpi_px(desired_width_dip, bar.dpi),
+            dpi_px(desired_height_dip, bar.dpi),
+            dpi_px(design_tokens::MICRO, bar.dpi),
+        )?;
+        // Invalidate results if Explorer, monitor, DPI, appbar or foreground
+        // changed while the cached accessibility query was in flight.
+        if taskbar()? != bar || start.elapsed() > MAX_QUERY_AGE {
+            return Err(AnchorFailure::InvalidGeometry);
+        }
+        Ok(Anchor {
+            rect,
+            dpi: bar.dpi,
+            taskbar_hwnd: bar.hwnd as usize,
+        })
+    }
+}
+
+#[cfg(windows)]
+pub use native::{anchor_still_safe, find_anchor};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn r(l: i32, t: i32, x: i32, b: i32) -> Rect {
+        Rect {
+            left: l,
+            top: t,
+            right: x,
+            bottom: b,
+        }
+    }
+    const MON: Rect = Rect {
+        left: 0,
+        top: 0,
+        right: 1920,
+        bottom: 1080,
+    };
+    const BAR: Rect = Rect {
+        left: 0,
+        top: 1032,
+        right: 1920,
+        bottom: 1080,
+    };
+
+    #[test]
+    fn independent_bar_bounds_may_disagree_only_within_small_tolerance() {
+        assert_eq!(
+            corroborated_bar(BAR, r(-1, 1033, 1921, 1081), MON, 2),
+            Some(r(0, 1033, 1920, 1080))
+        );
+        assert_eq!(corroborated_bar(BAR, r(0, 1000, 1920, 1080), MON, 2), None);
+        assert_eq!(corroborated_bar(BAR, r(0, 1078, 1920, 1126), MON, 2), None);
+        assert_eq!(
+            corroborated_bar(r(0, 1000, 1920, 1048), r(0, 1000, 1920, 1048), MON, 2),
+            None
+        );
+        assert!(structural_identity("Taskbar.TaskbarFrame", ""));
+        assert!(region_identity("", "SystemTrayFrame"));
+        assert!(!structural_identity("Custom", "OverflowButton"));
+    }
+
+    #[test]
+    fn left_of_actual_caret_not_screen_edge() {
+        let caret = r(1590, 1038, 1630, 1074);
+        let occupied = [r(800, 1034, 1480, 1078), caret, r(1640, 1034, 1900, 1078)];
+        assert_eq!(
+            layout_anchor(BAR, MON, caret, &occupied, 88, 32, 4),
+            Ok(r(1498, 1040, 1586, 1072))
+        );
+        let moved = r(1710, 1038, 1750, 1074);
+        let occupied = [r(800, 1034, 1480, 1078), moved];
+        assert_eq!(
+            layout_anchor(BAR, MON, moved, &occupied, 88, 32, 4),
+            Ok(r(1618, 1040, 1706, 1072))
+        );
+    }
+
+    #[test]
+    fn refuses_overlaps_and_incomplete_evidence() {
+        let caret = r(1590, 1038, 1630, 1074);
+        for blocked in [
+            r(1490, 1036, 1510, 1076),
+            r(1494, 1036, 1497, 1076),
+            r(1587, 1036, 1590, 1076),
+        ] {
+            assert_eq!(
+                layout_anchor(
+                    BAR,
+                    MON,
+                    caret,
+                    &[r(800, 1034, 1400, 1078), blocked, caret],
+                    88,
+                    32,
+                    4
+                ),
+                Err(AnchorFailure::NoAvailableGap)
+            );
+        }
+        assert_eq!(
+            layout_anchor(BAR, MON, caret, &[caret], 88, 32, 4),
+            Err(AnchorFailure::IncompleteEvidence)
+        );
+    }
+
+    #[test]
+    fn negative_desktop_coordinates_top_taskbar_and_resize_are_preserved() {
+        let mon = r(-2560, -1440, 0, 0);
+        let bar = r(-2560, -1440, 0, -1380);
+        let caret = r(-400, -1433, -360, -1387);
+        let occupied = [r(-2500, -1440, -650, -1380), caret];
+        assert_eq!(
+            layout_anchor(bar, mon, caret, &occupied, 132, 48, 6),
+            Ok(r(-538, -1434, -406, -1386))
+        );
+        let narrow = r(-480, -1440, 0, -1380);
+        assert_eq!(
+            layout_anchor(narrow, mon, caret, &occupied, 132, 48, 6),
+            Err(AnchorFailure::IncompleteEvidence)
+        );
+    }
+
+    #[test]
+    fn bad_dimensions_clipping_vertical_and_extreme_inputs_fail_closed() {
+        let caret = r(1590, 1038, 1630, 1074);
+        let busy = [r(800, 1034, 1400, 1078), caret];
+        assert_eq!(
+            layout_anchor(BAR, MON, caret, &busy, 88, 64, 4),
+            Err(AnchorFailure::NoAvailableGap)
+        );
+        assert_eq!(
+            layout_anchor(BAR, MON, r(1900, 1038, 1930, 1074), &busy, 88, 32, 4),
+            Err(AnchorFailure::InvalidGeometry)
+        );
+        let bar = r(0, 0, 48, 1080);
+        assert_eq!(
+            layout_anchor(bar, MON, r(6, 400, 42, 440), &[], 88, 32, 4),
+            Err(AnchorFailure::UnsupportedOrientation)
+        );
+        assert_eq!(
+            layout_anchor(BAR, MON, caret, &busy, i32::MAX, 32, i32::MAX),
+            Err(AnchorFailure::NoAvailableGap)
+        );
+        assert_eq!(
+            layout_anchor(BAR, MON, caret, &busy, -88, 32, 4),
+            Err(AnchorFailure::InvalidGeometry)
+        );
+    }
+
+    #[test]
+    fn identity_is_narrow_and_does_not_need_english_when_class_is_known() {
+        assert!(caret_identity(
+            "SystemTray.ChevronIconView",
+            "SystemTrayIcon",
+            "非表示のインジケーター",
+            true,
+            true
+        ));
+        assert!(caret_identity(
+            "Button",
+            "SystemTrayIcon",
+            "Show hidden icons",
+            true,
+            true
+        ));
+        assert!(!caret_identity(
+            "Button",
+            "OverflowButton",
+            "Overflow",
+            true,
+            true
+        ));
+        assert!(!caret_identity(
+            "Button",
+            "SystemTrayIcon",
+            "Show hidden icons fake",
+            true,
+            true
+        ));
+        assert!(!caret_identity("ChevronIconView", "", "", true, false));
+        assert!(!caret_identity("ChevronIconView", "", "", false, true));
+    }
+
+    #[test]
+    fn fallback_region_requires_positive_evidence_and_ambiguity_refuses() {
+        let region = r(1600, 1032, 1920, 1080);
+        let item = r(1700, 1036, 1760, 1076);
+        let caret = r(1603, 1036, 1640, 1076);
+        assert_eq!(choose_target(BAR, &[], Some(region), &[item]), Ok(region));
+        assert_eq!(
+            choose_target(BAR, &[], Some(region), &[]),
+            Err(AnchorFailure::MissingTarget)
+        );
+        assert_eq!(
+            choose_target(BAR, &[], Some(BAR), &[item]),
+            Err(AnchorFailure::MissingTarget)
+        );
+        assert_eq!(
+            choose_target(BAR, &[caret, caret], Some(region), &[item]),
+            Ok(caret)
+        );
+        assert_eq!(
+            choose_target(BAR, &[caret, item], Some(region), &[item]),
+            Err(AnchorFailure::AmbiguousTarget)
+        );
+    }
+}

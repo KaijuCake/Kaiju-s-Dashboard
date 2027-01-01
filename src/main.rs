@@ -18,6 +18,10 @@ mod display_map;
 mod icon;
 #[cfg(windows)]
 mod layout;
+#[cfg(any(windows, test))]
+mod logitech_protocol;
+#[cfg(windows)]
+mod logitech_windows;
 #[cfg(windows)]
 mod model;
 #[cfg(windows)]
@@ -34,6 +38,10 @@ mod presets;
 mod profiles;
 #[cfg(windows)]
 mod slider_design;
+#[cfg(windows)]
+mod taskbar_anchor;
+#[cfg(windows)]
+mod taskbar_widget;
 #[cfg(windows)]
 mod theme;
 #[cfg(windows)]

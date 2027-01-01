@@ -1,5 +1,7 @@
 # Kaiju's Dashboard — design direction
 
+Historical v0.1.2 design review; the canonical current design tokens and refinements live in [UI_DESIGN_SYSTEM.md](UI_DESIGN_SYSTEM.md).
+
 Design pass based on [apple-design-skill](https://github.com/dickwu/apple-design-skill), reference revision `1a49b2289d23e34be196334786c8d176827586a5`. This is an original Windows desktop utility, not an Apple application; we apply cross-platform principles and translate system behavior to native Win32. No Apple artwork, fonts, chrome, or web imitation is incorporated.
 
 ## Review of the preceding build

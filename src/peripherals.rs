@@ -42,6 +42,7 @@ impl Transport {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum BatterySource {
     WindowsDeviceProperty,
+    LogitechHidpp,
     BatteryHubSnapshot,
     BatteryHubLastKnown,
     Unknown,
@@ -56,6 +57,7 @@ impl BatterySource {
     pub const fn label(self) -> &'static str {
         match self {
             Self::WindowsDeviceProperty => "Windows device property",
+            Self::LogitechHidpp => "Logitech HID++",
             Self::BatteryHubSnapshot => "BatteryHub snapshot",
             Self::BatteryHubLastKnown => "BatteryHub last known",
             Self::Unknown => "Unknown source",
@@ -128,18 +130,22 @@ pub enum ScanState {
 pub struct PeripheralSnapshot {
     pub devices: Vec<PeripheralDevice>,
     pub state: ScanState,
+    /// Nonfatal provider issue, separate from the valid inventory state.
+    pub provider_note: Option<String>,
 }
 impl PeripheralSnapshot {
     pub fn ready(devices: Vec<PeripheralDevice>) -> Self {
         Self {
             devices: normalize_devices(devices),
             state: ScanState::Ready,
+            provider_note: None,
         }
     }
     pub fn unsupported() -> Self {
         Self {
             devices: Vec::new(),
             state: ScanState::Unsupported,
+            provider_note: None,
         }
     }
     pub fn failed(previous: Option<&Self>, error: impl Into<String>) -> Self {
@@ -156,13 +162,20 @@ impl PeripheralSnapshot {
             Self {
                 devices: previous.devices.clone(),
                 state: ScanState::Stale(error),
+                provider_note: None,
             }
         } else {
             Self {
                 devices: Vec::new(),
                 state: ScanState::Error(error),
+                provider_note: None,
             }
         }
+    }
+    pub fn with_provider_note(mut self, note: impl Into<String>) -> Self {
+        let clean = bounded_utf16(&clean_text(&note.into()), 512);
+        self.provider_note = (!clean.is_empty()).then_some(clean);
+        self
     }
     pub fn lowest_connected(&self) -> Option<&PeripheralDevice> {
         if self.state != ScanState::Ready {
@@ -283,7 +296,10 @@ fn normalize_devices(devices: Vec<PeripheralDevice>) -> Vec<PeripheralDevice> {
             if !d.is_connected() {
                 d.charging = None;
             }
-            if d.battery.is_none() && !d.source.is_batteryhub() {
+            if d.battery.is_none()
+                && !d.source.is_batteryhub()
+                && d.source != BatterySource::LogitechHidpp
+            {
                 d.source = BatterySource::Unknown;
             }
             Some(d)
@@ -344,12 +360,20 @@ fn normalize_devices(devices: Vec<PeripheralDevice>) -> Vec<PeripheralDevice> {
             });
             let mut d = group.first()?.clone();
             // Separate interfaces may expose levels for separate parts of one
-            // physical device. The lowest actually reported connected reading is
-            // conservative; never average or fabricate a battery percentage.
+            // physical device. Prefer a fresh native Logitech query over the
+            // Windows metadata byte only for the same verified identity; then
+            // use the lowest actual value. Never average or fabricate readings.
             if let Some(reading) = group
                 .iter()
                 .filter(|r| r.battery.is_some())
-                .min_by_key(|r| (r.battery, r.source, &r.id))
+                .min_by_key(|r| {
+                    (
+                        r.source != BatterySource::LogitechHidpp,
+                        r.battery,
+                        r.source,
+                        &r.id,
+                    )
+                })
             {
                 d.battery = reading.battery;
                 d.source = reading.source;
@@ -357,7 +381,13 @@ fn normalize_devices(devices: Vec<PeripheralDevice>) -> Vec<PeripheralDevice> {
                 d.battery = None;
             }
             // Conflicting charge signals across interfaces are ambiguous.
-            let mut charging = group.iter().filter_map(|r| r.charging);
+            let native_charge = group
+                .iter()
+                .any(|r| r.source == BatterySource::LogitechHidpp && r.charging.is_some());
+            let mut charging = group
+                .iter()
+                .filter(|r| !native_charge || r.source == BatterySource::LogitechHidpp)
+                .filter_map(|r| r.charging);
             d.charging = charging
                 .next()
                 .filter(|first| charging.all(|other| *first == other));

@@ -272,6 +272,7 @@ fn direct_or_disconnected_companion_readings_cannot_enter_numeric_summary() {
     let raw = PeripheralSnapshot {
         devices: vec![stale.clone()],
         state: ScanState::Ready,
+        provider_note: None,
     };
     assert!(raw.lowest_connected().is_none());
     assert!(!raw.summary().contains("1%"));
@@ -292,4 +293,31 @@ fn direct_or_disconnected_companion_readings_cannot_enter_numeric_summary() {
     );
     assert!(snapshot.devices[0].battery.is_none());
     assert!(snapshot.lowest_connected().is_none());
+}
+
+#[test]
+fn logitech_exact_container_prefers_live_query_not_friendly_name() {
+    let mut windows = device("win", Some("same"), "Mouse", true, Some(3));
+    windows.charging = Some(false);
+    let mut native = device("native", Some("same"), "Mouse", true, Some(76));
+    native.source = BatterySource::LogitechHidpp;
+    native.charging = Some(true);
+    let same_name = device("win2", Some("different"), "Mouse", true, Some(80));
+    let snapshot = PeripheralSnapshot::ready(vec![windows, native.clone(), same_name]);
+    assert_eq!(snapshot.devices.len(), 2);
+    assert_eq!(snapshot.lowest_connected().unwrap().battery, Some(76));
+    assert_eq!(snapshot.lowest_connected().unwrap().charging, Some(true));
+    assert_eq!(
+        snapshot.lowest_connected().unwrap().source,
+        BatterySource::LogitechHidpp
+    );
+    native.battery = None;
+    let snapshot = PeripheralSnapshot::ready(vec![native])
+        .with_provider_note("Could not read\u{0000}vendor service");
+    assert!(snapshot.lowest_connected().is_none());
+    assert_eq!(snapshot.devices[0].source, BatterySource::LogitechHidpp);
+    assert_eq!(
+        snapshot.provider_note.as_deref(),
+        Some("Could not read vendor service")
+    );
 }

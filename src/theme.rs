@@ -73,28 +73,28 @@ pub struct Palette {
 }
 
 impl Palette {
-    /// Quiet, cool paper surfaces and a calibrated deep teal action color;
+    /// Neutral porcelain surfaces and a calibrated ocean-teal action color;
     /// the monitor map carries the visual identity, not the entire shell.
     pub const fn light() -> Self {
         Self {
             appearance: Appearance::Light,
-            background: hex(0xEEF3F5),
+            background: hex(0xF2F3F5),
             surface: hex(0xFFFFFF),
-            raised: hex(0xF7FAFB),
-            control: hex(0xF5F8F9),
-            hover: hex(0xE5EFF0),
-            pressed: hex(0xD5E7E7),
-            text: hex(0x172B35),
-            secondary: hex(0x465D69),
-            disabled_text: hex(0x566B75),
-            border: hex(0x687E86),
-            separator: hex(0xD4E0E3),
-            accent: hex(0x006B68),
-            accent_hover: hex(0x005B59),
-            accent_pressed: hex(0x004C4B),
+            raised: hex(0xFFFFFF),
+            control: hex(0xEBEDF0),
+            hover: hex(0xE1E5E8),
+            pressed: hex(0xD5DBE0),
+            text: hex(0x20262F),
+            secondary: hex(0x535D69),
+            disabled_text: hex(0x59636E),
+            border: hex(0x63717C),
+            separator: hex(0xDDE0E4),
+            accent: hex(0x006D77),
+            accent_hover: hex(0x005E68),
+            accent_pressed: hex(0x004E57),
             on_accent: hex(0xFFFFFF),
-            accent_text: hex(0x005F5D),
-            focus: hex(0x006A8E),
+            accent_text: hex(0x005C65),
+            focus: hex(0x005F87),
             danger: hex(0xA6323C),
             warning: hex(0x895300),
             success: hex(0x17674D),
@@ -111,28 +111,28 @@ impl Palette {
         }
     }
 
-    /// The familiar Kaiju desk palette, softer and less neon. A dark label
+    /// Graphite surfaces with the Kaiju desk’s cool accent. A dark label
     /// on the bright accent is intentional (white on this fill fails WCAG).
     pub const fn dark() -> Self {
         Self {
             appearance: Appearance::Dark,
-            background: hex(0x101923),
-            surface: hex(0x1B2833),
-            raised: hex(0x22333F),
-            control: hex(0x263944),
-            hover: hex(0x304953),
-            pressed: hex(0x3A5963),
-            text: hex(0xF0F5F7),
-            secondary: hex(0xA6B9C3),
-            disabled_text: hex(0xACC0CA),
-            border: hex(0x91A8B4),
-            separator: hex(0x394C57),
-            accent: hex(0x63DDD2),
-            accent_hover: hex(0x83E5DB),
-            accent_pressed: hex(0x42C6BD),
+            background: hex(0x17191D),
+            surface: hex(0x23262B),
+            raised: hex(0x30343B),
+            control: hex(0x2C3138),
+            hover: hex(0x37404A),
+            pressed: hex(0x44515C),
+            text: hex(0xF1F3F6),
+            secondary: hex(0xB8C2CD),
+            disabled_text: hex(0xBFC8D1),
+            border: hex(0x9AABBA),
+            separator: hex(0x3B414A),
+            accent: hex(0x73D8DF),
+            accent_hover: hex(0x8EE3E8),
+            accent_pressed: hex(0x53C3CD),
             on_accent: hex(0x10242C),
-            accent_text: hex(0x76E4DC),
-            focus: hex(0x81E4F0),
+            accent_text: hex(0x86E1E7),
+            focus: hex(0x92E6F0),
             danger: hex(0xFFADA7),
             warning: hex(0xF1BE77),
             success: hex(0x8DE3B5),
