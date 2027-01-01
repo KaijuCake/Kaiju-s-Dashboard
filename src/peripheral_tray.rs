@@ -76,7 +76,13 @@ impl Preference {
 
     pub(crate) fn set(&mut self, enabled: bool) -> Result<(), String> {
         if enabled == self.enabled {
-            return Ok(());
+            // Even an idempotent write must not claim success using stale
+            // cached preference state. Do not rewrite unchanged settings.
+            return if read_bytes(&self.path)? == self.loaded {
+                Ok(())
+            } else {
+                Err("Battery tray preference changed on disk. Restart the dashboard before saving. Nothing was overwritten.".into())
+            };
         }
         let parent = self
             .path
@@ -204,6 +210,22 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"unknown version");
         fs::write(&path, [0u8; 65]).unwrap();
         assert!(Preference::load(path).is_err());
+    }
+
+    #[test]
+    fn unchanged_preference_does_not_write_or_acknowledge_stale_state() {
+        let temp = Temp::new();
+        let path = temp.pref();
+        let mut cached = Preference::load(path.clone()).unwrap();
+        let mut writer = Preference::load(path.clone()).unwrap();
+        cached.set(false).unwrap();
+        assert!(!path.exists());
+        writer.set(true).unwrap();
+        assert!(cached.set(false).is_err());
+        assert!(!cached.enabled());
+        assert_eq!(fs::read(&path).unwrap(), PREF_ON);
+        writer.set(true).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), PREF_ON);
     }
 
     #[test]

@@ -83,6 +83,21 @@ impl ScrollMetrics {
         self.clamp(self.clamp(offset).saturating_add(delta))
     }
 
+    /// Preserve a focus target through layout only if it was already revealed.
+    /// These bounds are relative to the old viewport, not the scroll canvas.
+    /// A partially clipped ordinary control may be intentional manual scroll;
+    /// do not force it back into view on a background refresh or resize.
+    pub fn focus_is_revealed(self, top: i32, bottom: i32) -> bool {
+        if self.viewport_px <= 0 || bottom <= top {
+            return false;
+        }
+        if i64::from(bottom) - i64::from(top) > i64::from(self.viewport_px) {
+            top < self.viewport_px && bottom > 0
+        } else {
+            top >= 0 && bottom <= self.viewport_px
+        }
+    }
+
     /// Child bounds in the *unscrolled content's* pixel coordinates, not
     /// viewport coordinates. Keep focus visible with the minimum motion. A
     /// control taller than the viewport cannot fit; if any of it is already

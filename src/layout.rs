@@ -4,7 +4,7 @@ use crate::model::{DisplayPosition, DisplayTile};
 
 #[path = "layout_geometry.rs"]
 mod geometry;
-pub use geometry::snap_move;
+pub use geometry::{snap_move, snap_move_to_edge};
 
 #[path = "layout_modes.rs"]
 mod modes;
@@ -27,6 +27,9 @@ pub struct Layout {
     original: Snapshot,
     trial: Snapshot,
     mode: Option<modes::ModeChange>,
+    // If Windows reported failure and recapture was inconclusive, a guarded
+    // trial survives only to permit rollback. It may never be persisted.
+    apply_error: Option<String>,
 }
 
 impl Layout {
@@ -67,45 +70,56 @@ impl Layout {
     }
 
     fn apply(original: Snapshot, trial: Snapshot, action: &str) -> Result<Self, String> {
-        trial.set(SDC_APPLY, action)?;
-        // Drivers may reorder mode tables, and another program or hotplug
-        // may also change the topology during the native call. Confirm the
-        // observed arrangement before adopting it as our rollback target.
+        // A failed native status does not prove that no screen was moved.
+        // Recapture even on error: a partial driver apply must still have an
+        // original snapshot and a guarded rollback path.
+        let applied = trial.set(SDC_APPLY, action);
         if let Ok(observed) = Snapshot::capture() {
-            match observed.matches(&trial) {
-                Ok(true) => {
+            match classify_arrangement_apply(applied.is_ok(), &original, &trial, &observed) {
+                ArrangementAfterApply::Adopt => {
                     return Ok(Self {
                         original,
                         trial: observed,
                         mode: None,
+                        apply_error: None,
                     });
                 }
-                Ok(false) => {
-                    match observed.matches(&original) {
-                        Ok(true) => return Err(
-                            "Windows did not change the display arrangement. Nothing was saved."
-                                .into(),
-                        ),
-                        Ok(false) => {
-                            // If Windows applied only some of our exact positions,
-                            // undo them immediately. If another program changed an
-                            // unrelated arrangement or display, do not overwrite it.
-                            if observed
-                                .positions_at_known_locations(&original, &trial)
-                                .unwrap_or(false)
-                            {
-                                let restored = Self::restore_positions(observed, &original);
-                                return Err(match restored {
-                                Ok(()) => "Windows applied only part of the arrangement. The previous arrangement was restored.".into(),
-                                Err(error) => format!("Windows applied only part of the arrangement. Nothing was saved. {error}"),
-                            });
-                            }
-                            return Err("Windows reported a different arrangement after preview. Nothing was saved by the dashboard. Review Windows Display settings before arranging the displays again.".into());
-                        }
-                        Err(_) => {}
-                    }
+                ArrangementAfterApply::Unchanged => {
+                    return Err(applied.err().unwrap_or_else(|| {
+                        "Windows did not change the display arrangement. Nothing was saved.".into()
+                    }));
                 }
-                Err(_) => {}
+                ArrangementAfterApply::Restore => {
+                    let message = applied.err().unwrap_or_else(|| {
+                        "Windows applied only part of the display arrangement.".into()
+                    });
+                    return match Self::restore_positions(observed, &original) {
+                        Ok(()) => Err(format!("{message} The previous arrangement was restored.")),
+                        Err(error) => {
+                            // This partial arrangement was attributable to our
+                            // attempt. Keep a guarded rollback-only transaction
+                            // if the immediate repair failed. A fresh capture
+                            // will still reject unrelated/hotplug changes.
+                            Ok(Self {
+                                original,
+                                trial,
+                                mode: None,
+                                apply_error: Some(format!(
+                                    "{message} Immediate rollback failed. {error}"
+                                )),
+                            })
+                        }
+                    };
+                }
+                ArrangementAfterApply::Unrelated => {
+                    let message = applied.err().unwrap_or_else(|| {
+                        "Windows reported a different arrangement after preview.".into()
+                    });
+                    return Err(format!(
+                        "{message} Nothing was saved by the dashboard. Review Windows Display settings before arranging the displays again."
+                    ));
+                }
+                ArrangementAfterApply::Unverified => {}
             }
         }
         // If a transient query failure prevented verification, retain the
@@ -115,10 +129,19 @@ impl Layout {
             original,
             trial,
             mode: None,
+            apply_error: applied.err(),
         })
     }
 
     pub fn preview_map(&self) -> Result<Vec<DisplayTile>, String> {
+        if let Some(error) = &self.apply_error {
+            // The existing DisplayMap error path leaves map_fresh false,
+            // disables Keep, and displays our message with the countdown.
+            // Revert remains available; the worker retains its timeout.
+            return Err(format!(
+                "{error} This preview cannot be kept. Rollback is pending."
+            ));
+        }
         let current = Snapshot::capture()?;
         if !self.matches_trial(&current)? {
             return Err("Windows changed the arrangement during preview. The dashboard cannot safely save or restore an unrelated layout.".into());
@@ -174,7 +197,15 @@ impl Layout {
         Ok(())
     }
 
+    fn check_persistable(&self) -> Result<(), String> {
+        match &self.apply_error {
+            None => Ok(()),
+            Some(error) => Err(format!("{error} This unverified preview cannot be saved.")),
+        }
+    }
+
     pub fn save_trial(&self) -> Result<(), String> {
+        self.check_persistable()?;
         let current = Snapshot::capture()?;
         if !self.matches_trial(&current)? {
             return Err("The display arrangement changed during the trial. Open Windows Display settings to review it.".into());
@@ -183,6 +214,36 @@ impl Layout {
             SDC_APPLY | SDC_SAVE_TO_DATABASE,
             "save the display arrangement",
         )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ArrangementAfterApply {
+    Adopt,
+    Unchanged,
+    Restore,
+    Unrelated,
+    Unverified,
+}
+
+fn classify_arrangement_apply(
+    applied: bool,
+    original: &Snapshot,
+    trial: &Snapshot,
+    observed: &Snapshot,
+) -> ArrangementAfterApply {
+    // Never adopt a trial when SetDisplayConfig reported failure, even if
+    // the positions happen to be what we requested. If the observed change
+    // is attributable to this attempt, restore it instead.
+    match (observed.matches(original), observed.matches(trial)) {
+        (Ok(true), _) => ArrangementAfterApply::Unchanged,
+        (Ok(false), Ok(true)) if applied => ArrangementAfterApply::Adopt,
+        (Ok(false), Ok(_)) => match observed.positions_at_known_locations(original, trial) {
+            Ok(true) => ArrangementAfterApply::Restore,
+            Ok(false) => ArrangementAfterApply::Unrelated,
+            Err(_) => ArrangementAfterApply::Unverified,
+        },
+        _ => ArrangementAfterApply::Unverified,
     }
 }
 
@@ -233,9 +294,23 @@ fn arrange_impl(
     if positions == geometry::current_positions(&tiles) {
         return Err("Displays are already in that arrangement.".into());
     }
+    preview_positions(
+        original,
+        positions,
+        "validate the display arrangement",
+        "preview the display arrangement",
+    )
+}
+
+fn preview_positions(
+    original: Snapshot,
+    positions: Vec<DisplayPosition>,
+    validate_action: &str,
+    preview_action: &str,
+) -> Result<Layout, String> {
     let mut trial = original.clone();
-    // Only positions change. Existing source dimensions and target signals are
-    // preserved on every route.
+    // Positions are already normalized and validated in captured path order.
+    // Preserve source dimensions and signal timing on every route.
     for (path, position) in original.paths.iter().zip(positions) {
         let (index, mut mode) = original.source(path)?;
         mode.position = POINTL {
@@ -244,12 +319,7 @@ fn arrange_impl(
         };
         trial.modes[index].Anonymous.sourceMode = mode;
     }
-    Layout::validate_and_apply(
-        original,
-        trial,
-        "validate the display arrangement",
-        "preview the display arrangement",
-    )
+    Layout::validate_and_apply(original, trial, validate_action, preview_action)
 }
 
 pub fn swap(first: &str, second: &str) -> Result<Layout, String> {
@@ -264,42 +334,13 @@ pub fn swap_expected(
     first: &str,
     second: &str,
 ) -> Result<Layout, String> {
-    if first.eq_ignore_ascii_case(second) {
-        return Err("Choose two different displays.".into());
-    }
-
     let original = Snapshot::capture()?;
-    geometry::check_expected(&original.tiles()?, expected)?;
-    let mut trial = original.clone();
-    let mut modes = Vec::with_capacity(original.paths.len());
-    let mut selected = [None, None];
-    for (path_index, path) in original.paths.iter().enumerate() {
-        let name = source_name(path)?;
-        let source = original.source(path)?;
-        if modes.iter().any(|&(index, _)| index == source.0) {
-            return Err("Duplicated displays cannot be swapped. Extend the displays in Windows Display settings first.".into());
-        }
-        for (name_to_find, slot) in [first, second].into_iter().zip(&mut selected) {
-            if name.eq_ignore_ascii_case(name_to_find) && slot.replace(path_index).is_some() {
-                return Err("Windows reported more than one match for a selected display.".into());
-            }
-        }
-        modes.push(source);
-    }
-
-    let [Some(first), Some(second)] = selected else {
-        return Err(
-            "A selected display is no longer active. Refresh the display list and try again."
-                .into(),
-        );
-    };
-    exchange_positions(&mut modes, first, second)?;
-    for (index, source_mode) in modes {
-        trial.modes[index].Anonymous.sourceMode = source_mode;
-    }
-    Layout::validate_and_apply(
+    let tiles = original.tiles()?;
+    geometry::check_expected(&tiles, expected)?;
+    let positions = geometry::swap_positions(&tiles, first, second)?;
+    preview_positions(
         original,
-        trial,
+        positions,
         "validate the swapped positions",
         "swap the display positions",
     )
@@ -314,6 +355,28 @@ struct Snapshot {
     targets: Vec<Option<String>>,
 }
 
+// Bound memory and the number of native identity queries at the driver
+// boundary. These are conservative application limits, not Windows limits.
+const MAX_ACTIVE_PATHS: usize = 64;
+const MAX_MODE_ENTRIES: usize = 512;
+
+fn checked_snapshot_counts(
+    paths: usize,
+    modes: usize,
+    capacities: (usize, usize),
+) -> Result<(), String> {
+    if paths == 0 || modes == 0 {
+        return Err("Windows reported no active display arrangement.".into());
+    }
+    if paths > MAX_ACTIVE_PATHS || modes > MAX_MODE_ENTRIES {
+        return Err("The active display arrangement exceeds the dashboard's supported inventory size. Use Windows Display settings.".into());
+    }
+    if paths > capacities.0 || modes > capacities.1 {
+        return Err("Windows reported inconsistent active display buffer sizes. Refresh displays and try again.".into());
+    }
+    Ok(())
+}
+
 impl Snapshot {
     fn capture() -> Result<Self, String> {
         // A hotplug can change the required buffer sizes between calls.
@@ -324,9 +387,11 @@ impl Snapshot {
                 GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
             };
             check_status(status as i32, "count the active displays")?;
-            if path_count == 0 || mode_count == 0 {
-                return Err("Windows reported no active display arrangement.".into());
-            }
+            checked_snapshot_counts(
+                path_count as usize,
+                mode_count as usize,
+                (MAX_ACTIVE_PATHS, MAX_MODE_ENTRIES),
+            )?;
 
             let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
             let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
@@ -344,6 +409,11 @@ impl Snapshot {
                 continue;
             }
             check_status(status as i32, "read the active displays")?;
+            checked_snapshot_counts(
+                path_count as usize,
+                mode_count as usize,
+                (paths.len(), modes.len()),
+            )?;
             paths.truncate(path_count as usize);
             modes.truncate(mode_count as usize);
             let targets = paths.iter().map(target_identity).collect();
@@ -377,6 +447,8 @@ impl Snapshot {
     fn tiles(&self) -> Result<Vec<DisplayTile>, String> {
         let mut tiles: Vec<DisplayTile> = Vec::with_capacity(self.paths.len());
         let mut sources = Vec::with_capacity(self.paths.len());
+        let mut targets = Vec::with_capacity(self.paths.len());
+        let mut identities = Vec::with_capacity(self.paths.len());
         for (path_index, path) in self.paths.iter().enumerate() {
             let name = source_name(path)?;
             let (index, mode) = self.source(path)?;
@@ -401,8 +473,14 @@ impl Snapshot {
             if path.targetInfo.targetAvailable == 0 {
                 return Err("An active display was disconnected. Refresh displays.".into());
             }
-            let identity = self.targets[path_index].as_deref()
+            let identity = self.targets.get(path_index).and_then(Option::as_deref)
+                .filter(|identity| !identity.is_empty())
                 .ok_or("Windows could not report a stable identity for an active display. Refresh displays or arrange them in Windows Display settings.")?;
+            if targets.contains(&active_route.1) || identities.contains(&identity) {
+                return Err("Windows reported an ambiguous physical display identity. Use Windows Display settings.".into());
+            }
+            targets.push(active_route.1);
+            identities.push(identity);
             tiles.push(DisplayTile {
                 device_name: name,
                 route_key: format!("{:?}:{:?}:{identity}", active_route.0, active_route.1),
@@ -422,7 +500,7 @@ impl Snapshot {
     }
 
     fn matches(&self, other: &Self) -> Result<bool, String> {
-        if self.paths.len() != other.paths.len() {
+        if !self.same_routes(other) {
             return Ok(false);
         }
         for (index, path) in self.paths.iter().enumerate() {
@@ -533,128 +611,23 @@ fn check_status(status: i32, action: &str) -> Result<(), String> {
     }
 }
 
-fn exchange_positions(
-    modes: &mut [(usize, DISPLAYCONFIG_SOURCE_MODE)],
-    first: usize,
-    second: usize,
-) -> Result<(), String> {
-    let mut primary = modes
-        .iter()
-        .enumerate()
-        .filter(|(_, (_, mode))| mode.position.x == 0 && mode.position.y == 0);
-    let Some((primary_index, _)) = primary.next() else {
-        return Err("Windows did not identify a primary display at the desktop origin.".into());
-    };
-    if primary.next().is_some() {
-        return Err("Duplicated displays cannot be swapped. Extend the displays in Windows Display settings first.".into());
-    }
-
-    let first_position = modes[first].1.position;
-    modes[first].1.position = modes[second].1.position;
-    modes[second].1.position = first_position;
-    let origin = modes[primary_index].1.position;
-    for (_, mode) in &mut *modes {
-        let x = mode.position.x.checked_sub(origin.x);
-        let y = mode.position.y.checked_sub(origin.y);
-        let (Some(x), Some(y)) = (x, y) else {
-            return Err(
-                "The swapped desktop positions are outside the range Windows supports.".into(),
-            );
-        };
-        mode.position = POINTL { x, y };
-    }
-
-    let rects: Vec<_> = modes
-        .iter()
-        .map(|(_, mode)| {
-            let left = i64::from(mode.position.x);
-            let top = i64::from(mode.position.y);
-            (
-                left,
-                top,
-                left + i64::from(mode.width),
-                top + i64::from(mode.height),
-            )
-        })
-        .collect();
-    let mut connected = vec![false; rects.len()];
-    connected[primary_index] = true;
-    let mut pending = vec![primary_index];
-    while let Some(index) = pending.pop() {
-        let (left, top, right, bottom) = rects[index];
-        for (other, &(other_left, other_top, other_right, other_bottom)) in rects.iter().enumerate()
-        {
-            if other == index {
-                continue;
-            }
-            let shared_width = right.min(other_right) - left.max(other_left);
-            let shared_height = bottom.min(other_bottom) - top.max(other_top);
-            if shared_width > 0 && shared_height > 0 {
-                return Err("Swapping these positions would overlap displays. Arrange them in Windows Display settings.".into());
-            }
-            let touches_edge = (shared_width == 0 && shared_height > 0)
-                || (shared_width > 0 && shared_height == 0);
-            if touches_edge && !connected[other] {
-                connected[other] = true;
-                pending.push(other);
-            }
-        }
-    }
-    if !connected.into_iter().all(|connected| connected) {
-        return Err("Swapping these positions would leave a gap between displays. Arrange them in Windows Display settings.".into());
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn swapping_the_outer_displays_preserves_the_physical_primary() {
-        let mut modes = [
-            display(0, -3840, 67, 1920),
-            display(1, -1920, 67, 1920),
-            display(2, 0, 0, 1920),
-        ];
-        exchange_positions(&mut modes, 0, 2).unwrap();
-        assert_eq!(
-            modes.map(|(_, mode)| (mode.position.x, mode.position.y)),
-            [(3840, -67), (1920, 0), (0, 0)]
-        );
-        exchange_positions(&mut modes, 0, 2).unwrap();
-        assert_eq!(
-            modes.map(|(_, mode)| (mode.position.x, mode.position.y)),
-            [(-3840, 67), (-1920, 67), (0, 0)]
-        );
-    }
-
-    #[test]
-    fn rejects_swaps_that_would_overlap_or_disconnect_unequal_displays() {
-        let mut overlapping = [display(0, 0, 0, 1280), display(1, 1280, 0, 1920)];
+    fn driver_snapshot_counts_are_bounded_before_allocation_and_after_query() {
+        assert!(checked_snapshot_counts(2, 4, (2, 4)).is_ok());
+        assert!(checked_snapshot_counts(1, 2, (2, 4)).is_ok());
+        assert!(checked_snapshot_counts(0, 4, (2, 4)).is_err());
+        assert!(checked_snapshot_counts(2, 0, (2, 4)).is_err());
+        assert!(checked_snapshot_counts(3, 4, (2, 4)).is_err());
+        assert!(checked_snapshot_counts(2, 5, (2, 4)).is_err());
         assert!(
-            exchange_positions(&mut overlapping, 0, 1)
-                .unwrap_err()
-                .contains("overlap")
+            checked_snapshot_counts(MAX_ACTIVE_PATHS + 1, 4, (usize::MAX, usize::MAX)).is_err()
         );
-
-        let mut disconnected = [display(0, 0, 0, 1920), display(1, 1920, 0, 1280)];
         assert!(
-            exchange_positions(&mut disconnected, 0, 1)
-                .unwrap_err()
-                .contains("gap")
+            checked_snapshot_counts(2, MAX_MODE_ENTRIES + 1, (usize::MAX, usize::MAX)).is_err()
         );
-    }
-
-    fn display(index: usize, x: i32, y: i32, width: u32) -> (usize, DISPLAYCONFIG_SOURCE_MODE) {
-        (
-            index,
-            DISPLAYCONFIG_SOURCE_MODE {
-                width,
-                height: 1080,
-                position: POINTL { x, y },
-                ..Default::default()
-            },
-        )
     }
 }

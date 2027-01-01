@@ -334,3 +334,74 @@ fn lock_contention_does_not_change_disk_or_memory() {
         .unwrap();
     assert_eq!(store.revision(), 2);
 }
+
+#[test]
+fn same_revision_valid_replacement_is_not_applied_or_overwritten() {
+    let folder = TestFolder::new();
+    let other_folder = TestFolder::new();
+    let path = folder.path();
+    let mut store = PresetStore::load_from(&path).unwrap();
+    store
+        .capture("Desk", &[monitor("a", Some(20), None, None)])
+        .unwrap();
+    assert_eq!(
+        store.find_current("Desk").unwrap().monitors[0].brightness,
+        Some(20)
+    );
+
+    // An independent valid revision-one backup contains different settings.
+    let backup_path = other_folder.path();
+    let mut backup = PresetStore::load_from(&backup_path).unwrap();
+    backup
+        .capture("Desk", &[monitor("a", Some(90), None, None)])
+        .unwrap();
+    assert_eq!(backup.revision(), store.revision());
+    let replacement = fs::read(&backup_path).unwrap();
+    fs::write(&path, &replacement).unwrap();
+    assert!(store.find_current("Desk").unwrap_err().contains("Refresh"));
+    assert!(
+        store
+            .capture("Travel", &[monitor("a", Some(50), None, None)])
+            .is_err()
+    );
+    assert!(store.remove("Desk").is_err());
+    assert_eq!(store.revision(), 1);
+    assert_eq!(store.presets.len(), 1);
+    assert_eq!(store.find("Desk").unwrap().monitors[0].brightness, Some(20));
+    assert_eq!(fs::read(&path).unwrap(), replacement);
+    let reopened = PresetStore::load_from(&path).unwrap();
+    assert_eq!(
+        reopened.find_current("Desk").unwrap().monitors[0].brightness,
+        Some(90)
+    );
+}
+
+#[test]
+fn linked_and_preset_plans_refuse_invalid_current_identity() {
+    let saved = Preset::capture("Desk", &[monitor("a", Some(20), None, None)]).unwrap();
+    for invalid in ["\u{0000}".into(), "a".repeat(4097)] {
+        let current = [monitor(&invalid, Some(40), None, None)];
+        assert!(shift_brightness(&current, -10).is_err());
+        assert!(saved.plan(&current).is_err());
+    }
+}
+
+#[test]
+fn idempotent_preset_capture_preserves_revision_and_other_open_readers() {
+    let folder = TestFolder::new();
+    let path = folder.path();
+    let monitor = [monitor("a", Some(20), Some(40), None)];
+    let mut first = PresetStore::load_from(&path).unwrap();
+    first.capture("Desk", &monitor).unwrap();
+    let bytes = fs::read(&path).unwrap();
+    let mut second = PresetStore::load_from(&path).unwrap();
+    first.capture("Desk", &monitor).unwrap();
+    assert_eq!(first.revision(), 1);
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    second.capture("Other", &monitor).unwrap();
+    assert_eq!(second.revision(), 2);
+    let changed = fs::read(&path).unwrap();
+    assert!(first.capture("Desk", &monitor).is_err());
+    assert_eq!(first.revision(), 1);
+    assert_eq!(fs::read(&path).unwrap(), changed);
+}

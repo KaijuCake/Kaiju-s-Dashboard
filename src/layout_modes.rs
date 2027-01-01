@@ -254,6 +254,7 @@ pub fn preview_mode(
                     original,
                     trial: observed,
                     mode: Some(change),
+                    apply_error: None,
                 });
             }
             if observed.matches_full(&original).unwrap_or(false) {
@@ -265,15 +266,40 @@ pub fn preview_mode(
             // geometry. If the same physical routes remain and only the
             // intended target + predicted/original positions changed, undo
             // immediately. Never overwrite a hotplug or unrelated resize.
-            let result = change.restore_known(observed, &original, &trial, true);
-            match result {
+            // First verify attribution without writing. Only a failed
+            // repair of an attributable change warrants a delayed retry.
+            // Verify again in restore_known before the native write.
+            if let Err(error) = change.check_restore(&observed, &original, &trial, true) {
+                return Err(format!(
+                    "Windows applied an unexpected display mode. Nothing was saved. {error}"
+                ));
+            }
+            match change.restore_known(observed.clone(), &original, &trial, true) {
                 Ok(()) => Err(
                     "Windows applied a different display mode. The previous mode was restored."
                         .into(),
                 ),
-                Err(error) => Err(format!(
-                    "Windows applied an unexpected display mode. Nothing was saved. {error}"
-                )),
+                Err(error) => {
+                    // Relaxed correction is allowed only on immediate capture.
+                    // Retry later against the full observed anchor if possible,
+                    // never by accepting arbitrary changes to the selected
+                    // target. An incomplete capture uses the narrower original
+                    // or requested-mode guard instead.
+                    let retry_anchor = if observed.matches_full(&observed).unwrap_or(false) {
+                        change.verified = true;
+                        observed
+                    } else {
+                        trial
+                    };
+                    Ok(Layout {
+                        original,
+                        trial: retry_anchor,
+                        mode: Some(change),
+                        apply_error: Some(format!(
+                            "Windows applied an unexpected display mode. Immediate rollback failed. {error}"
+                        )),
+                    })
+                }
             }
         }
         // Transient query failure must not cancel the worker's rollback timer.
@@ -281,6 +307,7 @@ pub fn preview_mode(
             original,
             trial,
             mode: Some(change),
+            apply_error: applied.err(),
         }),
     }
 }
@@ -336,13 +363,15 @@ impl ModeChange {
         self.restore_known(current, original, trial, false)
     }
 
-    fn restore_known(
+    // Returns true if already restored, false if restoring this observation
+    // is safe, and Err for unrelated/unverifiable observations.
+    fn check_restore(
         &self,
-        current: Snapshot,
+        current: &Snapshot,
         original: &Snapshot,
         trial: &Snapshot,
         immediate_driver_correction: bool,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         if current.matches(original)?
             && current.target_matches(
                 current.find_route(self.selected)?,
@@ -350,7 +379,7 @@ impl ModeChange {
                 original.find_route(self.selected)?,
             )?
         {
-            return Ok(());
+            return Ok(true);
         }
         if !current.same_routes(original) || !current.same_routes(trial) {
             return Err("The connected displays changed. Review Windows Display settings; the dashboard will not overwrite an unrelated topology.".into());
@@ -422,6 +451,19 @@ impl ModeChange {
                 }
             }
         }
+        Ok(false)
+    }
+
+    fn restore_known(
+        &self,
+        current: Snapshot,
+        original: &Snapshot,
+        trial: &Snapshot,
+        immediate_driver_correction: bool,
+    ) -> Result<(), String> {
+        if self.check_restore(&current, original, trial, immediate_driver_correction)? {
+            return Ok(());
+        }
         let mut restore = current.clone();
         for path in &current.paths {
             let original_path = original.find_route(route(path))?;
@@ -475,16 +517,39 @@ impl Snapshot {
             .ok_or_else(|| "A display is no longer active.".into())
     }
 
+    // A rollback or confirmation must compare a bijective physical route
+    // set. Repeated source/target endpoints, missing identities and clones
+    // are not safe layouts, even if every duplicate matches one old route.
+    fn has_independent_routes(&self) -> bool {
+        if self.paths.is_empty() || self.paths.len() != self.targets.len() {
+            return false;
+        }
+        self.paths.iter().enumerate().all(|(i, path)| {
+            let Some(identity) = self.targets[i].as_deref().filter(|id| !id.is_empty()) else {
+                return false;
+            };
+            let (source, target) = route(path);
+            path.targetInfo.targetAvailable != 0
+                && self.paths[..i].iter().all(|previous| {
+                    let (other_source, other_target) = route(previous);
+                    source != other_source && target != other_target
+                })
+                && !self.targets[..i]
+                    .iter()
+                    .any(|previous| previous.as_deref() == Some(identity))
+        })
+    }
+
     pub(super) fn same_routes(&self, other: &Self) -> bool {
         self.paths.len() == other.paths.len()
+            && self.has_independent_routes()
+            && other.has_independent_routes()
             && self.paths.iter().enumerate().all(|(i, path)| {
-                other.paths.iter().enumerate().any(|(j, p)| {
-                    route(p) == route(path)
-                        && self.targets[i].is_some()
-                        && self.targets[i] == other.targets[j]
-                        && path.targetInfo.targetAvailable != 0
-                        && p.targetInfo.targetAvailable != 0
-                })
+                other
+                    .paths
+                    .iter()
+                    .enumerate()
+                    .any(|(j, p)| route(p) == route(path) && self.targets[i] == other.targets[j])
             })
     }
 
@@ -724,6 +789,55 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_or_cloned_snapshot_never_matches_or_authorizes_rollback() {
+        let original = example_snapshot();
+        let mut reordered = original.clone();
+        reordered.paths.swap(0, 1);
+        reordered.targets.swap(0, 1);
+        assert!(reordered.same_routes(&original));
+        assert!(reordered.matches(&original).unwrap());
+        assert!(reordered.matches_full(&original).unwrap());
+
+        let mut duplicate = original.clone();
+        duplicate.paths[1] = original.paths[0];
+        duplicate.targets[1] = original.targets[0].clone();
+        let mut cloned = original.clone();
+        cloned.paths[1].sourceInfo = original.paths[0].sourceInfo;
+        let mut duplicate_target = original.clone();
+        duplicate_target.paths[1].targetInfo = original.paths[0].targetInfo;
+        let mut duplicate_identity = original.clone();
+        duplicate_identity.targets[1] = original.targets[0].clone();
+        let mut disconnected = original.clone();
+        disconnected.paths[1].targetInfo.targetAvailable = 0;
+        let mut missing_identity = original.clone();
+        missing_identity.targets.pop();
+        let mut empty = original.clone();
+        empty.paths.clear();
+        empty.targets.clear();
+
+        for invalid in [
+            duplicate,
+            cloned,
+            duplicate_target,
+            duplicate_identity,
+            disconnected,
+            missing_identity,
+            empty,
+        ] {
+            assert!(!invalid.same_routes(&original));
+            assert!(!original.same_routes(&invalid));
+            assert!(!invalid.matches(&original).unwrap());
+            assert!(!original.matches(&invalid).unwrap());
+            assert!(
+                !invalid
+                    .positions_at_known_locations(&original, &original)
+                    .unwrap()
+            );
+            assert!(!invalid.matches_full(&original).unwrap());
+        }
+    }
+
+    #[test]
     fn removing_one_target_does_not_remove_other_mode_or_source_entries() {
         let original = example_snapshot();
         let mut trial = original.clone();
@@ -739,6 +853,154 @@ mod tests {
             trial
                 .target_matches(&trial.paths[1], &original, &original.paths[1])
                 .unwrap()
+        );
+    }
+
+    #[test]
+    fn rollback_only_retry_is_bound_to_observed_mode_and_physical_routes() {
+        let original = example_snapshot();
+        let mut requested = original.clone();
+        requested.modes[0].Anonymous.sourceMode.width = 1440;
+        requested.modes[2].Anonymous.sourceMode.position.x = 1440;
+        // Driver adjusted just the chosen mode, and placed the other display
+        // at a known proposed position.
+        let mut observed = requested.clone();
+        observed.modes[0].Anonymous.sourceMode.width = 1400;
+        let mut change = ModeChange {
+            selected: route(&original.paths[0]),
+            requested: DisplayMode {
+                width: 1440,
+                height: 1080,
+                refresh_hz: 60,
+                rotation: 0,
+            },
+            required_rate: None,
+            verified: false,
+        };
+        assert_eq!(
+            change.check_restore(&observed, &original, &requested, true),
+            Ok(false)
+        );
+
+        // A transient immediate restore failure may be retried, but only
+        // against this exact observed anchor, without arbitrary correction.
+        change.verified = true;
+        assert_eq!(
+            change.check_restore(&observed, &original, &observed, false),
+            Ok(false)
+        );
+        assert_eq!(
+            change.check_restore(&original, &original, &observed, false),
+            Ok(true)
+        );
+        let mut external = observed.clone();
+        external.modes[0].Anonymous.sourceMode.width = 1280;
+        assert!(
+            change
+                .check_restore(&external, &original, &observed, false)
+                .is_err()
+        );
+        let mut hotplug = observed.clone();
+        hotplug.targets[1] = Some("REPLACEMENT-MONITOR".into());
+        assert!(
+            change
+                .check_restore(&hotplug, &original, &observed, false)
+                .is_err()
+        );
+
+        // Both UI verification/Keep paths reject before any native IO.
+        let layout = Layout {
+            original,
+            trial: observed,
+            mode: Some(change),
+            apply_error: Some("Immediate rollback failed".into()),
+        };
+        assert!(
+            layout
+                .preview_map()
+                .unwrap_err()
+                .contains("Rollback is pending")
+        );
+        assert!(layout.save_trial().unwrap_err().contains("cannot be saved"));
+    }
+
+    #[test]
+    fn failed_unverified_preview_cannot_be_persisted() {
+        let original = example_snapshot();
+        let trial = original.clone();
+        let change = Layout {
+            original,
+            trial,
+            mode: None,
+            apply_error: Some("Mock driver apply error".into()),
+        };
+        // Keep and its UI enable gate must reject before hardware access.
+        assert!(
+            change
+                .preview_map()
+                .unwrap_err()
+                .contains("Rollback is pending")
+        );
+        assert!(
+            change
+                .save_trial()
+                .unwrap_err()
+                .contains("Mock driver apply error")
+        );
+    }
+
+    #[test]
+    fn arrangement_driver_error_still_requires_guarded_rollback() {
+        use super::super::{ArrangementAfterApply, classify_arrangement_apply};
+        let original = example_snapshot();
+        let mut trial = original.clone();
+        trial.modes[0].Anonymous.sourceMode.position.x = -1920;
+        trial.modes[2].Anonymous.sourceMode.position.x = 0;
+        let mut partial = original.clone();
+        partial.modes[0].Anonymous.sourceMode.position.x = -1920;
+
+        // Success may adopt only the complete requested layout. A driver
+        // failure that did move one or both screens must still be undone.
+        assert_eq!(
+            classify_arrangement_apply(true, &original, &trial, &trial),
+            ArrangementAfterApply::Adopt
+        );
+        assert_eq!(
+            classify_arrangement_apply(false, &original, &trial, &trial),
+            ArrangementAfterApply::Restore
+        );
+        assert_eq!(
+            classify_arrangement_apply(false, &original, &trial, &partial),
+            ArrangementAfterApply::Restore
+        );
+        assert_eq!(
+            classify_arrangement_apply(true, &original, &trial, &partial),
+            ArrangementAfterApply::Restore
+        );
+        assert_eq!(
+            classify_arrangement_apply(false, &original, &trial, &original),
+            ArrangementAfterApply::Unchanged
+        );
+        // Hotplug and unrelated edits must *not* be overwritten.
+        let mut external = partial.clone();
+        external.targets[1] = Some("REPLACEMENT-MONITOR".into());
+        assert_eq!(
+            classify_arrangement_apply(false, &original, &trial, &external),
+            ArrangementAfterApply::Unrelated
+        );
+        let mut external_move = partial.clone();
+        external_move.modes[2].Anonymous.sourceMode.position.x = 2500;
+        assert_eq!(
+            classify_arrangement_apply(false, &original, &trial, &external_move),
+            ArrangementAfterApply::Unrelated
+        );
+        // If a capture cannot supply the desktop source, retain the guarded
+        // preview for a later verification rather than losing rollback.
+        let mut unverified = partial;
+        unverified.paths[0].sourceInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        assert_eq!(
+            classify_arrangement_apply(false, &original, &trial, &unverified),
+            ArrangementAfterApply::Unverified
         );
     }
 

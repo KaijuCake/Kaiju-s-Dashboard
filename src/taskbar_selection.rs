@@ -1,7 +1,8 @@
 //! User-selected taskbar battery entries, independent of global visibility.
 //! No hardware access; identity keys match only the same provider/container.
 use crate::peripherals::{DeviceCategory, PeripheralDevice, PeripheralSnapshot, ScanState};
-use serde_json::{Value, json};
+use serde::Deserialize;
+use serde_json::json;
 use std::{
     collections::BTreeSet,
     fs::{self, File, OpenOptions},
@@ -37,6 +38,7 @@ pub struct WidgetEntry {
     pub name: String,
     pub category: DeviceCategory,
     pub percent: Option<u8>,
+    pub estimated: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -62,10 +64,13 @@ impl Selection {
     }
 
     pub fn entries(&self, snapshot: &PeripheralSnapshot, fresh: bool) -> Vec<WidgetEntry> {
-        let live = fresh && snapshot.state == ScanState::Ready;
+        let live = fresh
+            && snapshot.state == ScanState::Ready
+            && snapshot.source_fresh_at(std::time::Instant::now());
         let entry = |d: &PeripheralDevice| WidgetEntry {
             name: clean_name(&d.name, d.category),
             category: d.category,
+            estimated: d.source.is_estimate() && live && d.is_connected() && d.battery.is_some(),
             percent: if live && d.is_connected() {
                 d.battery.filter(|p| *p <= 100)
             } else {
@@ -80,6 +85,7 @@ impl Selection {
                         name: "Peripheral battery".into(),
                         category: DeviceCategory::Other,
                         percent: None,
+                        estimated: false,
                     }),
             ],
             Self::Custom(devices) => {
@@ -100,6 +106,7 @@ impl Selection {
                                 name: clean_name(&selected.name, selected.category),
                                 category: selected.category,
                                 percent: None,
+                                estimated: false,
                             })
                     })
                     .collect()
@@ -231,6 +238,53 @@ fn encode(selection: &Selection) -> Result<Vec<u8>, String> {
     }
     Ok(bytes)
 }
+// Deserialize the exact v1 schema rather than a generic JSON map. A generic
+// Value silently accepts duplicate fields by keeping the last value, allowing
+// e.g. an unknown version followed by "version":1 to masquerade as valid v1.
+#[derive(Deserialize)]
+#[serde(tag = "mode", rename_all = "lowercase", deny_unknown_fields)]
+enum StoredSelection {
+    Auto {
+        version: u64,
+    },
+    Custom {
+        version: u64,
+        devices: Vec<MapObject<StoredDevice>>,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredDevice {
+    key: String,
+    name: String,
+    category: String,
+}
+
+// Derived structs and internally tagged enums may also deserialize from
+// tuple-like arrays. Force both root and device records to remain objects,
+// exactly as v1 always required.
+struct MapObject<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for MapObject<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ObjectVisitor<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for ObjectVisitor<T> {
+            type Value = MapObject<T>;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                map: M,
+            ) -> Result<Self::Value, M::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(MapObject)
+            }
+        }
+        deserializer.deserialize_map(ObjectVisitor(std::marker::PhantomData))
+    }
+}
+
 fn decode(bytes: &[u8]) -> Result<Selection, String> {
     fn invalid() -> String {
         "Invalid or newer taskbar device selection. Nothing was overwritten.".into()
@@ -238,49 +292,29 @@ fn decode(bytes: &[u8]) -> Result<Selection, String> {
     if bytes.len() as u64 > MAX_FILE_BYTES {
         return Err(invalid());
     }
-    let value: Value = serde_json::from_slice(bytes).map_err(|_| invalid())?;
-    let obj = value.as_object().ok_or_else(invalid)?;
-    if obj.get("version").and_then(Value::as_u64) != Some(1) {
-        return Err(invalid());
-    }
-    let selection = match obj.get("mode").and_then(Value::as_str) {
-        Some("auto") if obj.len() == 2 => Selection::Auto,
-        Some("custom") if obj.len() == 3 => {
-            let values = obj
-                .get("devices")
-                .and_then(Value::as_array)
-                .ok_or_else(invalid)?;
-            if values.len() > MAX_SELECTED_DEVICES {
+    let MapObject(stored): MapObject<StoredSelection> =
+        serde_json::from_slice(bytes).map_err(|_| invalid())?;
+    let selection = match stored {
+        StoredSelection::Auto { version: 1 } => Selection::Auto,
+        StoredSelection::Custom {
+            version: 1,
+            devices,
+        } => {
+            if devices.len() > MAX_SELECTED_DEVICES {
                 return Err(invalid());
             }
-            let mut devices = Vec::with_capacity(values.len());
-            for value in values {
-                let device = value
-                    .as_object()
-                    .filter(|v| v.len() == 3)
-                    .ok_or_else(invalid)?;
-                let key = device
-                    .get("key")
-                    .and_then(Value::as_str)
-                    .ok_or_else(invalid)?
-                    .to_owned();
-                let name = device
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .ok_or_else(invalid)?
-                    .to_owned();
-                let category = device
-                    .get("category")
-                    .and_then(Value::as_str)
-                    .and_then(parse_category)
-                    .ok_or_else(invalid)?;
-                devices.push(SelectedDevice {
-                    key,
-                    name,
-                    category,
-                });
-            }
-            Selection::Custom(devices)
+            Selection::Custom(
+                devices
+                    .into_iter()
+                    .map(|MapObject(device)| {
+                        Ok(SelectedDevice {
+                            key: device.key,
+                            name: device.name,
+                            category: parse_category(&device.category).ok_or_else(invalid)?,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, String>>()?,
+            )
         }
         _ => return Err(invalid()),
     };
@@ -342,8 +376,14 @@ impl SelectionStore {
     }
     pub fn set(&mut self, next: Selection) -> Result<(), String> {
         let next = validate(next)?;
+        // A no-op must not acknowledge a stale or malformed on-disk file.
+        // Avoid creating/replacing files when the loaded snapshot is unchanged.
         if self.current == next {
-            return Ok(());
+            return if read_bytes(&self.path)? == self.loaded {
+                Ok(())
+            } else {
+                Err("Taskbar device selection changed on disk. Restart the dashboard before saving. Nothing was overwritten.".into())
+            };
         }
         let parent = self
             .path

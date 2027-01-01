@@ -82,6 +82,11 @@ impl Worker {
         )
     }
 
+    #[cfg(test)]
+    pub(crate) fn stopping_signal_for_test(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.stopping)
+    }
+
     pub fn submit(&self, command: Command) {
         // Peripheral enumeration is read-only and may stall inside an OS
         // driver. It never shares the timed rollback/display/audio queue.
@@ -158,9 +163,8 @@ impl Drop for Worker {
 // empty, and therefore fall back to the existing local Windows enumeration.
 fn read_peripheral_snapshot() -> Result<crate::peripherals::PeripheralSnapshot, String> {
     use crate::peripherals::PeripheralSnapshot;
-    if let Some(snapshot) = crate::batteryhub::read_default()
-        .map(PeripheralSnapshot::ready)
-        .filter(|snapshot| !snapshot.devices.is_empty())
+    if let Some(snapshot) =
+        crate::batteryhub::read_default().filter(|snapshot| !snapshot.devices.is_empty())
     {
         return Ok(snapshot);
     }
@@ -172,15 +176,22 @@ fn read_peripheral_snapshot() -> Result<crate::peripherals::PeripheralSnapshot, 
     let native = crate::peripheral_windows::scan();
     let direct = crate::logitech_windows::scan(native.as_deref().unwrap_or(&[]));
     match (native, direct) {
-        (Ok(mut windows), Ok(logitech)) => {
+        (Ok(mut windows), Ok((logitech, note))) => {
             windows.extend(logitech);
-            Ok(PeripheralSnapshot::ready(windows))
+            let snapshot = PeripheralSnapshot::ready(windows);
+            Ok(match note {
+                Some(note) => snapshot.with_provider_note(note),
+                None => snapshot,
+            })
         }
         (Ok(windows), Err(error)) => Ok(PeripheralSnapshot::ready(windows)
             .with_provider_note(format!("Logitech battery query unavailable: {error}"))),
-        (Err(error), Ok(logitech)) if !logitech.is_empty() => {
-            Ok(PeripheralSnapshot::ready(logitech)
-                .with_provider_note(format!("Windows battery inventory unavailable: {error}")))
+        (Err(error), Ok((logitech, note))) if !logitech.is_empty() => {
+            let note = match note {
+                Some(note) => format!("{note} Windows battery inventory unavailable: {error}"),
+                None => format!("Windows battery inventory unavailable: {error}"),
+            };
+            Ok(PeripheralSnapshot::ready(logitech).with_provider_note(note))
         }
         (Err(error), Ok(_)) => Err(error),
         (Err(windows), Err(logitech)) => Err(format!(
@@ -318,17 +329,38 @@ fn publish_map(publish: &impl Fn(Event)) {
     publish(Event::DisplayMap(layout::display_map()));
 }
 
-fn publish_finished(result: Result<(), String>, publish: &impl Fn(Event)) {
+fn publish_finished(result: Result<(), String>, stopping: &AtomicBool, publish: &impl Fn(Event)) {
     publish(Event::LayoutFinished(result));
-    publish_map(publish);
+    // Rollback is mandatory even on shutdown; a fresh map for the UI is not.
+    if !stopping.load(Ordering::Acquire) {
+        publish_map(publish);
+    }
 }
 
-fn publish_refresh(publish: &impl Fn(Event)) {
+fn publish_refresh(stopping: &AtomicBool, publish: &impl Fn(Event)) {
+    if stopping.load(Ordering::Acquire) {
+        return;
+    }
     publish_map(publish);
-    publish(match monitors::list() {
-        Ok(monitors) => Event::Monitors(monitors),
-        Err(error) => Event::Error(error),
-    });
+    if !stopping.load(Ordering::Acquire) {
+        publish(match monitors::list() {
+            Ok(monitors) => Event::Monitors(monitors),
+            Err(error) => Event::Error(error),
+        });
+    }
+}
+
+// A synchronous driver call already in flight cannot always be canceled,
+// but Quit must not start the remaining queued writes or follow-up work.
+// Dropping the drain also discards all not-yet-started requests on stop.
+fn flush_pending<T>(pending: &mut Vec<T>, stopping: &AtomicBool, mut apply: impl FnMut(T)) -> bool {
+    for item in pending.drain(..) {
+        if stopping.load(Ordering::Acquire) {
+            return false;
+        }
+        apply(item);
+    }
+    !stopping.load(Ordering::Acquire)
 }
 
 fn timeout(saved: &Layout) -> Result<(), String> {
@@ -344,11 +376,21 @@ struct PendingAudio {
     first_queued: Instant,
     deadline: Instant,
 }
-fn audio_controller(controller: &mut Option<AudioController>) -> Result<&AudioController, String> {
+fn with_audio_controller<T>(
+    controller: &mut Option<AudioController>,
+    operate: impl FnOnce(&AudioController) -> Result<T, String>,
+) -> Result<T, String> {
     if controller.is_none() {
         *controller = Some(AudioController::new()?);
     }
-    Ok(controller.as_ref().expect("initialized"))
+    let result = operate(controller.as_ref().expect("initialized"));
+    if result.is_err() {
+        // An unplugged endpoint or restarted audio service can invalidate
+        // the cached COM enumerator. Reopen it for the next explicit request.
+        // Never retry a mutation: it may have succeeded before readback failed.
+        *controller = None;
+    }
+    result
 }
 fn profile_store(store: &mut Option<ProfileStore>) -> Result<&mut ProfileStore, String> {
     if store.is_none() {
@@ -373,20 +415,17 @@ fn publish_presets(store: &mut Option<PresetStore>, publish: &impl Fn(Event)) {
     ));
 }
 fn publish_audio(controller: &mut Option<AudioController>, publish: &impl Fn(Event)) {
-    let result = audio_controller(controller).and_then(|a| a.enumerate());
-    if result.is_err() {
-        *controller = None;
-    }
+    let result = with_audio_controller(controller, AudioController::enumerate);
     publish(Event::Audio(result));
 }
 fn audio_write(
     write: PendingAudio,
     controller: &mut Option<AudioController>,
+    stopping: &AtomicBool,
     publish: &impl Fn(Event),
 ) {
-    let result = audio_controller(controller).and_then(|a| {
-        a.set_volume(&write.id, write.percent)?;
-        a.read_state(&write.id).map(|(volume, _)| volume)
+    let result = with_audio_controller(controller, |a| {
+        a.set_volume(&write.id, write.percent, stopping)
     });
     publish(Event::AudioVolume {
         id: write.id,
@@ -454,27 +493,36 @@ fn run(commands: Receiver<Command>, stopping: &AtomicBool, publish: impl Fn(Even
         let now = Instant::now();
         if trial.as_ref().is_some_and(|(_, deadline)| *deadline <= now) {
             let (saved, _) = trial.take().expect("trial is pending");
-            publish_finished(timeout(&saved), &publish);
+            publish_finished(timeout(&saved), stopping, &publish);
             continue;
         }
         if deferred_refresh && trial.is_none() {
             deferred_refresh = false;
-            for write in writes.drain(..) {
-                apply_write(write, &publish);
-            }
-            for write in audio_writes.drain(..) {
-                audio_write(write, &mut audio, &publish);
+            if !flush_pending(&mut writes, stopping, |write| apply_write(write, &publish))
+                || !flush_pending(&mut audio_writes, stopping, |write| {
+                    audio_write(write, &mut audio, stopping, &publish)
+                })
+            {
+                continue;
             }
             publish_audio(&mut audio, &publish);
-            publish_refresh(&publish);
+            if stopping.load(Ordering::Acquire) {
+                continue;
+            }
+            publish_refresh(stopping, &publish);
+            if stopping.load(Ordering::Acquire) {
+                continue;
+            }
             profiles = None;
             presets = None;
             publish_profiles(&mut profiles, &publish);
-            publish_presets(&mut presets, &publish);
+            if !stopping.load(Ordering::Acquire) {
+                publish_presets(&mut presets, &publish);
+            }
             continue;
         }
         if let Some(index) = audio_writes.iter().position(|write| write.deadline <= now) {
-            audio_write(audio_writes.remove(index), &mut audio, &publish);
+            audio_write(audio_writes.remove(index), &mut audio, stopping, &publish);
             continue;
         }
         if let Some(index) = writes.iter().position(|write| write.deadline <= now) {
@@ -513,18 +561,27 @@ fn run(commands: Receiver<Command>, stopping: &AtomicBool, publish: impl Fn(Even
                     deferred_refresh = true;
                     continue;
                 }
-                for write in writes.drain(..) {
-                    apply_write(write, &publish);
-                }
-                for write in audio_writes.drain(..) {
-                    audio_write(write, &mut audio, &publish);
+                if !flush_pending(&mut writes, stopping, |write| apply_write(write, &publish))
+                    || !flush_pending(&mut audio_writes, stopping, |write| {
+                        audio_write(write, &mut audio, stopping, &publish)
+                    })
+                {
+                    continue;
                 }
                 publish_audio(&mut audio, &publish);
-                publish_refresh(&publish);
+                if stopping.load(Ordering::Acquire) {
+                    continue;
+                }
+                publish_refresh(stopping, &publish);
+                if stopping.load(Ordering::Acquire) {
+                    continue;
+                }
                 profiles = None;
                 presets = None;
                 publish_profiles(&mut profiles, &publish);
-                publish_presets(&mut presets, &publish);
+                if !stopping.load(Ordering::Acquire) {
+                    publish_presets(&mut presets, &publish);
+                }
             }
             Ok(Command::Set {
                 id,
@@ -576,11 +633,12 @@ fn run(commands: Receiver<Command>, stopping: &AtomicBool, publish: impl Fn(Even
                 if trial.is_some() {
                     continue;
                 }
-                for write in writes.drain(..) {
-                    apply_write(write, &publish);
-                }
-                for write in audio_writes.drain(..) {
-                    audio_write(write, &mut audio, &publish);
+                if !flush_pending(&mut writes, stopping, |write| apply_write(write, &publish))
+                    || !flush_pending(&mut audio_writes, stopping, |write| {
+                        audio_write(write, &mut audio, stopping, &publish)
+                    })
+                {
+                    continue;
                 }
                 let applied = match command {
                     Command::Swap {
@@ -606,6 +664,9 @@ fn run(commands: Receiver<Command>, stopping: &AtomicBool, publish: impl Fn(Even
                         profile_store(&mut profiles).and_then(|store| {
                             let current = layout::display_map()?;
                             let plan = store.plan(&name, &current)?;
+                            if stopping.load(Ordering::Acquire) {
+                                return Err("Dashboard is closing.".into());
+                            }
                             layout::arrange_with_primary(
                                 &plan.expected,
                                 &plan.positions,
@@ -617,6 +678,9 @@ fn run(commands: Receiver<Command>, stopping: &AtomicBool, publish: impl Fn(Even
                         profile_store(&mut profiles).and_then(|store| {
                             let current = layout::display_map()?;
                             let plan = store.plan_slot(slot, &current)?;
+                            if stopping.load(Ordering::Acquire) {
+                                return Err("Dashboard is closing.".into());
+                            }
                             layout::arrange_with_primary(
                                 &plan.expected,
                                 &plan.positions,
@@ -630,12 +694,19 @@ fn run(commands: Receiver<Command>, stopping: &AtomicBool, publish: impl Fn(Even
                     Ok(saved) => {
                         let deadline = Instant::now() + LAYOUT_CONFIRMATION;
                         trial = Some((saved, deadline));
+                        // If Quit arrived during the display API call, roll
+                        // back on the next loop before any preview-only query.
+                        if stopping.load(Ordering::Acquire) {
+                            continue;
+                        }
                         publish(Event::LayoutPending { deadline });
-                        if let Some((saved, _)) = &trial {
+                        if !stopping.load(Ordering::Acquire)
+                            && let Some((saved, _)) = &trial
+                        {
                             publish(Event::DisplayMap(saved.preview_map()));
                         }
                     }
-                    Err(error) => publish_finished(Err(error), &publish),
+                    Err(error) => publish_finished(Err(error), stopping, &publish),
                 }
             }
             Ok(Command::ReadModes {
@@ -668,6 +739,9 @@ fn run(commands: Receiver<Command>, stopping: &AtomicBool, publish: impl Fn(Even
                         || !snapshot.iter().all(|tile| expected.contains(tile))
                     {
                         return Err("Display arrangement changed. Refresh before saving.".into());
+                    }
+                    if stopping.load(Ordering::Acquire) {
+                        return Err("Dashboard is closing.".into());
                     }
                     profile_store(&mut profiles)?.save(&name, &snapshot)?;
                     Ok(format!("Saved layout {name}."))
@@ -729,10 +803,13 @@ fn run(commands: Receiver<Command>, stopping: &AtomicBool, publish: impl Fn(Even
                     if trial.is_some() {
                         return Err("Finish the display preview first.".into());
                     }
-                    for write in writes.drain(..) {
-                        apply_write(write, &publish);
+                    if !flush_pending(&mut writes, stopping, |write| apply_write(write, &publish)) {
+                        return Err("Dashboard is closing.".into());
                     }
                     let current = monitors::list()?;
+                    if stopping.load(Ordering::Acquire) {
+                        return Err("Dashboard is closing.".into());
+                    }
                     preset_store(&mut presets)?.capture(&name, &current)?;
                     Ok(format!("Saved monitor preset {name}."))
                 })();
@@ -773,14 +850,21 @@ fn run(commands: Receiver<Command>, stopping: &AtomicBool, publish: impl Fn(Even
                     if trial.is_some() {
                         return Err("Finish the display preview first.".into());
                     }
-                    for write in writes.drain(..) {
-                        apply_write(write, &publish);
+                    if !flush_pending(&mut writes, stopping, |write| apply_write(write, &publish)) {
+                        return Err("Dashboard is closing.".into());
                     }
                     let current = monitors::list()?;
-                    let preset = preset_store(&mut presets)?
-                        .find(&name)
-                        .ok_or("That monitor preset no longer exists.")?;
-                    let batch = preset.plan(&current)?.execute(monitors::set);
+                    if stopping.load(Ordering::Acquire) {
+                        return Err("Dashboard is closing.".into());
+                    }
+                    let preset = preset_store(&mut presets)?.find_current(&name)?;
+                    let batch = preset.plan(&current)?.execute(|id, setting, percent| {
+                        if stopping.load(Ordering::Acquire) {
+                            Err("Dashboard is closing; setting not changed.".into())
+                        } else {
+                            monitors::set(id, setting, percent)
+                        }
+                    });
                     let count = batch.successful_count();
                     let total = batch.results.len();
                     let skipped = batch.skipped.len();
@@ -802,7 +886,7 @@ fn run(commands: Receiver<Command>, stopping: &AtomicBool, publish: impl Fn(Even
                     }
                 })();
                 // Read confirmed values after writes, before unlocking the controls.
-                if trial.is_none() {
+                if trial.is_none() && !stopping.load(Ordering::Acquire) {
                     publish(match monitors::list() {
                         Ok(m) => Event::Monitors(m),
                         Err(e) => Event::Error(e),
@@ -815,6 +899,13 @@ fn run(commands: Receiver<Command>, stopping: &AtomicBool, publish: impl Fn(Even
             Ok(Command::ReadPeripherals { .. } | Command::CancelPeripherals) => {}
             Ok(Command::ReadAudio) => {
                 if trial.is_none() {
+                    // An explicit read after a slider change must observe the
+                    // queued write before it snapshots the endpoint state.
+                    if !flush_pending(&mut audio_writes, stopping, |write| {
+                        audio_write(write, &mut audio, stopping, &publish)
+                    }) {
+                        continue;
+                    }
                     publish_audio(&mut audio, &publish);
                 } else {
                     publish(Event::Audio(
@@ -856,10 +947,15 @@ fn run(commands: Receiver<Command>, stopping: &AtomicBool, publish: impl Fn(Even
                 let result = if trial.is_some() {
                     Err("Finish the display preview first.".into())
                 } else {
-                    audio_controller(&mut audio).and_then(|a| {
-                        a.set_mute(&id, muted)?;
-                        a.read_state(&id).map(|(_, mute)| mute)
-                    })
+                    // Preserve the user's explicit action order. Do not let
+                    // mute overtake a queued volume change or combine slider
+                    // requests from opposite sides of this action.
+                    if !flush_pending(&mut audio_writes, stopping, |write| {
+                        audio_write(write, &mut audio, stopping, &publish)
+                    }) {
+                        continue;
+                    }
+                    with_audio_controller(&mut audio, |a| a.set_mute(&id, muted, stopping))
                 };
                 publish(Event::AudioMute { id, muted, result });
             }
@@ -875,15 +971,25 @@ fn run(commands: Receiver<Command>, stopping: &AtomicBool, publish: impl Fn(Even
                 let result = if trial.is_some() {
                     Err("Finish the display preview first.".into())
                 } else {
-                    for write in writes.drain(..) {
-                        apply_write(write, &publish);
+                    if !flush_pending(&mut writes, stopping, |write| apply_write(write, &publish)) {
+                        continue;
                     }
                     monitors::set_ddc(&id, control, value)
                 };
+                // Color mode can change continuous settings or lock them.
+                // Snapshot the affected monitor's values while controls are
+                // still marked busy, even if the color request returned an
+                // error after doing work. Never scan after an input switch
+                // or during an active display trial.
+                let readback = (trial.is_none()
+                    && !stopping.load(Ordering::Acquire)
+                    && control == crate::ddc_controls::Control::ColorPreset)
+                    .then(|| monitors::ddc_readback(&id));
                 publish(Event::DdcChanged {
                     id,
                     control,
                     result,
+                    readback,
                 });
             }
             Ok(Command::KeepLayout) => {
@@ -898,12 +1004,12 @@ fn run(commands: Receiver<Command>, stopping: &AtomicBool, publish: impl Fn(Even
                             Err(restore_error) => format!("{error} {restore_error}"),
                         })
                     };
-                    publish_finished(result, &publish);
+                    publish_finished(result, stopping, &publish);
                 }
             }
             Ok(Command::RevertLayout) => {
                 if let Some((saved, _)) = trial.take() {
-                    publish_finished(saved.restore(), &publish);
+                    publish_finished(saved.restore(), stopping, &publish);
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}

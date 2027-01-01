@@ -19,6 +19,7 @@ mod geometry;
 const HEADER: &str = "KAIJUS-LAYOUT-PROFILES\t1";
 const SLOTS: usize = 9;
 const ACTIONS: usize = SLOTS + 3;
+const HOTKEY_BASE: i32 = 0x5a00;
 const MAX_FILE: usize = 256 * 1024;
 const MAX_DISPLAYS: usize = 32;
 const MAX_IDENTITY: usize = 2048;
@@ -143,6 +144,17 @@ impl HotkeyChord {
         Ok(chord)
     }
 
+    /// Match the actual WM_HOTKEY virtual key and modifier word. An action
+    /// ID may be reused after rebinding, but a queued old chord must not fire.
+    /// https://learn.microsoft.com/windows/win32/inputdev/wm-hotkey
+    fn matches_notification(self, lparam: isize) -> bool {
+        let expected = u16::from(self.alt) | u16::from(self.ctrl) << 1 | u16::from(self.shift) << 2;
+        let packet = lparam as u32;
+        let modifiers = packet as u16;
+        let key = (packet >> 16) as u16;
+        modifiers == expected && key == self.key
+    }
+
     pub fn label(self) -> String {
         let mut text = String::new();
         for (enabled, name) in [
@@ -208,6 +220,33 @@ impl HotkeyBindings {
         }
         self.chords[index] = chord;
         Ok(())
+    }
+
+    /// Plan registrations for enabled bindings not yet registered. Retry
+    /// never duplicates an already registered ID or quietly rebinds one.
+    fn missing_registrations(
+        &self,
+        registered: &[(i32, HotkeyChord)],
+    ) -> Result<Vec<(i32, HotkeyChord)>, String> {
+        self.validate()?;
+        for &(id, chord) in registered {
+            let index = id
+                .checked_sub(HOTKEY_BASE)
+                .and_then(|index| usize::try_from(index).ok());
+            if index.and_then(|index| self.chords.get(index)) != Some(&Some(chord)) {
+                return Err("Shortcut retry requires the same saved bindings.".into());
+            }
+        }
+        Ok(self
+            .chords
+            .iter()
+            .enumerate()
+            .filter_map(|(index, chord)| {
+                let id = HOTKEY_BASE + index as i32;
+                let chord = (*chord)?;
+                (!registered.iter().any(|&(existing, _)| existing == id)).then_some((id, chord))
+            })
+            .collect())
     }
 
     fn validate(&self) -> Result<(), String> {
@@ -334,7 +373,15 @@ impl ProfileStore {
         self.commit(self.profiles.clone(), bindings)
     }
 
+    fn ensure_current(&self) -> Result<(), String> {
+        if read_bytes(&self.path)? != self.loaded_bytes {
+            return Err("Saved layouts have changed on disk. Refresh before restoring. Nothing was applied.".into());
+        }
+        Ok(())
+    }
+
     pub fn plan(&self, name: &str, current: &[DisplayTile]) -> Result<ProfilePlan, String> {
+        self.ensure_current()?;
         let profile = self
             .profiles
             .iter()
@@ -345,6 +392,7 @@ impl ProfileStore {
 
     pub fn plan_slot(&self, slot: usize, current: &[DisplayTile]) -> Result<ProfilePlan, String> {
         HotkeyAction::Restore(slot).index()?;
+        self.ensure_current()?;
         let profile = self
             .profiles
             .iter()
@@ -358,6 +406,13 @@ impl ProfileStore {
         profiles: Vec<LayoutProfile>,
         bindings: HotkeyBindings,
     ) -> Result<(), String> {
+        if profiles == self.profiles && bindings == self.bindings {
+            return if read_bytes(&self.path)? == self.loaded_bytes {
+                Ok(())
+            } else {
+                Err("Saved layouts have changed on disk. Refresh before editing. Nothing was overwritten.".into())
+            };
+        }
         let data = encode(&profiles, &bindings);
         // Validate the exact data before replacing anything on disk.
         if data.len() > MAX_FILE || decode(&data)? != (profiles.clone(), bindings.clone()) {
@@ -767,14 +822,12 @@ fn decode(data: &str) -> Result<(Vec<LayoutProfile>, HotkeyBindings), String> {
 #[cfg(windows)]
 pub struct Hotkeys {
     window: windows_sys::Win32::Foundation::HWND,
-    registered: Vec<i32>,
+    registered: Vec<(i32, HotkeyChord)>,
     failures: Vec<String>,
 }
 
 #[cfg(windows)]
 impl Hotkeys {
-    const BASE: i32 = 0x5a00;
-
     pub fn register(window: windows_sys::Win32::Foundation::HWND) -> Self {
         Self::register_configured(window, &HotkeyBindings::default())
     }
@@ -783,50 +836,62 @@ impl Hotkeys {
         window: windows_sys::Win32::Foundation::HWND,
         bindings: &HotkeyBindings,
     ) -> Self {
-        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-            MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey,
-        };
         let mut result = Self {
             window,
             registered: Vec::new(),
             failures: Vec::new(),
         };
-        if window.is_null() {
-            result
-                .failures
+        result.retry_unavailable(bindings);
+        result
+    }
+
+    /// A previous conflict may disappear while the app is running. Retry
+    /// failed registrations on a profile refresh, without dropping any of
+    /// our currently working shortcut registrations.
+    pub fn retry_unavailable(&mut self, bindings: &HotkeyBindings) {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey,
+        };
+        self.failures.clear();
+        if self.window.is_null() {
+            self.failures
                 .push("Global shortcuts require the dashboard window.".into());
-            return result;
+            return;
         }
-        if let Err(error) = bindings.validate() {
-            result.failures.push(error);
-            return result;
-        }
-        for (index, chord) in bindings.chords.iter().enumerate() {
-            let Some(chord) = chord else { continue };
-            let id = Self::BASE + index as i32;
+        let missing = match bindings.missing_registrations(&self.registered) {
+            Ok(missing) => missing,
+            Err(error) => {
+                self.failures.push(error);
+                return;
+            }
+        };
+        for (id, chord) in missing {
             let modifiers = MOD_NOREPEAT
                 | if chord.ctrl { MOD_CONTROL } else { 0 }
                 | if chord.alt { MOD_ALT } else { 0 }
                 | if chord.shift { MOD_SHIFT } else { 0 };
-            if unsafe { RegisterHotKey(window, id, modifiers, u32::from(chord.key)) } != 0 {
-                result.registered.push(id);
+            if unsafe { RegisterHotKey(self.window, id, modifiers, u32::from(chord.key)) } != 0 {
+                self.registered.push((id, chord));
             } else {
-                result.failures.push(format!(
-                    "{} is unavailable ({}). Use the dashboard controls instead.",
+                self.failures.push(format!(
+                    "{} is unavailable ({}). Retry with Refresh or use dashboard controls.",
                     chord.label(),
                     io::Error::last_os_error()
                 ));
             }
         }
-        result
     }
 
-    pub fn action(&self, id: usize) -> Option<HotkeyAction> {
+    pub fn action(&self, id: usize, lparam: isize) -> Option<HotkeyAction> {
         let id = i32::try_from(id).ok()?;
-        if !self.registered.contains(&id) {
+        let (_, chord) = self
+            .registered
+            .iter()
+            .find(|(registered, _)| *registered == id)?;
+        if !chord.matches_notification(lparam) {
             return None;
         }
-        Some(HotkeyAction::at((id - Self::BASE) as usize))
+        Some(HotkeyAction::at((id - HOTKEY_BASE) as usize))
     }
 
     pub fn failures(&self) -> &[String] {
@@ -838,7 +903,7 @@ impl Hotkeys {
 impl Drop for Hotkeys {
     fn drop(&mut self) {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::UnregisterHotKey;
-        for id in self.registered.drain(..) {
+        for (id, _) in self.registered.drain(..) {
             unsafe { UnregisterHotKey(self.window, id) };
         }
     }
@@ -1083,6 +1148,107 @@ mod tests {
         );
         assert_eq!(fs::read(tmp.file()).unwrap(), b"UNSUPPORTED PROFILE DATA");
         assert_eq!(writer.profiles().len(), 1);
+    }
+
+    #[test]
+    fn stale_saved_layout_cannot_be_restored_by_name_or_shortcut() {
+        let tmp = TempDir::new();
+        let mut stale = ProfileStore::load(tmp.file()).unwrap();
+        stale.save("Desk", &desktop()).unwrap();
+        assert!(stale.plan_slot(1, &desktop()).is_ok());
+        let mut other = ProfileStore::load(tmp.file()).unwrap();
+        other.remove("Desk").unwrap();
+        other.save("Different setup", &desktop()).unwrap();
+        let replacement = fs::read(tmp.file()).unwrap();
+        assert!(
+            stale
+                .plan("Desk", &desktop())
+                .unwrap_err()
+                .contains("Refresh")
+        );
+        assert!(
+            stale
+                .plan_slot(1, &desktop())
+                .unwrap_err()
+                .contains("Refresh")
+        );
+        assert_eq!(fs::read(tmp.file()).unwrap(), replacement);
+        assert!(other.plan_slot(1, &desktop()).is_ok());
+    }
+
+    #[test]
+    fn rebound_hotkey_rejects_old_or_mismatched_message_chord() {
+        let previous = HotkeyChord::parse("Ctrl+Shift+F2").unwrap();
+        let changed = HotkeyChord::parse("Alt+Shift+F4").unwrap();
+        let packet = |mods: u16, key: u16| ((u32::from(key) << 16) | u32::from(mods)) as isize;
+        let old_event = packet(0x0006, 0x71);
+        let new_event = packet(0x0005, 0x73);
+        assert!(previous.matches_notification(old_event));
+        assert!(changed.matches_notification(new_event));
+        assert!(!changed.matches_notification(old_event));
+        assert!(!previous.matches_notification(new_event));
+        assert!(!changed.matches_notification(packet(0x000d, 0x73))); // WIN added
+        assert!(!changed.matches_notification(packet(0x0005, 0x71))); // old key
+        assert!(!changed.matches_notification(packet(0x0006, 0x73))); // old modifiers
+        assert!(!changed.matches_notification(0));
+    }
+
+    #[test]
+    fn idempotent_profile_save_preserves_exact_legacy_bytes() {
+        let tmp = TempDir::new();
+        let path = tmp.file();
+        let mut writer = ProfileStore::load(path.clone()).unwrap();
+        let binding = writer.bindings().get(HotkeyAction::Restore(1));
+        writer
+            .set_binding(HotkeyAction::Restore(1), binding)
+            .unwrap();
+        assert!(!path.exists());
+        writer.save("Desk", &desktop()).unwrap();
+        let legacy = fs::read_to_string(&path).unwrap().replace('\n', "\r\n");
+        fs::write(&path, &legacy).unwrap();
+        let mut cached = ProfileStore::load(path.clone()).unwrap();
+        cached.save("Desk", &desktop()).unwrap();
+        cached
+            .set_binding(HotkeyAction::Restore(1), binding)
+            .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), legacy.as_bytes());
+        let mut other = ProfileStore::load(path.clone()).unwrap();
+        other.save("Travel", &desktop()).unwrap();
+        let changed = fs::read(&path).unwrap();
+        assert!(cached.save("Desk", &desktop()).is_err());
+        assert!(
+            cached
+                .set_binding(HotkeyAction::Restore(1), binding)
+                .is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), changed);
+    }
+
+    #[test]
+    fn registration_retry_only_attempts_missing_enabled_unchanged_chords() {
+        let mut bindings = HotkeyBindings::default();
+        bindings.set(HotkeyAction::Restore(2), None).unwrap();
+        let initial = bindings.missing_registrations(&[]).unwrap();
+        assert_eq!(initial.len(), ACTIONS - 1);
+        let conflicted = initial[2];
+        let registered: Vec<_> = initial
+            .iter()
+            .copied()
+            .filter(|v| *v != conflicted)
+            .collect();
+        assert_eq!(
+            bindings.missing_registrations(&registered).unwrap(),
+            vec![conflicted]
+        );
+        assert!(bindings.missing_registrations(&initial).unwrap().is_empty());
+        let mut changed = bindings.clone();
+        changed
+            .set(
+                HotkeyAction::Restore(1),
+                Some(HotkeyChord::parse("Ctrl+Shift+F1").unwrap()),
+            )
+            .unwrap();
+        assert!(changed.missing_registrations(&registered).is_err());
     }
 
     #[test]

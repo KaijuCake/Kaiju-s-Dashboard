@@ -112,11 +112,11 @@ fn transport(v: &str) -> Transport {
 
 /// Parse a bounded v1 snapshot, validating both independent freshness signals.
 /// Empty, malformed, unsupported, or stale input is not a usable provider.
-pub fn parse_snapshot(
+fn parse_snapshot_with_deadline(
     bytes: &[u8],
     modified: SystemTime,
     now: SystemTime,
-) -> Option<Vec<PeripheralDevice>> {
+) -> Option<(Vec<PeripheralDevice>, SystemTime)> {
     if bytes.is_empty() || bytes.len() > MAX_BYTES || !fresh(now, modified) {
         return None;
     }
@@ -129,6 +129,11 @@ pub fn parse_snapshot(
         return None;
     }
     let age = now.duration_since(updated).ok()?;
+    // The local read does not reset the upstream clock. Retain the oldest
+    // current evidence deadline; expiry also invalidates companion inventory.
+    let mut deadline = modified
+        .checked_add(MAX_AGE)?
+        .min(updated.checked_add(MAX_AGE)?);
     let entries = doc["devices"].as_array()?;
     if entries.len() > MAX_DEVICES {
         return None;
@@ -194,6 +199,21 @@ pub fn parse_snapshot(
             };
             let current =
                 state == "current" && live && connected && !asleep && recent && receipt_valid;
+            if current {
+                let reported_receipt = updated.checked_sub(reading_age?)?;
+                let reported_deadline = reported_receipt.checked_add(MAX_AGE)?;
+                // The timestamp, if supplied, might imply up to one fewer
+                // second remaining due to age rounding. Use the earlier.
+                let receipt_deadline = entry
+                    .get("last_reading_at")
+                    .and_then(Value::as_str)
+                    .and_then(utc_timestamp)
+                    .and_then(|receipt| receipt.checked_add(MAX_AGE));
+                deadline = deadline.min(reported_deadline);
+                if let Some(receipt_deadline) = receipt_deadline {
+                    deadline = deadline.min(receipt_deadline);
+                }
+            }
             let battery = if current && (0..=100).contains(&percent) {
                 Some(percent as u8)
             } else {
@@ -227,12 +247,24 @@ pub fn parse_snapshot(
         };
         devices.push(device);
     }
-    (!devices.is_empty()).then_some(devices)
+    (!devices.is_empty()).then_some((devices, deadline))
+}
+
+#[cfg(test)]
+fn parse_snapshot(
+    bytes: &[u8],
+    modified: SystemTime,
+    now: SystemTime,
+) -> Option<Vec<PeripheralDevice>> {
+    parse_snapshot_with_deadline(bytes, modified, now).map(|(rows, _)| rows)
 }
 
 /// Read only a regular local file; cap bytes before parsing and recheck freshness
 /// after reading. No executable fallback or alternate search paths.
-pub fn read_path(path: &Path, now: SystemTime) -> Option<Vec<PeripheralDevice>> {
+fn read_path_with_deadline(
+    path: &Path,
+    now: SystemTime,
+) -> Option<(Vec<PeripheralDevice>, SystemTime)> {
     let metadata = fs::symlink_metadata(path).ok()?;
     if !metadata.file_type().is_file()
         || metadata.len() > MAX_BYTES as u64
@@ -258,12 +290,21 @@ pub fn read_path(path: &Path, now: SystemTime) -> Option<Vec<PeripheralDevice>> 
     {
         return None;
     }
-    parse_snapshot(&bytes, modified, now)
+    parse_snapshot_with_deadline(&bytes, modified, now)
+}
+
+#[cfg(test)]
+fn read_path(path: &Path, now: SystemTime) -> Option<Vec<PeripheralDevice>> {
+    read_path_with_deadline(path, now).map(|(rows, _)| rows)
 }
 
 #[cfg(windows)]
-pub fn read_default() -> Option<Vec<PeripheralDevice>> {
-    use std::path::{Component, PathBuf, Prefix};
+pub fn read_default() -> Option<crate::peripherals::PeripheralSnapshot> {
+    use crate::peripherals::PeripheralSnapshot;
+    use std::{
+        path::{Component, PathBuf, Prefix},
+        time::Instant,
+    };
     let path = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
     // No remote UNC path or relative path; only an ordinary absolute local drive.
     if !path.is_absolute()
@@ -271,10 +312,15 @@ pub fn read_default() -> Option<Vec<PeripheralDevice>> {
     {
         return None;
     }
-    read_path(
-        &path.join("WirelessBattery").join("status.json"),
-        SystemTime::now(),
-    )
+    // Convert the upstream absolute timestamp into a monotonic deadline at
+    // the start of this read; device/queue latency and clock changes cannot
+    // manufacture a new validity window before UI receives the snapshot.
+    let started = Instant::now();
+    let now = SystemTime::now();
+    let (rows, expires) =
+        read_path_with_deadline(&path.join("WirelessBattery").join("status.json"), now)?;
+    let deadline = started.checked_add(expires.duration_since(now).ok()?)?;
+    Some(PeripheralSnapshot::ready(rows).with_source_deadline(deadline))
 }
 
 #[cfg(test)]
@@ -309,6 +355,37 @@ mod tests {
         assert_eq!(device.charging, Some(false));
         assert!(device.container_id.is_none());
     }
+    #[test]
+    fn accepted_export_retains_remaining_lifetime_not_another_poll_window() {
+        let mut aged = row();
+        // File generated 1 min ago; measurement was a further 119s old.
+        aged["reading_age_seconds"] = json!(119);
+        aged["last_reading_at"] = json!("2026-12-31T11:57:01Z");
+        let data = serde_json::to_vec(&document(vec![row(), {
+            aged["key"] = json!("receiver:mouse-2");
+            aged
+        }]))
+        .unwrap();
+        let (rows, expiry) =
+            parse_snapshot_with_deadline(&data, now() - Duration::from_secs(60), now()).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|device| device.battery == Some(0)));
+        assert_eq!(
+            expiry.duration_since(now()).unwrap(),
+            Duration::from_secs(1)
+        );
+
+        // Re-checking the same untouched export half a second later cannot
+        // extend the source to a new 180-second window.
+        let (_, repeated) = parse_snapshot_with_deadline(
+            &data,
+            now() - Duration::from_secs(60),
+            now() + Duration::from_millis(500),
+        )
+        .unwrap();
+        assert_eq!(repeated, expiry);
+    }
+
     #[test]
     fn stale_future_or_invalid_document_falls_back() {
         let v = document(vec![row()]);

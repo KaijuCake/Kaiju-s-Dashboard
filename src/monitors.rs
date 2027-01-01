@@ -28,16 +28,30 @@ use windows_sys::Win32::{
     UI::WindowsAndMessaging::MONITORINFOF_PRIMARY,
 };
 
-use crate::ddc_controls::{self, Change, Control, Controls, Device, MAX_CAPABILITIES};
+use crate::ddc_controls::{
+    self, Change, ContinuousValue, Control, Controls, Device, MAX_CAPABILITIES,
+};
 use crate::model::{Monitor, Setting};
+
+#[path = "monitor_route.rs"]
+mod monitor_route;
+#[path = "panel_brightness.rs"]
+mod panel_brightness;
+use monitor_route::{RouteIdentity, RouteSignature, same_inventory, wide_identity};
 
 const BRIGHTNESS: u8 = 0x10;
 const CONTRAST: u8 = 0x12;
 const VOLUME: u8 = 0x62;
 
 pub fn list() -> Result<Vec<Monitor>, String> {
-    let targets = active_targets()?;
-    let panel_brightness = if targets.iter().any(|target| target.internal) {
+    let inventory = active_targets()?;
+    let before = inventory.identity_snapshot();
+    let paths_before = inventory.paths;
+    let targets = inventory.targets;
+    let panel_brightness = if targets
+        .iter()
+        .any(|target| target.internal && target.route.available)
+    {
         panel::read_all().unwrap_or_default()
     } else {
         Vec::new()
@@ -53,27 +67,50 @@ pub fn list() -> Result<Vec<Monitor>, String> {
             .or_default() += 1;
     }
     let mut seen = std::collections::HashSet::new();
-    Ok(targets
+    let monitors: Vec<_> = targets
         .into_iter()
         .filter(|target| seen.insert(target.monitor.id.to_ascii_uppercase()))
         .map(|target| {
             let mut monitor = target.monitor;
-            if identity_counts.get(&monitor.id.to_ascii_uppercase()) != Some(&1) {
+            if !target.route.available
+                || identity_counts.get(&monitor.id.to_ascii_uppercase()) != Some(&1)
+            {
                 return monitor;
             }
             if target.internal {
-                monitor.brightness = panel_brightness
-                    .iter()
-                    .find(|(instance, _)| panel::matches(&monitor.id, instance))
-                    .map(|(_, brightness)| *brightness);
+                monitor.brightness =
+                    panel_brightness::unique_match(&monitor.id, panel_brightness.iter().cloned())
+                        .ok()
+                        .flatten()
+                        .and_then(|(_, brightness)| u8::try_from(brightness).ok())
+                        .filter(|&brightness| brightness <= 100);
             } else if let Some(physical) = target.ddc_handle.and_then(PhysicalMonitor::open) {
-                monitor.brightness = physical.read(BRIGHTNESS).map(DdcValue::percent);
-                monitor.volume = physical.read(VOLUME).map(DdcValue::percent);
-                monitor.contrast = physical.read(CONTRAST).map(DdcValue::percent);
+                monitor.brightness = physical.read(BRIGHTNESS).map(ContinuousValue::percent);
+                monitor.volume = physical.read(VOLUME).map(ContinuousValue::percent);
+                monitor.contrast = physical.read(CONTRAST).map(ContinuousValue::percent);
             }
             monitor
         })
-        .collect())
+        .collect();
+    // WMI and DDC/CI reads can be slow. Never publish values captured
+    // against a stale topology, even if a READ itself happened to succeed.
+    let after = active_targets()?;
+    if !same_inventory(&paths_before, &after.paths)
+        || !same_inventory(&before, &after.identity_snapshot())
+    {
+        return Err("The display configuration changed while reading monitor values. Refresh to get current controls.".into());
+    }
+    if monitors.iter().any(|m| {
+        (m.brightness.is_some() || m.volume.is_some() || m.contrast.is_some())
+            && after.targets.iter().any(|t| {
+                t.monitor.id.eq_ignore_ascii_case(&m.id)
+                    && !t.internal
+                    && !t.ddc_handle.is_some_and(PhysicalMonitor::single)
+            })
+    }) {
+        return Err("A monitor's hardware control route changed while reading its values. Refresh to get current controls.".into());
+    }
+    Ok(monitors)
 }
 
 pub fn set(id: &str, setting: Setting, percent: u8) -> Result<u8, String> {
@@ -82,10 +119,11 @@ pub fn set(id: &str, setting: Setting, percent: u8) -> Result<u8, String> {
     }
 
     let target = target_by_id(id)?;
+    let expected = target.identity();
 
     if target.internal {
         return match setting {
-            Setting::Brightness => panel::set_brightness(&target.monitor.id, percent),
+            Setting::Brightness => panel::set_brightness(&expected, percent),
             _ => Err("This control is unavailable on the built-in display.".into()),
         };
     }
@@ -105,31 +143,35 @@ pub fn set(id: &str, setting: Setting, percent: u8) -> Result<u8, String> {
         .read(code)
         .ok_or("This monitor did not return a value for that control.")?;
     let new_value = value.raw_from_percent(percent);
-    if new_value == value.current {
+    // Even a no-op must still refer to the same live target when a slow
+    // driver finishes its read; never return a stale confirmed readback.
+    ensure_same_route(&expected)?;
+    if new_value == value.current() {
         return Ok(value.percent());
     }
-    ensure_same_route(&target.monitor.id, &target.monitor.device_name, logical)?;
     physical.write(code, new_value)?;
     // Some firmware acknowledges a write while in a locked color mode, or
     // rounds the request. Keep the optimistic slider tied to a real readback.
     let observed = physical.read(code);
-    if observed
-        .as_ref()
-        .is_some_and(|value| value.current == new_value)
-    {
-        return Ok(observed.expect("readback checked").percent());
+    ensure_same_route(&expected)?;
+    if let Some(actual) = observed {
+        actual.same_range(value)?;
+        if actual.current() == new_value {
+            return Ok(actual.percent());
+        }
     }
     std::thread::sleep(std::time::Duration::from_millis(75));
     let actual = physical.read(code)
         .ok_or("The monitor accepted the request but did not confirm its value. Refresh the display to check.")?;
-    actual.confirmed_percent(value.current, new_value)
+    ensure_same_route(&expected)?;
+    actual.confirmed_percent(value, new_value)
 }
 
 /// On-demand only: fetching capabilities can take seconds on some DDC drivers.
 /// Do not call this while a Windows layout preview is awaiting confirmation.
 pub fn ddc_controls(id: &str) -> Result<Controls, String> {
     let device = DdcDevice::open(id)?;
-    Ok(ddc_controls::inspect(&device))
+    ddc_controls::inspect(&device)
 }
 
 /// Discrete input/preset values must be fresh, firmware-advertised choices.
@@ -140,8 +182,31 @@ pub fn set_ddc(id: &str, control: Control, value: u8) -> Result<Change, String> 
     ddc_controls::change(&device, control, value)
 }
 
+/// A color-mode change can alter brightness, contrast and speaker gain,
+/// including whether the monitor allows those controls at all. Refresh only
+/// the affected hardware; this is never used after an input switch.
+pub fn ddc_readback(id: &str) -> Result<Monitor, String> {
+    let target = target_by_id(id)?;
+    let expected = target.identity();
+    if target.internal {
+        return Err("Hardware color presets are unavailable on this built-in display.".into());
+    }
+    let logical = target
+        .ddc_handle
+        .ok_or("Monitor controls are unavailable for this display configuration.")?;
+    let physical = PhysicalMonitor::open(logical)
+        .ok_or("Monitor controls are unavailable for this display configuration.")?;
+    let mut monitor = target.monitor;
+    monitor.brightness = physical.read(BRIGHTNESS).map(ContinuousValue::percent);
+    monitor.volume = physical.read(VOLUME).map(ContinuousValue::percent);
+    monitor.contrast = physical.read(CONTRAST).map(ContinuousValue::percent);
+    ensure_same_route(&expected)?;
+    Ok(monitor)
+}
+
 fn target_by_id(id: &str) -> Result<ActiveTarget, String> {
     let mut matches = active_targets()?
+        .targets
         .into_iter()
         .filter(|target| target.monitor.id.eq_ignore_ascii_case(id));
     let target = matches
@@ -150,17 +215,16 @@ fn target_by_id(id: &str) -> Result<ActiveTarget, String> {
     if matches.next().is_some() {
         return Err("Windows reported duplicate physical monitor identities. Controls are unavailable for this display configuration.".into());
     }
+    if !target.route.available {
+        return Err("The display is no longer connected.".into());
+    }
     Ok(target)
 }
 
-fn ensure_same_route(id: &str, device_name: &str, logical: HMONITOR) -> Result<(), String> {
-    let current = target_by_id(id)?;
-    if current.internal
-        || current.ddc_handle != Some(logical)
-        || !current
-            .monitor
-            .device_name
-            .eq_ignore_ascii_case(device_name)
+fn ensure_same_route(expected: &RouteIdentity) -> Result<(), String> {
+    let current = target_by_id(&expected.id)?;
+    if current.identity() != *expected
+        || (!expected.internal && !current.ddc_handle.is_some_and(PhysicalMonitor::single))
     {
         return Err(
             "The display configuration changed. Reopen its controls before making a change.".into(),
@@ -170,9 +234,7 @@ fn ensure_same_route(id: &str, device_name: &str, logical: HMONITOR) -> Result<(
 }
 
 struct DdcDevice {
-    id: String,
-    device_name: String,
-    logical: HMONITOR,
+    expected: RouteIdentity,
     physical: PhysicalMonitor,
 }
 
@@ -190,31 +252,42 @@ impl DdcDevice {
         let physical = PhysicalMonitor::open(logical)
             .ok_or("Monitor controls are unavailable for this display configuration.")?;
         Ok(Self {
-            id: target.monitor.id,
-            device_name: target.monitor.device_name,
-            logical,
+            expected: target.identity(),
             physical,
         })
     }
 }
 
 impl Device for DdcDevice {
+    fn validate(&self) -> Result<(), String> {
+        ensure_same_route(&self.expected)
+    }
+
     fn capabilities(&self) -> Result<String, String> {
-        self.physical.capabilities()
+        ensure_same_route(&self.expected)?;
+        let capabilities = self.physical.capabilities()?;
+        // Capabilities may take seconds to fetch. A stale table must not
+        // enable writes or even present obsolete choices to the user.
+        ensure_same_route(&self.expected)?;
+        Ok(capabilities)
     }
 
     fn read(&self, control: Control) -> Option<u8> {
         // The maximum field is undefined for a non-continuous VCP code.
         // Do not treat an input/preset enumeration as a percentage.
-        self.physical
+        ensure_same_route(&self.expected).ok()?;
+        let current = self
+            .physical
             .raw_read(control.code())
-            .and_then(|(current, _)| u8::try_from(current).ok())
+            .and_then(|(current, _)| u8::try_from(current).ok())?;
+        ensure_same_route(&self.expected).ok()?;
+        Some(current)
     }
 
     fn write(&self, control: Control, value: u8) -> Result<(), String> {
         // Capability reads may have taken seconds. Re-check the physical
         // display's route before a discrete write; never act on a stale source.
-        ensure_same_route(&self.id, &self.device_name, self.logical)?;
+        ensure_same_route(&self.expected)?;
         self.physical.write(control.code(), u32::from(value))
     }
 
@@ -225,13 +298,57 @@ impl Device for DdcDevice {
 
 struct ActiveTarget {
     monitor: Monitor,
+    route: RouteSignature,
     internal: bool,
     ddc_handle: Option<HMONITOR>,
 }
 
-fn active_targets() -> Result<Vec<ActiveTarget>, String> {
+impl ActiveTarget {
+    fn identity(&self) -> RouteIdentity {
+        RouteIdentity {
+            id: self.monitor.id.to_ascii_uppercase(),
+            device_name: self.monitor.device_name.to_ascii_uppercase(),
+            route: self.route,
+            logical_handle: self.ddc_handle.map(|handle| handle as usize),
+            internal: self.internal,
+            primary: self.monitor.primary,
+        }
+    }
+}
+
+struct ActiveInventory {
+    paths: Vec<RouteSignature>,
+    targets: Vec<ActiveTarget>,
+}
+impl ActiveInventory {
+    fn identity_snapshot(&self) -> Vec<RouteIdentity> {
+        self.targets.iter().map(ActiveTarget::identity).collect()
+    }
+}
+
+fn route_signature(path: &DISPLAYCONFIG_PATH_INFO) -> RouteSignature {
+    let source = path.sourceInfo;
+    let target = path.targetInfo;
+    RouteSignature {
+        source: (
+            source.adapterId.HighPart,
+            source.adapterId.LowPart,
+            source.id,
+        ),
+        target: (
+            target.adapterId.HighPart,
+            target.adapterId.LowPart,
+            target.id,
+        ),
+        technology: target.outputTechnology,
+        available: target.targetAvailable != 0,
+    }
+}
+
+fn active_targets() -> Result<ActiveInventory, String> {
     let paths = query_active_paths()?;
-    let mut displays = HashMap::<String, LogicalDisplay>::new();
+    let path_signatures = paths.iter().map(route_signature).collect();
+    let mut displays = HashMap::<String, Option<LogicalDisplay>>::new();
     let success = unsafe {
         EnumDisplayMonitors(
             null_mut(),
@@ -267,12 +384,15 @@ fn active_targets() -> Result<Vec<ActiveTarget>, String> {
             },
             ..Default::default()
         };
-        if unsafe { DisplayConfigGetDeviceInfo(from_mut(&mut source).cast()) }
-            != ERROR_SUCCESS as i32
-        {
-            continue;
+        let source_result = unsafe { DisplayConfigGetDeviceInfo(from_mut(&mut source).cast()) };
+        if source_result != ERROR_SUCCESS as i32 {
+            return Err(format!(
+                "Windows could not confirm a display source ({}). Refresh the monitor list.",
+                io::Error::from_raw_os_error(source_result)
+            ));
         }
-        let device_name = wide_string(&source.viewGdiDeviceName);
+        let device_name = wide_identity(&source.viewGdiDeviceName)
+            .ok_or("Windows returned an invalid display source identifier.")?;
         let source_key = device_name.to_ascii_uppercase();
         *source_counts.entry(source_key.clone()).or_insert(0) += 1;
 
@@ -285,19 +405,28 @@ fn active_targets() -> Result<Vec<ActiveTarget>, String> {
             },
             ..Default::default()
         };
-        if unsafe { DisplayConfigGetDeviceInfo(from_mut(&mut target).cast()) }
-            != ERROR_SUCCESS as i32
-        {
-            continue;
+        let target_result = unsafe { DisplayConfigGetDeviceInfo(from_mut(&mut target).cast()) };
+        if target_result != ERROR_SUCCESS as i32 {
+            return Err(format!(
+                "Windows could not confirm a display target ({}). Refresh the monitor list.",
+                io::Error::from_raw_os_error(target_result)
+            ));
         }
 
-        let id = wide_string(&target.monitorDevicePath);
-        if id.is_empty() {
+        // A virtual/forced target may have no PnP interface at all. It
+        // remains in the route-count/signature inventory but is not a
+        // hardware control target.
+        if target.monitorDevicePath.first() == Some(&0) {
             continue;
         }
+        let id = wide_identity(&target.monitorDevicePath)
+            .ok_or("Windows returned an invalid monitor device identifier.")?;
 
         let (connection, internal) = connection_label(target.outputTechnology);
-        let friendly_name = wide_string(&target.monitorFriendlyDeviceName);
+        let friendly_name: String = wide_string(&target.monitorFriendlyDeviceName)
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect();
         let name = if friendly_name.trim().is_empty() {
             if internal {
                 "Built-in display".into()
@@ -308,7 +437,8 @@ fn active_targets() -> Result<Vec<ActiveTarget>, String> {
             friendly_name
         };
 
-        let display = displays.get(&source_key);
+        let display = displays.get(&source_key).and_then(Option::as_ref);
+        let route = route_signature(&path);
         targets.push(ActiveTarget {
             monitor: Monitor {
                 id,
@@ -320,12 +450,14 @@ fn active_targets() -> Result<Vec<ActiveTarget>, String> {
                 volume: None,
                 contrast: None,
             },
+            route,
             internal,
-            ddc_handle: if route_counts.get(&(
-                path.sourceInfo.adapterId.HighPart,
-                path.sourceInfo.adapterId.LowPart,
-                path.sourceInfo.id,
-            )) == Some(&1)
+            ddc_handle: if route.available
+                && route_counts.get(&(
+                    path.sourceInfo.adapterId.HighPart,
+                    path.sourceInfo.adapterId.LowPart,
+                    path.sourceInfo.id,
+                )) == Some(&1)
             {
                 display.map(|display| display.handle)
             } else {
@@ -340,7 +472,10 @@ fn active_targets() -> Result<Vec<ActiveTarget>, String> {
             target.ddc_handle = None;
         }
     }
-    Ok(targets)
+    Ok(ActiveInventory {
+        paths: path_signatures,
+        targets,
+    })
 }
 
 fn query_active_paths() -> Result<Vec<DISPLAYCONFIG_PATH_INFO>, String> {
@@ -357,6 +492,10 @@ fn query_active_paths() -> Result<Vec<DISPLAYCONFIG_PATH_INFO>, String> {
             ));
         }
 
+        // Fail closed rather than allocate unbounded driver-provided sizes.
+        if path_count > 256 || mode_count > 2048 {
+            return Err("Windows returned an unreasonable active display path count.".into());
+        }
         let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
         let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
         let result = unsafe {
@@ -379,6 +518,9 @@ fn query_active_paths() -> Result<Vec<DISPLAYCONFIG_PATH_INFO>, String> {
             ));
         }
 
+        if path_count as usize > paths.len() || mode_count as usize > modes.len() {
+            return Err("Windows returned an inconsistent active display path count.".into());
+        }
         paths.truncate(path_count as usize);
         return Ok(paths);
     }
@@ -401,14 +543,18 @@ unsafe extern "system" fn collect_display(
 
     // EnumDisplayMonitors calls this synchronously with the live map supplied above.
     if unsafe { GetMonitorInfoW(monitor, from_mut(&mut info).cast()) } != 0 {
-        let displays = unsafe { &mut *(context as *mut HashMap<String, LogicalDisplay>) };
-        displays.insert(
-            wide_string(&info.szDevice).to_ascii_uppercase(),
-            LogicalDisplay {
-                handle: monitor,
-                primary: info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
-            },
-        );
+        let displays = unsafe { &mut *(context as *mut HashMap<String, Option<LogicalDisplay>>) };
+        if let Some(name) = wide_identity(&info.szDevice) {
+            displays
+                .entry(name.to_ascii_uppercase())
+                .and_modify(|entry| *entry = None)
+                .or_insert_with(|| {
+                    Some(LogicalDisplay {
+                        handle: monitor,
+                        primary: info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
+                    })
+                });
+        }
     }
     1
 }
@@ -443,18 +589,20 @@ fn connection_label(technology: DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY) -> (&'sta
 struct PhysicalMonitor(HANDLE);
 
 impl PhysicalMonitor {
-    fn open(monitor: HMONITOR) -> Option<Self> {
+    fn single(monitor: HMONITOR) -> bool {
         let mut count = 0;
-        if unsafe { GetNumberOfPhysicalMonitorsFromHMONITOR(monitor, &mut count) } == 0
-            || count != 1
-        {
+        unsafe { GetNumberOfPhysicalMonitorsFromHMONITOR(monitor, &mut count) != 0 && count == 1 }
+    }
+
+    fn open(monitor: HMONITOR) -> Option<Self> {
+        if !Self::single(monitor) {
             return None;
         }
         // Keep the packed Windows structure aligned for display drivers that read the handle in place.
         #[repr(C, align(8))]
         struct PhysicalMonitorBuffer(PHYSICAL_MONITOR);
         let mut physical = PhysicalMonitorBuffer(PHYSICAL_MONITOR::default());
-        let opened = unsafe { GetPhysicalMonitorsFromHMONITOR(monitor, count, &mut physical.0) };
+        let opened = unsafe { GetPhysicalMonitorsFromHMONITOR(monitor, 1, &mut physical.0) };
         // A driver can open a physical monitor successfully with a zero-valued token.
         // Feature probes decide whether that token supports DDC/CI.
         if opened == 0 {
@@ -473,9 +621,9 @@ impl PhysicalMonitor {
         (read != 0 && kind == MC_SET_PARAMETER).then_some((current, maximum))
     }
 
-    fn read(&self, code: u8) -> Option<DdcValue> {
+    fn read(&self, code: u8) -> Option<ContinuousValue> {
         let (current, maximum) = self.raw_read(code)?;
-        (maximum > 0 && current <= maximum).then_some(DdcValue { current, maximum })
+        ContinuousValue::new(current, maximum)
     }
 
     fn write(&self, code: u8, value: u32) -> Result<(), String> {
@@ -520,31 +668,13 @@ impl Drop for PhysicalMonitor {
     }
 }
 
-struct DdcValue {
-    current: u32,
-    maximum: u32,
-}
-
-impl DdcValue {
-    fn percent(self) -> u8 {
-        let maximum = u64::from(self.maximum);
-        ((u64::from(self.current) * 100 + maximum / 2) / maximum) as u8
-    }
-
-    fn confirmed_percent(self, previous_raw: u32, requested_raw: u32) -> Result<u8, String> {
-        if previous_raw != requested_raw && self.current == previous_raw {
-            return Err("The monitor acknowledged the request but left the control unchanged. Check whether its current mode locks this setting.".into());
-        }
-        Ok(self.percent())
-    }
-
-    fn raw_from_percent(&self, percent: u8) -> u32 {
-        ((u64::from(self.maximum) * u64::from(percent) + 50) / 100) as u32
-    }
-}
-
 mod panel {
-    use std::{mem::ManuallyDrop, ptr::null_mut};
+    use super::{RouteIdentity, ensure_same_route, panel_brightness};
+    use std::{
+        mem::ManuallyDrop,
+        ptr::null_mut,
+        time::{Duration, Instant},
+    };
 
     use windows::{
         Win32::System::{
@@ -559,7 +689,8 @@ mod panel {
             },
             Wmi::{
                 IEnumWbemClassObject, IWbemClassObject, IWbemLocator, IWbemServices,
-                WBEM_FLAG_FORWARD_ONLY, WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_GENERIC_FLAG_TYPE,
+                WBEM_FLAG_CONNECT_USE_MAX_WAIT, WBEM_FLAG_FORWARD_ONLY,
+                WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_GENERIC_FLAG_TYPE, WBEM_S_FALSE,
                 WBEM_S_TIMEDOUT, WbemLocator,
             },
         },
@@ -568,87 +699,111 @@ mod panel {
 
     const RPC_C_AUTHN_WINNT: u32 = 10;
     const RPC_C_AUTHZ_NONE: u32 = 0;
+    const MAX_WMI_ROWS: usize = 128;
+    const ENUMERATION_WAIT: Duration = Duration::from_secs(3);
 
-    pub(super) fn matches(device_path: &str, instance: &str) -> bool {
-        let Some(interface) = device_path.strip_prefix(r"\\?\") else {
-            return false;
-        };
-        let Some((pnp_path, _)) = interface.rsplit_once("#{") else {
-            return false;
-        };
-        let instance_name = instance
-            .rsplit_once('_')
-            .filter(|(_, suffix)| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
-            .map_or(instance, |(name, _)| name);
-        pnp_path
-            .replace('#', "\\")
-            .eq_ignore_ascii_case(instance_name)
-    }
-
-    pub(super) fn read_all() -> Result<Vec<(String, u8)>, String> {
+    pub(super) fn read_all() -> Result<Vec<(String, u32)>, String> {
         with_service(read_brightness)
     }
 
-    fn read_brightness(service: &IWbemServices) -> Result<Vec<(String, u8)>, String> {
+    fn read_brightness(service: &IWbemServices) -> Result<Vec<(String, u32)>, String> {
         let displays = query(
             service,
-            "SELECT InstanceName, CurrentBrightness FROM WmiMonitorBrightness WHERE Active = TRUE",
+            "SELECT InstanceName, CurrentBrightness, Level FROM WmiMonitorBrightness WHERE Active = TRUE",
         )?;
         let mut result = Vec::new();
-        while let Some(display) = next(&displays)? {
-            let instance = Property::get(&display, w!("InstanceName"))?.string()?;
-            let current = Property::get(&display, w!("CurrentBrightness"))?.number()?;
-            if current <= 100 {
-                result.push((instance, current as u8));
+        let deadline = Instant::now() + ENUMERATION_WAIT;
+        while let Some(display) = next(&displays, deadline)? {
+            if result.len() == MAX_WMI_ROWS {
+                return Err("Windows reported too many panel brightness records.".into());
             }
+            let instance = Property::get(&display, w!("InstanceName"))?.string()?;
+            // Use the same validity gate as the write path, so a malformed
+            // provider table is unavailable in the inventory as well. Keep
+            // its identity with an invalid sentinel for duplicate detection.
+            let current = (|| {
+                let current = Property::get(&display, w!("CurrentBrightness"))?.number()?;
+                let levels = Property::get(&display, w!("Level"))?.levels()?;
+                panel_brightness::validated_current(&levels, current)
+            })()
+            .map(u32::from)
+            .unwrap_or(u32::MAX);
+            result.push((instance, current));
         }
         Ok(result)
     }
 
-    pub(super) fn set_brightness(device_path: &str, percent: u8) -> Result<u8, String> {
+    fn read_matching_objects(
+        service: &IWbemServices,
+        query_text: &str,
+        device_path: &str,
+    ) -> Result<(String, IWbemClassObject), String> {
+        let objects = query(service, query_text)?;
+        let mut matches = Vec::new();
+        let mut count = 0;
+        let deadline = Instant::now() + ENUMERATION_WAIT;
+        while let Some(object) = next(&objects, deadline)? {
+            count += 1;
+            if count > MAX_WMI_ROWS {
+                return Err("Windows reported too many panel brightness records.".into());
+            }
+            let instance = Property::get(&object, w!("InstanceName"))?.string()?;
+            if panel_brightness::matches(device_path, &instance) {
+                matches.push((instance, object));
+            }
+        }
+        panel_brightness::unique_match(device_path, matches)?
+            .ok_or_else(|| "Windows could not find the brightness control for this panel.".into())
+    }
+
+    pub(super) fn set_brightness(expected: &RouteIdentity, percent: u8) -> Result<u8, String> {
+        let device_path = expected.id.as_str();
         with_service(|service| {
-            let displays = query(
+            let (instance, display) = read_matching_objects(
                 service,
                 "SELECT InstanceName, CurrentBrightness, Level FROM WmiMonitorBrightness WHERE Active = TRUE",
+                device_path,
             )?;
-            let mut brightness = None;
-            while let Some(display) = next(&displays)? {
-                let instance = Property::get(&display, w!("InstanceName"))?.string()?;
-                if matches(device_path, &instance) {
-                    let current = Property::get(&display, w!("CurrentBrightness"))?.number()?;
-                    let levels = Property::get(&display, w!("Level"))?;
-                    brightness = levels.closest_level(percent)?;
-                    if let Some(level) = brightness
-                        && u32::from(level) == current
-                    {
-                        return Ok(level);
-                    }
-                    break;
-                }
+            let current = Property::get(&display, w!("CurrentBrightness"))?.number()?;
+            let levels = Property::get(&display, w!("Level"))?.levels()?;
+            let brightness = panel_brightness::choose_level(&levels, current, percent)?;
+            ensure_same_route(expected)?;
+            if u32::from(brightness) == current {
+                return Ok(brightness);
             }
-            let brightness =
-                brightness.ok_or("Windows could not find a brightness level for this panel.")?;
 
-            let methods = query(
+            let (method_instance, method) = read_matching_objects(
                 service,
                 "SELECT * FROM WmiMonitorBrightnessMethods WHERE Active = TRUE",
+                device_path,
             )?;
-            while let Some(method) = next(&methods)? {
-                let instance = Property::get(&method, w!("InstanceName"))?.string()?;
-                if matches(device_path, &instance) {
-                    let path = Property::get(&method, w!("__RELPATH"))?.string()?;
-                    apply_brightness(service, &path, device_path, brightness)?;
-                    return Ok(brightness);
-                }
+            // Both WMI classes identify the specific instance. Do not
+            // translate an ambiguous provider suffix into a write target.
+            if !instance.eq_ignore_ascii_case(&method_instance) {
+                return Err("Windows reported a different panel brightness control instance. No change was made.".into());
             }
-            Err("Windows could not find the brightness control for this panel.".into())
+            let path = Property::get(&method, w!("__RELPATH"))?.string()?;
+            apply_brightness(service, &path, expected, brightness)?;
+            // Even ReturnValue 0 only indicates that the request succeeded;
+            // read CurrentBrightness for this exact instance to report it.
+            panel_brightness::confirm_brightness(
+                device_path,
+                &instance,
+                brightness,
+                || {
+                    let rows = read_brightness(service)?;
+                    ensure_same_route(expected)?;
+                    Ok(rows)
+                },
+                || std::thread::sleep(std::time::Duration::from_millis(125)),
+            )
         })
     }
 
     fn apply_brightness(
         service: &IWbemServices,
         path: &str,
-        device_path: &str,
+        expected: &RouteIdentity,
         brightness: u8,
     ) -> Result<(), String> {
         let mut class = None;
@@ -697,6 +852,9 @@ mod panel {
             params
                 .Put(w!("Brightness"), 0, &level, 0)
                 .map_err(wmi_error)?;
+            // Class/method lookup may be slow. Recheck the display route
+            // immediately before executing the brightness control method.
+            ensure_same_route(expected)?;
             service
                 .ExecMethod(
                     &BSTR::from(path),
@@ -712,27 +870,15 @@ mod panel {
 
         if let Some(result) = result {
             let status = Property::get(&result, w!("ReturnValue"))?.number()?;
-            return if status == 0 {
-                Ok(())
-            } else {
-                Err(format!(
+            if status != 0 {
+                return Err(format!(
                     "Windows rejected the panel brightness change (code {status})."
-                ))
-            };
-        }
-
-        // Some WMI providers apply this method asynchronously and omit its output object.
-        // Confirm the requested level before updating the slider in that case.
-        for _ in 0..8 {
-            std::thread::sleep(std::time::Duration::from_millis(125));
-            if read_brightness(service)?
-                .iter()
-                .any(|(instance, value)| *value == brightness && matches(device_path, instance))
-            {
-                return Ok(());
+                ));
             }
         }
-        Err("Windows did not confirm the panel brightness change.".into())
+        // Some WMI providers apply the method asynchronously and omit its
+        // output object. Explicit readback is required in either case.
+        Ok(())
     }
 
     fn with_service<T>(
@@ -750,7 +896,7 @@ mod panel {
                 &empty,
                 &empty,
                 &empty,
-                0,
+                WBEM_FLAG_CONNECT_USE_MAX_WAIT.0,
                 &empty,
                 None,
             )
@@ -792,15 +938,27 @@ mod panel {
         .map_err(wmi_error)
     }
 
-    fn next(items: &IEnumWbemClassObject) -> Result<Option<IWbemClassObject>, String> {
+    fn next(
+        items: &IEnumWbemClassObject,
+        deadline: Instant,
+    ) -> Result<Option<IWbemClassObject>, String> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("Windows did not finish reading the panel brightness.".into());
+        }
+        let timeout = remaining.as_millis().clamp(1, 1500) as i32;
         let mut objects = [None];
         let mut returned = 0;
-        let result = unsafe { items.Next(1500, &mut objects, &mut returned) };
+        let result = unsafe { items.Next(timeout, &mut objects, &mut returned) };
         if result.0 == WBEM_S_TIMEDOUT.0 && returned == 0 {
             return Err("Windows did not respond while reading the panel brightness.".into());
         }
         result.ok().map_err(wmi_error)?;
-        Ok(objects[0].take())
+        match (returned, objects[0].take()) {
+            (1, Some(object)) => Ok(Some(object)),
+            (0, None) if result.0 == WBEM_S_FALSE.0 => Ok(None),
+            _ => Err("Windows returned an inconsistent panel brightness record count.".into()),
+        }
     }
 
     struct Property(VARIANT);
@@ -823,18 +981,17 @@ mod panel {
             unsafe { VariantToUInt32(&self.0) }.map_err(wmi_error)
         }
 
-        fn closest_level(&self, percent: u8) -> Result<Option<u8>, String> {
+        fn levels(&self) -> Result<Vec<u8>, String> {
             let count = unsafe { VariantGetElementCount(&self.0) };
-            if count == 0 {
-                return Ok(None);
+            // A percentage has at most 101 distinct levels. Bound a
+            // malformed provider's reported count before allocating.
+            if !(1..=101).contains(&count) {
+                return Err("Windows returned an invalid panel brightness level count.".into());
             }
             let mut levels = vec![0u8; count as usize];
             unsafe { VariantToBuffer(&self.0, levels.as_mut_ptr().cast(), count) }
                 .map_err(wmi_error)?;
-            Ok(levels
-                .into_iter()
-                .filter(|&level| level <= 100)
-                .min_by_key(|level| level.abs_diff(percent)))
+            Ok(levels)
         }
     }
 
@@ -855,10 +1012,7 @@ mod tests {
 
     #[test]
     fn scales_ddc_values_with_a_non_percent_maximum() {
-        let value = DdcValue {
-            current: 128,
-            maximum: 255,
-        };
+        let value = ContinuousValue::new(128, 255).unwrap();
         assert_eq!(value.raw_from_percent(0), 0);
         assert_eq!(value.raw_from_percent(50), 128);
         assert_eq!(value.raw_from_percent(100), 255);
@@ -867,28 +1021,23 @@ mod tests {
 
     #[test]
     fn ignored_continuous_write_is_not_counted_as_success_but_rounding_is() {
+        let before = ContinuousValue::new(50, 100).unwrap();
         assert!(
-            DdcValue {
-                current: 50,
-                maximum: 100
-            }
-            .confirmed_percent(50, 75)
-            .is_err()
+            ContinuousValue::new(50, 100)
+                .unwrap()
+                .confirmed_percent(before, 75)
+                .is_err()
         );
         assert_eq!(
-            DdcValue {
-                current: 74,
-                maximum: 100
-            }
-            .confirmed_percent(50, 75),
+            ContinuousValue::new(74, 100)
+                .unwrap()
+                .confirmed_percent(before, 75),
             Ok(74)
         );
         assert_eq!(
-            DdcValue {
-                current: 75,
-                maximum: 100
-            }
-            .confirmed_percent(50, 75),
+            ContinuousValue::new(75, 100)
+                .unwrap()
+                .confirmed_percent(before, 75),
             Ok(75)
         );
     }
@@ -896,7 +1045,13 @@ mod tests {
     #[test]
     fn matches_panel_instance_by_full_pnp_identity() {
         let device = r"\\?\DISPLAY#AUO1234#4&1&0&UID7#{address}";
-        assert!(panel::matches(device, r"Display\AUO1234\4&1&0&UID7_0"));
-        assert!(!panel::matches(device, r"Display\AUO1234\4&1&0&UID70_0"));
+        assert!(panel_brightness::matches(
+            device,
+            r"Display\AUO1234\4&1&0&UID7_0"
+        ));
+        assert!(!panel_brightness::matches(
+            device,
+            r"Display\AUO1234\4&1&0&UID70_0"
+        ));
     }
 }

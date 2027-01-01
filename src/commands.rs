@@ -123,6 +123,9 @@ pub enum Event {
         id: String,
         control: crate::ddc_controls::Control,
         result: Result<crate::ddc_controls::Change, String>,
+        /// Only color commands may produce a fresh affected-monitor snapshot.
+        /// Never read any controls after a potentially disconnecting input switch.
+        readback: Option<Result<Monitor, String>>,
     },
     Notice(Result<String, String>),
     LayoutPending {
