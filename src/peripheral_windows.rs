@@ -216,7 +216,10 @@ mod native {
         values.iter().map(|s| s.to_string_lossy()).collect()
     }
 
-    pub fn scan() -> Result<Vec<PeripheralDevice>, String> {
+    pub fn scan(active: &dyn Fn() -> bool) -> Result<Vec<PeripheralDevice>, String> {
+        if !active() {
+            return Err("Peripheral scan canceled".into());
+        }
         unsafe { RoInitialize(RO_INIT_MULTITHREADED) }
             .map_err(|e| format!("Windows peripheral inventory unavailable: {e}"))?;
         let _apartment = Apartment;
@@ -228,6 +231,9 @@ mod native {
         let deadline = Instant::now() + TIMEOUT;
         // DeviceContainer is local PnP inventory, not active association-endpoint
         // discovery. This reads only external connected/paired device records.
+        if !active() {
+            return Err("Peripheral scan canceled".into());
+        }
         let scan = DeviceInformation::FindAllAsyncWithKindAqsFilterAndAdditionalProperties(
             &HSTRING::from(FILTER),
             &keys,
@@ -235,6 +241,10 @@ mod native {
         )
         .map_err(|e| format!("Windows peripheral inventory failed: {e}"))?;
         let result = loop {
+            if !active() {
+                let _ = scan.Cancel();
+                return Err("Peripheral scan canceled".into());
+            }
             match scan
                 .Status()
                 .map_err(|e| format!("Windows peripheral inventory failed: {e}"))?
@@ -264,6 +274,9 @@ mod native {
             .map_err(|e| format!("Windows peripheral inventory unreadable: {e}"))?;
         let mut devices = Vec::new();
         for i in 0..size {
+            if !active() {
+                return Err("Peripheral scan canceled".into());
+            }
             if Instant::now() >= deadline {
                 return Err("Windows peripheral inventory timed out; try refreshing".into());
             }

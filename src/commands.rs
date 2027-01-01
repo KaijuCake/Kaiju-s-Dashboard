@@ -42,6 +42,12 @@ pub enum Command {
         action: crate::profiles::HotkeyAction,
         chord: Option<crate::profiles::HotkeyChord>,
     },
+    /// One explicit linked brightness step. The expected physical/logical
+    /// identities come from the displayed inventory, not cached percentages.
+    ShiftBrightness {
+        expected: Vec<(String, String)>,
+        delta: i16,
+    },
     SavePreset(String),
     RemovePreset(String),
     ApplyPreset(String),
@@ -99,7 +105,13 @@ pub enum Event {
     ),
     Presets(Result<Vec<String>, String>),
     PresetFinished(Result<String, String>),
+    /// Fresh brightness-only inventory and actual individual write readbacks.
+    LinkedBrightness(Result<(Vec<Monitor>, crate::presets::BatchResult), String>),
+    /// Completes a dedicated Command::ReadAudio request.
     Audio(Result<Vec<crate::audio::AudioEndpoint>, String>),
+    /// Incidental inventory from a global Refresh. It must not retire a
+    /// newer dedicated audio read that's already queued by the Audio page.
+    AudioFromRefresh(Result<Vec<crate::audio::AudioEndpoint>, String>),
     Peripherals {
         generation: u64,
         result: Result<crate::peripherals::PeripheralSnapshot, String>,

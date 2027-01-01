@@ -44,6 +44,16 @@ const CONTRAST: u8 = 0x12;
 const VOLUME: u8 = 0x62;
 
 pub fn list() -> Result<Vec<Monitor>, String> {
+    list_controls(false)
+}
+
+/// Explicit linked brightness operation: obtain live brightness from every
+/// verified display without polling unrelated contrast/speaker controls.
+pub fn list_brightness() -> Result<Vec<Monitor>, String> {
+    list_controls(true)
+}
+
+fn list_controls(brightness_only: bool) -> Result<Vec<Monitor>, String> {
     let inventory = active_targets()?;
     let before = inventory.identity_snapshot();
     let paths_before = inventory.paths;
@@ -86,8 +96,10 @@ pub fn list() -> Result<Vec<Monitor>, String> {
                         .filter(|&brightness| brightness <= 100);
             } else if let Some(physical) = target.ddc_handle.and_then(PhysicalMonitor::open) {
                 monitor.brightness = physical.read(BRIGHTNESS).map(ContinuousValue::percent);
-                monitor.volume = physical.read(VOLUME).map(ContinuousValue::percent);
-                monitor.contrast = physical.read(CONTRAST).map(ContinuousValue::percent);
+                if !brightness_only {
+                    monitor.volume = physical.read(VOLUME).map(ContinuousValue::percent);
+                    monitor.contrast = physical.read(CONTRAST).map(ContinuousValue::percent);
+                }
             }
             monitor
         })
@@ -114,6 +126,30 @@ pub fn list() -> Result<Vec<Monitor>, String> {
 }
 
 pub fn set(id: &str, setting: Setting, percent: u8) -> Result<u8, String> {
+    set_checked(id, setting, percent, None)
+}
+
+/// A linked step is relative to a just-read brightness. Refuse to apply
+/// its absolute target if the display was manually changed meanwhile.
+/// Other ordinary slider/preset writes retain their absolute semantics.
+pub fn set_linked_brightness(id: &str, before: u8, percent: u8) -> Result<u8, String> {
+    set_checked(id, Setting::Brightness, percent, Some(before))
+}
+
+fn verify_brightness_baseline(before: Option<u8>, actual: u8) -> Result<(), String> {
+    if before.is_some_and(|expected| expected != actual) {
+        Err("Brightness changed outside the dashboard during the linked step. That display was not changed.".into())
+    } else {
+        Ok(())
+    }
+}
+
+fn set_checked(
+    id: &str,
+    setting: Setting,
+    percent: u8,
+    brightness_before: Option<u8>,
+) -> Result<u8, String> {
     if percent > 100 {
         return Err("Choose a value from 0 to 100.".into());
     }
@@ -123,7 +159,7 @@ pub fn set(id: &str, setting: Setting, percent: u8) -> Result<u8, String> {
 
     if target.internal {
         return match setting {
-            Setting::Brightness => panel::set_brightness(&expected, percent),
+            Setting::Brightness => panel::set_brightness(&expected, percent, brightness_before),
             _ => Err("This control is unavailable on the built-in display.".into()),
         };
     }
@@ -146,6 +182,7 @@ pub fn set(id: &str, setting: Setting, percent: u8) -> Result<u8, String> {
     // Even a no-op must still refer to the same live target when a slow
     // driver finishes its read; never return a stale confirmed readback.
     ensure_same_route(&expected)?;
+    verify_brightness_baseline(brightness_before, value.percent())?;
     if new_value == value.current() {
         return Ok(value.percent());
     }
@@ -669,7 +706,7 @@ impl Drop for PhysicalMonitor {
 }
 
 mod panel {
-    use super::{RouteIdentity, ensure_same_route, panel_brightness};
+    use super::{RouteIdentity, ensure_same_route, panel_brightness, verify_brightness_baseline};
     use std::{
         mem::ManuallyDrop,
         ptr::null_mut,
@@ -680,12 +717,12 @@ mod panel {
         Win32::System::{
             Com::{
                 CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
-                CoSetProxyBlanket, CoTaskMemFree, CoUninitialize, EOAC_NONE,
-                RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE,
+                CoSetProxyBlanket, CoUninitialize, EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL,
+                RPC_C_IMP_LEVEL_IMPERSONATE,
             },
             Variant::{
-                VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_I4, VT_UI1, VariantClear,
-                VariantGetElementCount, VariantToBuffer, VariantToStringAlloc, VariantToUInt32,
+                VARENUM, VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_ARRAY, VT_BSTR, VT_I4,
+                VT_UI1, VT_UI4, VariantClear, VariantGetElementCount, VariantToBuffer,
             },
             Wmi::{
                 IEnumWbemClassObject, IWbemClassObject, IWbemLocator, IWbemServices,
@@ -722,7 +759,7 @@ mod panel {
             // provider table is unavailable in the inventory as well. Keep
             // its identity with an invalid sentinel for duplicate detection.
             let current = (|| {
-                let current = Property::get(&display, w!("CurrentBrightness"))?.number()?;
+                let current = Property::get(&display, w!("CurrentBrightness"))?.brightness()?;
                 let levels = Property::get(&display, w!("Level"))?.levels()?;
                 panel_brightness::validated_current(&levels, current)
             })()
@@ -756,7 +793,11 @@ mod panel {
             .ok_or_else(|| "Windows could not find the brightness control for this panel.".into())
     }
 
-    pub(super) fn set_brightness(expected: &RouteIdentity, percent: u8) -> Result<u8, String> {
+    pub(super) fn set_brightness(
+        expected: &RouteIdentity,
+        percent: u8,
+        brightness_before: Option<u8>,
+    ) -> Result<u8, String> {
         let device_path = expected.id.as_str();
         with_service(|service| {
             let (instance, display) = read_matching_objects(
@@ -764,10 +805,11 @@ mod panel {
                 "SELECT InstanceName, CurrentBrightness, Level FROM WmiMonitorBrightness WHERE Active = TRUE",
                 device_path,
             )?;
-            let current = Property::get(&display, w!("CurrentBrightness"))?.number()?;
+            let current = Property::get(&display, w!("CurrentBrightness"))?.brightness()?;
             let levels = Property::get(&display, w!("Level"))?.levels()?;
             let brightness = panel_brightness::choose_level(&levels, current, percent)?;
             ensure_same_route(expected)?;
+            verify_brightness_baseline(brightness_before, current as u8)?;
             if u32::from(brightness) == current {
                 return Ok(brightness);
             }
@@ -869,7 +911,7 @@ mod panel {
         }
 
         if let Some(result) = result {
-            let status = Property::get(&result, w!("ReturnValue"))?.number()?;
+            let status = Property::get(&result, w!("ReturnValue"))?.method_status()?;
             if status != 0 {
                 return Err(format!(
                     "Windows rejected the panel brightness change (code {status})."
@@ -970,18 +1012,56 @@ mod panel {
             Ok(property)
         }
 
-        fn string(&self) -> Result<String, String> {
-            let text = unsafe { VariantToStringAlloc(&self.0) }.map_err(wmi_error)?;
-            let result = unsafe { text.to_string() };
-            unsafe { CoTaskMemFree(Some(text.0.cast())) };
-            result.map_err(|_| "Windows returned an invalid panel identifier.".into())
+        fn kind(&self) -> VARENUM {
+            // The VARIANT tag determines which union arm may be read.
+            unsafe { self.0.Anonymous.Anonymous.vt }
         }
 
-        fn number(&self) -> Result<u32, String> {
-            unsafe { VariantToUInt32(&self.0) }.map_err(wmi_error)
+        fn string(&self) -> Result<String, String> {
+            if self.kind() != VT_BSTR {
+                return Err("Windows returned an invalid panel identifier type.".into());
+            }
+            // BSTR is length-prefixed. Do not use a NUL-terminated converted
+            // string or lossy UTF-16: either could collapse malformed
+            // metadata onto a different panel's valid identity.
+            let raw: &BSTR = unsafe { &self.0.Anonymous.Anonymous.Anonymous.bstrVal };
+            if raw.is_empty() || raw.len() > 4096 {
+                return Err("Windows returned an invalid panel identifier length.".into());
+            }
+            let text = String::from_utf16(raw)
+                .map_err(|_| "Windows returned an invalid panel identifier.")?;
+            if text.chars().any(char::is_control) {
+                return Err("Windows returned a malformed panel identifier.".into());
+            }
+            Ok(text)
+        }
+
+        fn brightness(&self) -> Result<u32, String> {
+            // CurrentBrightness is CIM uint8 (VT_UI1). Coercing boolean,
+            // floating-point or numeric-string metadata could make an
+            // unsupported control falsely appear to be at a valid level.
+            if self.kind() != VT_UI1 {
+                return Err("Windows returned an invalid panel brightness type.".into());
+            }
+            Ok(u32::from(unsafe {
+                self.0.Anonymous.Anonymous.Anonymous.bVal
+            }))
+        }
+
+        fn method_status(&self) -> Result<u32, String> {
+            // WMI's CIM uint32 uses VT_I4 (the same 32-bit pattern);
+            // also accept an explicitly unsigned 32-bit variant.
+            match self.kind() {
+                VT_I4 => Ok(unsafe { self.0.Anonymous.Anonymous.Anonymous.lVal as u32 }),
+                VT_UI4 => Ok(unsafe { self.0.Anonymous.Anonymous.Anonymous.ulVal }),
+                _ => Err("Windows returned an invalid panel method result type.".into()),
+            }
         }
 
         fn levels(&self) -> Result<Vec<u8>, String> {
+            if self.kind().0 != (VT_ARRAY.0 | VT_UI1.0) {
+                return Err("Windows returned an invalid panel brightness level type.".into());
+            }
             let count = unsafe { VariantGetElementCount(&self.0) };
             // A percentage has at most 101 distinct levels. Bound a
             // malformed provider's reported count before allocating.
@@ -1001,6 +1081,57 @@ mod panel {
         }
     }
 
+    #[cfg(test)]
+    #[test]
+    fn panel_metadata_rejects_coerced_numbers_and_truncated_identifiers() {
+        use windows::Win32::System::Variant::VT_R8;
+        let make = |vt, value| {
+            Property(VARIANT {
+                Anonymous: VARIANT_0 {
+                    Anonymous: ManuallyDrop::new(VARIANT_0_0 {
+                        vt,
+                        Anonymous: value,
+                        ..Default::default()
+                    }),
+                },
+            })
+        };
+        let current = make(VT_UI1, VARIANT_0_0_0 { bVal: 50 });
+        assert_eq!(current.brightness(), Ok(50));
+        assert!(current.method_status().is_err());
+        assert!(current.levels().is_err());
+        let float = make(VT_R8, VARIANT_0_0_0 { dblVal: 0.0 });
+        assert!(float.brightness().is_err());
+        assert!(float.method_status().is_err());
+        let malformed = make(
+            VT_BSTR,
+            VARIANT_0_0_0 {
+                bstrVal: ManuallyDrop::new(BSTR::from_wide(&[65, 0, 66])),
+            },
+        );
+        assert!(malformed.string().is_err());
+        assert!(malformed.brightness().is_err());
+        let valid = make(
+            VT_BSTR,
+            VARIANT_0_0_0 {
+                bstrVal: ManuallyDrop::new(BSTR::from("DISPLAY\\panel_0")),
+            },
+        );
+        assert_eq!(valid.string(), Ok("DISPLAY\\panel_0".into()));
+        assert_eq!(
+            make(VT_I4, VARIANT_0_0_0 { lVal: 0 }).method_status(),
+            Ok(0)
+        );
+        assert_eq!(
+            make(VT_I4, VARIANT_0_0_0 { lVal: -1 }).method_status(),
+            Ok(u32::MAX)
+        );
+        assert_eq!(
+            make(VT_UI4, VARIANT_0_0_0 { ulVal: 7 }).method_status(),
+            Ok(7)
+        );
+    }
+
     fn wmi_error(error: windows::core::Error) -> String {
         format!("Windows could not access the panel brightness ({error}).")
     }
@@ -1009,6 +1140,13 @@ mod panel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linked_write_requires_the_read_brightness_baseline_to_remain_current() {
+        assert!(verify_brightness_baseline(Some(50), 50).is_ok());
+        assert!(verify_brightness_baseline(Some(50), 70).is_err());
+        assert!(verify_brightness_baseline(None, 70).is_ok());
+    }
 
     #[test]
     fn scales_ddc_values_with_a_non_percent_maximum() {

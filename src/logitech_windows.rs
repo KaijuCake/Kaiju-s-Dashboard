@@ -642,7 +642,13 @@ mod native {
         shape: Shape,
         product: String,
     }
-    fn enumerate(deadline: Instant) -> Result<(BTreeMap<String, Vec<Endpoint>>, bool), String> {
+    fn enumerate(
+        deadline: Instant,
+        active: &dyn Fn() -> bool,
+    ) -> Result<(BTreeMap<String, Vec<Endpoint>>, bool), String> {
+        if !active() {
+            return Err("Peripheral scan canceled".into());
+        }
         let mut guid = GUID::default();
         unsafe { HidD_GetHidGuid(&mut guid) };
         let set = unsafe {
@@ -660,6 +666,9 @@ mod native {
         let mut candidates: BTreeMap<String, Vec<Endpoint>> = BTreeMap::new();
         let mut c539_seen = false;
         for i in 0..SCAN_CAP {
+            if !active() {
+                return Err("Peripheral scan canceled".into());
+            }
             if Instant::now() >= deadline {
                 break;
             }
@@ -741,6 +750,9 @@ mod native {
             // Non-identifying diagnostic: the receiver may be present but
             // fail the strict collection gate or access check.
             c539_seen |= text.contains("vid_046d&pid_c539");
+            if !active() {
+                return Err("Peripheral scan canceled".into());
+            }
             let Some(meta) = open(&path, 0, false) else {
                 continue;
             };
@@ -894,14 +906,23 @@ mod native {
                 });
         }
     }
-    struct Io {
+    struct Io<'a> {
         short: Option<Arc<OwnedHandle>>,
         long: Arc<OwnedHandle>,
         deadline: Instant,
+        active: &'a dyn Fn() -> bool,
     }
-    impl Io {
-        fn new(short: Option<&Endpoint>, long: &Endpoint, deadline: Instant) -> Option<Self> {
+    impl<'a> Io<'a> {
+        fn new(
+            short: Option<&Endpoint>,
+            long: &Endpoint,
+            deadline: Instant,
+            active: &'a dyn Fn() -> bool,
+        ) -> Option<Self> {
             let checked = |e: &Endpoint| {
+                if !active() {
+                    return None;
+                }
                 let h = open(&e.path, GENERIC_READ | GENERIC_WRITE, true)?;
                 let (pid, shape) = inspect(&h)?;
                 if pid == e.pid && shape == e.shape {
@@ -919,10 +940,14 @@ mod native {
                 short,
                 long,
                 deadline,
+                active,
             })
         }
         fn exchange(&self, request: &[u8], matching: impl Fn(&[u8]) -> bool) -> Option<Vec<u8>> {
-            if REAPERS.load(Ordering::Acquire) != 0 || Instant::now() >= self.deadline {
+            if !(self.active)()
+                || REAPERS.load(Ordering::Acquire) != 0
+                || Instant::now() >= self.deadline
+            {
                 return None;
             }
             let deadline = self.deadline.min(Instant::now() + REQUEST);
@@ -940,6 +965,9 @@ mod native {
                 .map(|h| (h, 7))
                 .chain(std::iter::once((&self.long, 20)))
             {
+                if !(self.active)() {
+                    return None;
+                }
                 reads.push((
                     Arc::clone(file),
                     size,
@@ -951,7 +979,7 @@ mod native {
             // The bounded drain avoids accepting buffered replies as current.
             for (file, size, read) in &mut reads {
                 for n in 0..=32 {
-                    if Instant::now() >= deadline {
+                    if !(self.active)() || Instant::now() >= deadline {
                         return None;
                     }
                     match read.complete() {
@@ -966,9 +994,12 @@ mod native {
                     }
                 }
             }
+            if !(self.active)() {
+                return None;
+            }
             let mut write = Operation::start(writer, request.to_vec(), true)?;
             loop {
-                if Instant::now() >= deadline {
+                if !(self.active)() || Instant::now() >= deadline {
                     return None;
                 }
                 if let Some(result) = write.complete() {
@@ -979,7 +1010,7 @@ mod native {
                 }
                 thread::sleep(Duration::from_millis(1));
             }
-            while Instant::now() < deadline {
+            while (self.active)() && Instant::now() < deadline {
                 for (file, size, read) in &mut reads {
                     if let Some(result) = read.complete() {
                         let bytes = result.ok()?;
@@ -1036,17 +1067,24 @@ mod native {
     }
     pub fn scan(
         existing: &[PeripheralDevice],
+        active: &dyn Fn() -> bool,
     ) -> Result<(Vec<PeripheralDevice>, Option<String>), String> {
+        if !active() {
+            return Err("Peripheral scan canceled".into());
+        }
         if REAPERS.load(Ordering::Acquire) != 0 {
             return Err("Logitech device is still completing a canceled read".into());
         }
         let deadline = Instant::now() + GLOBAL;
-        let (candidates, c539_seen) = enumerate(deadline)?;
+        let (candidates, c539_seen) = enumerate(deadline, active)?;
         let mut c539_stage = LightspeedDiagnostic::default();
         let mut c539_valid_level = false;
         let mut rows = Vec::new();
         let mut attempted = false;
         for (container, endpoints) in candidates {
+            if !active() {
+                return Err("Peripheral scan canceled".into());
+            }
             if Instant::now() >= deadline {
                 break;
             }
@@ -1078,7 +1116,7 @@ mod native {
                 if long.pid == 0xc539 {
                     c539_stage = c539_stage.max(LightspeedDiagnostic::Access);
                 }
-                let Some(io) = Io::new(short, long, deadline) else {
+                let Some(io) = Io::new(short, long, deadline, active) else {
                     continue;
                 };
                 if long.pid == 0xc539 {
@@ -1087,6 +1125,9 @@ mod native {
                 // Six receiver-local pairing records only. No unknown receiver
                 // or unoccupied slot receives any device-targeted command.
                 for slot in 1..=6 {
+                    if !active() {
+                        return Err("Peripheral scan canceled".into());
+                    }
                     if Instant::now() >= deadline {
                         break;
                     }
@@ -1145,7 +1186,7 @@ mod native {
                 } else {
                     short
                 };
-                let Some(io) = Io::new(short, long, deadline) else {
+                let Some(io) = Io::new(short, long, deadline, active) else {
                     continue;
                 };
                 if let Some(reading) = io.probe(Target::Direct, is_ble) {

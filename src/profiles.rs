@@ -222,6 +222,25 @@ impl HotkeyBindings {
         Ok(())
     }
 
+    /// Saved slot bindings remain editable and durable, but only a slot
+    /// with an actual saved layout should reserve a global shortcut.
+    pub fn active_for_profiles(&self, profiles: &[LayoutProfile]) -> Self {
+        let mut active = self.clone();
+        for index in 0..SLOTS {
+            if !profiles.iter().any(|p| p.slot == index + 1) {
+                active.chords[index] = None;
+            }
+        }
+        active
+    }
+
+    fn matches_registration(&self, id: i32, chord: HotkeyChord) -> bool {
+        let index = id
+            .checked_sub(HOTKEY_BASE)
+            .and_then(|index| usize::try_from(index).ok());
+        index.and_then(|index| self.chords.get(index)) == Some(&Some(chord))
+    }
+
     /// Plan registrations for enabled bindings not yet registered. Retry
     /// never duplicates an already registered ID or quietly rebinds one.
     fn missing_registrations(
@@ -230,10 +249,7 @@ impl HotkeyBindings {
     ) -> Result<Vec<(i32, HotkeyChord)>, String> {
         self.validate()?;
         for &(id, chord) in registered {
-            let index = id
-                .checked_sub(HOTKEY_BASE)
-                .and_then(|index| usize::try_from(index).ok());
-            if index.and_then(|index| self.chords.get(index)) != Some(&Some(chord)) {
+            if !self.matches_registration(id, chord) {
                 return Err("Shortcut retry requires the same saved bindings.".into());
             }
         }
@@ -507,7 +523,7 @@ fn same_name(a: &str, b: &str) -> bool {
     a.to_lowercase() == b.to_lowercase()
 }
 
-fn checked_name(name: &str) -> Result<&str, String> {
+pub(crate) fn checked_name(name: &str) -> Result<&str, String> {
     let name = name.trim();
     if name.is_empty() || name.chars().count() > 48 || name.chars().any(char::is_control) {
         return Err(
@@ -823,15 +839,14 @@ fn decode(data: &str) -> Result<(Vec<LayoutProfile>, HotkeyBindings), String> {
 pub struct Hotkeys {
     window: windows_sys::Win32::Foundation::HWND,
     registered: Vec<(i32, HotkeyChord)>,
+    // Failed unregistrations are not usable actions. Retry release before
+    // reusing their IDs so the OS can never have two competing registrations.
+    retiring: Vec<(i32, HotkeyChord)>,
     failures: Vec<String>,
 }
 
 #[cfg(windows)]
 impl Hotkeys {
-    pub fn register(window: windows_sys::Win32::Foundation::HWND) -> Self {
-        Self::register_configured(window, &HotkeyBindings::default())
-    }
-
     pub fn register_configured(
         window: windows_sys::Win32::Foundation::HWND,
         bindings: &HotkeyBindings,
@@ -839,24 +854,47 @@ impl Hotkeys {
         let mut result = Self {
             window,
             registered: Vec::new(),
+            retiring: Vec::new(),
             failures: Vec::new(),
         };
-        result.retry_unavailable(bindings);
+        result.reconcile(bindings);
         result
     }
 
-    /// A previous conflict may disappear while the app is running. Retry
-    /// failed registrations on a profile refresh, without dropping any of
-    /// our currently working shortcut registrations.
-    pub fn retry_unavailable(&mut self, bindings: &HotkeyBindings) {
+    /// Enable newly populated slots, release removed/changed slots, and
+    /// retry prior conflicts without dropping any unchanged registration.
+    pub fn reconcile(&mut self, bindings: &HotkeyBindings) {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-            MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey,
+            MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, UnregisterHotKey,
         };
         self.failures.clear();
         if self.window.is_null() {
             self.failures
                 .push("Global shortcuts require the dashboard window.".into());
             return;
+        }
+        if let Err(error) = bindings.validate() {
+            self.failures.push(error);
+            return;
+        }
+        let mut retiring = std::mem::take(&mut self.retiring);
+        self.registered.retain(|&(id, chord)| {
+            if bindings.matches_registration(id, chord) {
+                true
+            } else {
+                retiring.push((id, chord));
+                false
+            }
+        });
+        for (id, chord) in retiring {
+            if unsafe { UnregisterHotKey(self.window, id) } == 0 {
+                self.failures.push(format!(
+                    "Could not release {} ({}). Refresh or restart to retry.",
+                    chord.label(),
+                    io::Error::last_os_error()
+                ));
+                self.retiring.push((id, chord));
+            }
         }
         let missing = match bindings.missing_registrations(&self.registered) {
             Ok(missing) => missing,
@@ -866,6 +904,13 @@ impl Hotkeys {
             }
         };
         for (id, chord) in missing {
+            if self
+                .retiring
+                .iter()
+                .any(|&(retiring_id, _)| retiring_id == id)
+            {
+                continue;
+            }
             let modifiers = MOD_NOREPEAT
                 | if chord.ctrl { MOD_CONTROL } else { 0 }
                 | if chord.alt { MOD_ALT } else { 0 }
@@ -903,7 +948,7 @@ impl Hotkeys {
 impl Drop for Hotkeys {
     fn drop(&mut self) {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::UnregisterHotKey;
-        for (id, _) in self.registered.drain(..) {
+        for (id, _) in self.registered.drain(..).chain(self.retiring.drain(..)) {
             unsafe { UnregisterHotKey(self.window, id) };
         }
     }
@@ -1249,6 +1294,57 @@ mod tests {
             )
             .unwrap();
         assert!(changed.missing_registrations(&registered).is_err());
+    }
+
+    #[test]
+    fn empty_layout_slots_never_reserve_global_shortcuts() {
+        let tmp = TempDir::new();
+        let mut store = ProfileStore::load(tmp.file()).unwrap();
+        let original = store.bindings().clone();
+        let empty = original.active_for_profiles(store.profiles());
+        let always = empty.missing_registrations(&[]).unwrap();
+        assert_eq!(always.len(), 3);
+        assert!(
+            always
+                .iter()
+                .all(|&(id, _)| id >= HOTKEY_BASE + SLOTS as i32)
+        );
+        assert_eq!(store.bindings(), &original);
+
+        store.save_to_slot(6, "Desk", &desktop()).unwrap();
+        let populated = store.bindings().active_for_profiles(store.profiles());
+        let added = populated.missing_registrations(&always).unwrap();
+        assert_eq!(
+            added,
+            vec![(
+                HOTKEY_BASE + 5,
+                original.get(HotkeyAction::Restore(6)).unwrap()
+            )]
+        );
+        let mut registered = always.clone();
+        registered.extend(added);
+        assert!(
+            populated
+                .missing_registrations(&registered)
+                .unwrap()
+                .is_empty()
+        );
+
+        store.remove("Desk").unwrap();
+        let cleared = store.bindings().active_for_profiles(store.profiles());
+        let retiring: Vec<_> = registered
+            .iter()
+            .copied()
+            .filter(|&(id, chord)| !cleared.matches_registration(id, chord))
+            .collect();
+        assert_eq!(retiring[0].0, HOTKEY_BASE + 5);
+        assert_eq!(retiring.len(), 1);
+        assert!(cleared.missing_registrations(&always).unwrap().is_empty());
+        assert_eq!(
+            store.bindings(),
+            &original,
+            "saved shortcut definitions survive empty slots"
+        );
     }
 
     #[test]

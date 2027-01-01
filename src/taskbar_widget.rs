@@ -243,6 +243,10 @@ mod native {
             // Drop never joins a potentially blocked shell/UIA provider.
             thread::spawn(move || {
                 while let Ok(r) = requests.recv() {
+                    // A shell query can take a meaningful fraction of the
+                    // anchor lifetime. Age the evidence from the beginning,
+                    // not from the time its potentially stale snapshot returns.
+                    let at = Instant::now();
                     let sizes: Vec<_> = r.options.iter().map(|o| (o.width, o.height)).collect();
                     let anchor =
                         taskbar_anchor::find_anchor_options(&sizes).and_then(|(anchor, index)| {
@@ -255,7 +259,7 @@ mod native {
                     if observed
                         .send(Observation {
                             epoch: r.epoch,
-                            at: Instant::now(),
+                            at,
                             anchor,
                         })
                         .is_err()

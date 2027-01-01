@@ -1220,14 +1220,19 @@ fn native_dashboard_scroll_tabs_focus_and_mock_controls() {
     assert_eq!(f.dashboard().cards[0].sliders[0].track, first_slider);
     assert!(unsafe { IsWindow(first_slider) } != 0);
     // Design-only checks run through the same real fixture and mocked worker.
+    verify_settings_name_entry(&f);
     verify_color_readback(&f);
+    verify_linked_brightness(&f);
     verify_monitor_inventory_failure(&f);
+    verify_unconfirmed_monitor_slider(&f);
     verify_device_page(&f);
     verify_peripheral_hotplug_and_resume(&f);
     verify_batteryhub_page(&f);
     verify_logitech_page(&f);
     verify_native_device_selection(&f);
     verify_device_rebuild_focus(&f);
+    verify_audio_visibility_polling(&f);
+    verify_status_footer_overflow(&f);
     verify_adaptive_design(&f);
     verify_live_resize(&f);
     verify_mock_taskbar_widget(&f);
@@ -1322,6 +1327,264 @@ fn verify_deferred_window_actions(f: &Fixture) {
     }
 }
 
+fn verify_audio_visibility_polling(f: &Fixture) {
+    f.tab(Page::Displays);
+    f.drain_commands();
+    f.tab(Page::Audio);
+    let reads = |commands: Vec<Command>| {
+        commands
+            .iter()
+            .filter(|c| matches!(c, Command::ReadAudio))
+            .count()
+    };
+    assert_eq!(
+        reads(f.drain_commands()),
+        1,
+        "Audio entry did not request fresh outputs"
+    );
+    assert!(f.dashboard().audio_polling && f.dashboard().advanced.audio_loading);
+    let before = f.dashboard().advanced.endpoints.clone();
+    // A delayed global inventory event is not the dedicated read completion.
+    f.event(Event::AudioFromRefresh(Err(
+        "Mock old global audio failure".into(),
+    )));
+    assert!(f.dashboard().advanced.audio_loading);
+    assert_eq!(f.dashboard().advanced.endpoints, before);
+    f.event(Event::Audio(Ok(audio_endpoints())));
+    assert!(!f.dashboard().advanced.audio_loading);
+
+    unsafe {
+        SendMessageW(f.hwnd, WM_CLOSE, 0, 0);
+    }
+    f.pump();
+    assert!(!f.dashboard().audio_polling);
+    f.drain_commands();
+    unsafe {
+        SendMessageW(f.hwnd, WM_TIMER, AUDIO_TIMER, 0);
+    }
+    f.pump();
+    assert_eq!(
+        reads(f.drain_commands()),
+        0,
+        "hidden Audio fired a hardware read"
+    );
+    unsafe {
+        SendMessageW(f.hwnd, SHOW_DASHBOARD, 0, 0);
+    }
+    f.pump();
+    assert!(f.dashboard().audio_polling && f.dashboard().advanced.audio_loading);
+    assert_eq!(
+        reads(f.drain_commands()),
+        1,
+        "reopened Audio kept stale outputs instead of checking"
+    );
+    assert!(full_control_text(f.dashboard().advanced.audio_note).contains("Previous readings"));
+    f.event(Event::Audio(Ok(audio_endpoints())));
+
+    // Minimize/restore only the fixture's own window, no system input.
+    unsafe {
+        ShowWindow(f.hwnd, SW_MINIMIZE);
+    }
+    f.pump();
+    assert_ne!(unsafe { IsIconic(f.hwnd) }, 0);
+    assert!(!f.dashboard().audio_polling);
+    f.drain_commands();
+    unsafe {
+        SendMessageW(f.hwnd, WM_TIMER, AUDIO_TIMER, 0);
+    }
+    f.pump();
+    assert_eq!(reads(f.drain_commands()), 0);
+    unsafe {
+        SendMessageW(f.hwnd, SHOW_DASHBOARD, 0, 0);
+    }
+    f.pump();
+    assert!(f.dashboard().audio_polling && f.dashboard().advanced.audio_loading);
+    assert_eq!(reads(f.drain_commands()), 1);
+    f.event(Event::Audio(Ok(audio_endpoints())));
+    f.tab(Page::Displays);
+    assert!(
+        !f.dashboard().audio_polling,
+        "other page retained Audio timer"
+    );
+    f.drain_commands();
+}
+
+fn verify_status_footer_overflow(f: &Fixture) {
+    let old_size = client_rect(f.hwnd);
+    let old_dpi = f.dashboard().dpi;
+    let old_scale = crate::theme::set_text_scale_for_test(100);
+    let long_status = format!(
+        "Unable to save the monitor settings. {}. Retry after reviewing these exact diagnostic details.",
+        "long-device-identifier-without-a-word-break".repeat(15)
+    );
+    for (width, height, scale) in [(360, 320, 225), (480, 600, 225), (1200, 760, 100)] {
+        crate::theme::set_text_scale_for_test(scale);
+        dpi_proxy(f, 96, width, height);
+        f.tab(Page::Displays);
+        f.scroll_message(SB_BOTTOM);
+        let (view, detail, status, scroll) = {
+            let d = f.dashboard();
+            (d.view, d.status_details, d.status, d.scroll)
+        };
+        let before = relative_rect(view, f.hwnd);
+        f.event(Event::Notice(Ok(long_status.clone())));
+        assert_visible(detail);
+        assert_ne!(unsafe { IsWindowEnabled(detail) }, 0);
+        let caption = full_control_text(status);
+        assert!(caption.ends_with('…') && caption != long_status);
+        assert_eq!(
+            msaa_name(status),
+            long_status,
+            "status preview discarded full accessible diagnostic"
+        );
+        assert!(msaa_name(detail).contains("full dashboard status"));
+        verify_wrapping_note(status, 96);
+        verify_visible_controls(f.hwnd, 96);
+        let a = relative_rect(status, f.hwnd);
+        let b = relative_rect(detail, f.hwnd);
+        assert!(a.2 <= b.0 && before.3 <= a.1 && before.3 <= b.1);
+        assert_eq!(relative_rect(view, f.hwnd), before);
+        assert_eq!(f.dashboard().scroll, scroll);
+        // The native action is in the Tab chain. Clearing status returns
+        // focus to the page navigation rather than a now-hidden control.
+        let previous = unsafe { GetNextDlgTabItem(f.hwnd, detail, 1) };
+        assert!(!previous.is_null() && previous != detail);
+        assert_ne!(unsafe { IsWindowEnabled(previous) }, 0);
+        unsafe {
+            SetActiveWindow(f.hwnd);
+            SetFocus(detail);
+        }
+        f.pump();
+        assert_eq!(unsafe { GetFocus() }, detail);
+        f.event(Event::Notice(Ok("Ready for review.".into())));
+        assert_hidden(detail);
+        assert_eq!(full_control_text(status), "Ready for review.");
+        assert_eq!(msaa_name(status), "Ready for review.");
+        assert_eq!(unsafe { GetFocus() }, f.dashboard().advanced.nav[0]);
+        assert_eq!(relative_rect(view, f.hwnd), before);
+        assert_eq!(f.dashboard().scroll, scroll);
+    }
+    f.dashboard_mut().set_status("");
+    crate::theme::set_text_scale_for_test(old_scale);
+    dpi_proxy(f, old_dpi, old_size.right, old_size.bottom);
+}
+
+fn verify_unconfirmed_monitor_slider(f: &Fixture) {
+    f.tab(Page::Monitors);
+    let ids: Vec<_> = f
+        .dashboard()
+        .cards
+        .iter()
+        .map(|c| c.monitor.id.clone())
+        .collect();
+    let originals: Vec<_> = f
+        .dashboard()
+        .cards
+        .iter()
+        .map(|c| c.monitor.clone())
+        .collect();
+    let track = f.dashboard().cards[0].sliders[0].track;
+    let old_value = track_value(track);
+    let first = if old_value == 40 { 41 } else { 40 };
+    let second = if first == 70 { 71 } else { 70 };
+    f.drain_commands();
+    f.track_to(track, first);
+    f.track_to(track, second);
+    let writes: Vec<_> = f
+        .drain_commands()
+        .into_iter()
+        .filter_map(|c| match c {
+            Command::Set {
+                id,
+                setting: Setting::Brightness,
+                request,
+                percent,
+            } if id == ids[0] => Some((request, percent)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(writes.len(), 2);
+    let bad = |request, percent| {
+        Event::SetResult {
+        id: ids[0].clone(), setting: Setting::Brightness, request, percent,
+        result: Err("The monitor accepted the request but did not confirm its value. Refresh the display to check.".into()),
+    }
+    };
+    f.event(bad(writes[0].0, writes[0].1));
+    assert_eq!(f.dashboard().cards[0].sliders[0].pending, Some(writes[1]));
+    assert!(!f.dashboard().cards[0].sliders[0].unconfirmed);
+    assert_eq!(track_value(track), second);
+    f.event(bad(writes[1].0, writes[1].1));
+    {
+        let d = f.dashboard();
+        let slider = &d.cards[0].sliders[0];
+        assert!(slider.unconfirmed && slider.pending.is_none());
+        assert_eq!(full_control_text(slider.value), "—");
+        assert_eq!(unsafe { IsWindowEnabled(slider.track) }, 0);
+        assert!(msaa_name(slider.track).contains("unconfirmed"));
+        assert_ne!(unsafe { IsWindowEnabled(d.cards[1].sliders[0].track) }, 0);
+    }
+    // A color readback of another monitor is genuinely fresh only for
+    // THAT monitor. It must not make our unknown slider editable again.
+    let mut updated = originals[1].clone();
+    updated.brightness = Some(83);
+    f.event(Event::DdcChanged {
+        id: ids[1].clone(),
+        control: DdcControl::ColorPreset,
+        result: Ok(crate::ddc_controls::Change {
+            current: Some(5),
+            message: "Color preset confirmed.".into(),
+        }),
+        readback: Some(Ok(updated)),
+    });
+    assert!(f.dashboard().cards[0].sliders[0].unconfirmed);
+    assert_eq!(
+        full_control_text(f.dashboard().cards[0].sliders[0].value),
+        "—"
+    );
+    let refresh = f.dashboard().refresh;
+    f.click(refresh);
+    f.drain_commands();
+    f.events([
+        Event::DisplayMap(Ok(tiles(&originals))),
+        Event::Monitors(originals),
+    ]);
+    let track = f.dashboard().cards[0].sliders[0].track;
+    let confirmed = track_value(track);
+    assert!(!f.dashboard().cards[0].sliders[0].unconfirmed);
+    assert_ne!(unsafe { IsWindowEnabled(track) }, 0);
+    assert!(!msaa_name(track).contains("unconfirmed"));
+    let attempted = if confirmed == 50 { 51 } else { 50 };
+    f.track_to(track, attempted);
+    let request = f
+        .drain_commands()
+        .into_iter()
+        .find_map(|c| match c {
+            Command::Set {
+                id,
+                setting: Setting::Brightness,
+                request,
+                ..
+            } if id == ids[0] => Some(request),
+            _ => None,
+        })
+        .expect("monitor slider write");
+    f.event(Event::SetResult {
+        id: ids[0].clone(),
+        setting: Setting::Brightness,
+        request,
+        percent: attempted,
+        result: Err("Finish the display arrangement before changing monitor controls.".into()),
+    });
+    assert!(!f.dashboard().cards[0].sliders[0].unconfirmed);
+    assert_eq!(
+        track_value(track),
+        confirmed,
+        "pre-write rejection lost valid confirmed value"
+    );
+    f.tab(Page::Displays);
+}
+
 fn verify_monitor_inventory_failure(f: &Fixture) {
     f.tab(Page::Monitors);
     let originals: Vec<_> = f
@@ -1399,6 +1662,163 @@ fn verify_monitor_inventory_failure(f: &Fixture) {
         assert_eq!(full_control_text(d.section), "Monitor settings");
         assert_ne!(unsafe { IsWindowEnabled(first_track) }, 0);
     }
+    f.tab(Page::Displays);
+}
+
+// These mock commands cover legal maximum-length names through the actual
+// Win32 EDIT/button path, not just the storage parser. No hotkeys are
+// registered: the mock profile helper supplies all-disabled bindings.
+fn verify_settings_name_entry(f: &Fixture) {
+    let monitors: Vec<_> = f
+        .dashboard()
+        .cards
+        .iter()
+        .map(|card| card.monitor.clone())
+        .collect();
+    let layout = tiles(&monitors);
+    let (profiles, disabled) = crate::profiles::mock_profiles_for_ui(&layout);
+    f.events([
+        Event::DisplayMap(Ok(layout.clone())),
+        Event::Monitors(monitors),
+        Event::LayoutProfiles(Ok((profiles.clone(), disabled.clone()))),
+        Event::Presets(Ok(vec!["Desk".into(), "Travel".into()])),
+    ]);
+    f.tab(Page::Displays);
+    f.drain_commands();
+    let (edit, save) = {
+        let d = f.dashboard();
+        (d.advanced.profile_name, d.advanced.profile_save)
+    };
+    let name = "🦎".repeat(48);
+    assert_eq!(name.encode_utf16().count(), 96);
+    set_text(edit, "");
+    let text = wide(&name);
+    unsafe {
+        SendMessageW(edit, EM_REPLACESEL, 1, text.as_ptr() as isize);
+    }
+    assert_eq!(read_edit_text(edit).unwrap(), name);
+    f.click(save);
+    assert!(f.drain_commands().iter().any(|command| {
+        matches!(command, Command::SaveLayout { name: actual, expected } if actual == &name && expected == &layout)
+    }));
+    f.event(Event::LayoutProfiles(Ok((profiles, disabled))));
+    set_text(edit, &"x".repeat(EDIT_TEXT_LIMIT + 1));
+    assert!(read_edit_text(edit).is_err());
+    f.drain_commands();
+    f.click(save);
+    assert!(
+        !f.drain_commands()
+            .iter()
+            .any(|command| matches!(command, Command::SaveLayout { .. }))
+    );
+    set_text(edit, "");
+
+    f.tab(Page::Monitors);
+    f.drain_commands();
+    let (edit, save) = {
+        let d = f.dashboard();
+        (d.advanced.preset_name, d.advanced.preset_save)
+    };
+    let name = "P".repeat(128);
+    set_text(edit, "");
+    let text = wide(&name);
+    unsafe {
+        SendMessageW(edit, EM_REPLACESEL, 1, text.as_ptr() as isize);
+    }
+    assert_eq!(read_edit_text(edit).unwrap(), name);
+    f.click(save);
+    assert!(
+        f.drain_commands()
+            .iter()
+            .any(|command| { matches!(command, Command::SavePreset(actual) if actual == &name) })
+    );
+    f.events([
+        Event::PresetFinished(Ok("Mock preset saved".into())),
+        Event::Presets(Ok(vec!["Desk".into(), "Travel".into()])),
+    ]);
+    set_text(edit, &"x".repeat(129));
+    f.drain_commands();
+    f.click(save);
+    assert!(
+        !f.drain_commands()
+            .iter()
+            .any(|command| matches!(command, Command::SavePreset(_)))
+    );
+    set_text(edit, "");
+    f.tab(Page::Displays);
+    f.drain_commands();
+}
+
+// The real page submits one explicit linked worker command with identities,
+// not cached percentages. Only actual readbacks update the slider controls.
+fn verify_linked_brightness(f: &Fixture) {
+    f.tab(Page::Monitors);
+    f.drain_commands();
+    let originals: Vec<_> = f
+        .dashboard()
+        .cards
+        .iter()
+        .map(|c| c.monitor.clone())
+        .collect();
+    let brightness = f.dashboard().cards[1]
+        .sliders
+        .iter()
+        .find(|s| s.setting == Setting::Brightness)
+        .unwrap()
+        .track;
+    let volume = f.dashboard().cards[1]
+        .sliders
+        .iter()
+        .find(|s| s.setting == Setting::Volume)
+        .unwrap()
+        .track;
+    let old_brightness = track_value(brightness);
+    let old_volume = track_value(volume);
+    f.dashboard_mut().quick_brightness(-10);
+    let commands = f.drain_commands();
+    let steps: Vec<_> = commands
+        .iter()
+        .filter_map(|c| {
+            if let Command::ShiftBrightness { expected, delta } = c {
+                Some((expected, *delta))
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(steps.len(), 1);
+    assert_eq!(steps[0].1, -10);
+    assert_eq!(steps[0].0.len(), originals.len());
+    assert!(!commands.iter().any(|c| matches!(c, Command::Set { .. })));
+    assert!(f.dashboard().advanced.preset_busy);
+    assert_eq!(
+        track_value(brightness),
+        old_brightness,
+        "must wait for fresh actual value"
+    );
+    // Simulate an externally changed brightness and hardware rounding.
+    let mut before = originals.clone();
+    for m in &mut before {
+        m.volume = None;
+        m.contrast = None;
+    }
+    before[1].brightness = Some(80);
+    let target = before[1].id.clone();
+    let plan = crate::presets::shift_brightness(&before, -10).unwrap();
+    let batch = plan.execute(|id, _, percent| Ok(if id == target { 68 } else { percent }));
+    f.event(Event::LinkedBrightness(Ok((before, batch))));
+    assert!(!f.dashboard().advanced.preset_busy);
+    assert_eq!(track_value(brightness), 68);
+    assert_eq!(
+        track_value(volume),
+        old_volume,
+        "brightness-only read must not alter speaker controls"
+    );
+    assert!(full_control_text(f.dashboard().advanced.linked_note).contains("1 rounded"));
+    f.events([
+        Event::DisplayMap(Ok(tiles(&originals))),
+        Event::Monitors(originals),
+    ]);
     f.tab(Page::Displays);
 }
 
@@ -3272,6 +3692,53 @@ fn verify_peripheral_hotplug_and_resume(f: &Fixture) {
             .iter()
             .any(|card| card.bar.is_some())
     );
+
+    // The native modal pump can deliver power events while Dashboard is
+    // borrowed. Its dedicated retry remains pending until the outer
+    // handler returns, even when no ordinary poll timers are running.
+    let nested_generation = refresh_mock_peripheral_read(f);
+    {
+        let held = f.dashboard_mut();
+        unsafe {
+            SendMessageW(f.hwnd, WM_POWERBROADCAST, PERIPHERAL_SUSPEND, 0);
+            SendMessageW(f.hwnd, WM_TIMER, DEFERRED_PERIPHERAL_TIMER, 0);
+            assert_eq!(
+                GetPropW(f.hwnd, w!("KaijuDeferredPeripheralEvent")) as usize,
+                2
+            );
+            // Verify actual timer installation, not merely that a manually
+            // injected retry message can consume the property.
+            assert_ne!(KillTimer(f.hwnd, DEFERRED_PERIPHERAL_TIMER), 0);
+        }
+        assert_eq!(held.devices.pending, Some(nested_generation));
+    }
+    unsafe { SendMessageW(f.hwnd, WM_TIMER, DEFERRED_PERIPHERAL_TIMER, 0) };
+    assert!(!f.dashboard().peripheral_interest());
+    assert!(f.dashboard().devices.pending.is_none());
+    f.drain_commands();
+    {
+        let held = f.dashboard_mut();
+        unsafe {
+            SendMessageW(f.hwnd, WM_POWERBROADCAST, PERIPHERAL_RESUME, 0);
+            SendMessageW(f.hwnd, WM_TIMER, DEFERRED_PERIPHERAL_TIMER, 0);
+            assert_eq!(
+                GetPropW(f.hwnd, w!("KaijuDeferredPeripheralEvent")) as usize,
+                3
+            );
+            // Verify actual timer installation, not merely that a manually
+            // injected retry message can consume the property.
+            assert_ne!(KillTimer(f.hwnd, DEFERRED_PERIPHERAL_TIMER), 0);
+        }
+        assert!(!held.peripheral_interest());
+    }
+    unsafe { SendMessageW(f.hwnd, WM_TIMER, DEFERRED_PERIPHERAL_TIMER, 0) };
+    let nested_resume = pending_peripheral_read(f);
+    assert!(nested_resume > nested_generation);
+    f.event(Event::Peripherals {
+        generation: nested_resume,
+        result: Ok(ready.clone()),
+    });
+    assert!(f.dashboard().peripheral_interest());
 
     // A topology burst immediately expires the old readbacks and cancels
     // the read in flight, but issues no new I/O until one coalescing tick.
