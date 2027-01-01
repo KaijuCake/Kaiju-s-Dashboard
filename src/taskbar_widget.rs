@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 // Compact category + numeric readback. Retain room for the widest ~100%
 // estimate in the system value font; the redundant meter is omitted.
-pub const WIDTH_DIP: i32 = 21 * dt::UNIT;
+pub const WIDTH_DIP: i32 = 22 * dt::UNIT;
 pub const MAX_VISIBLE: usize = 4;
 pub const MORE_DIP: i32 = 10 * dt::UNIT;
 pub const HEIGHT_DIP: i32 = 8 * dt::UNIT;
@@ -1806,7 +1806,7 @@ mod tests {
                 strip_options(1, 100)[0].width,
                 strip_options(1, 100)[0].height
             ),
-            (84, 32)
+            (88, 32)
         );
         for scale in [100, 125, 150, 175, 200, 225] {
             let layout = strip_options(1, scale)[0];
@@ -1814,6 +1814,6 @@ mod tests {
             assert!(w >= WIDTH_DIP && h >= HEIGHT_DIP && w % dt::UNIT == 0 && h % dt::UNIT == 0);
         }
         let layout = strip_options(1, 225)[0];
-        assert_eq!((layout.width, layout.height), (192, 72));
+        assert_eq!((layout.width, layout.height), (200, 72));
     }
 }
