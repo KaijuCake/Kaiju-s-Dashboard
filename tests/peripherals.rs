@@ -357,3 +357,144 @@ fn upstream_expired_snapshot_never_exposes_current_battery() {
     assert!(expired.summary().contains("out of date"));
     assert!(!expired.summary().contains("44%"));
 }
+
+#[test]
+fn topology_refresh_intent_coalesces_only_during_active_interest() {
+    let mut gate = PeripheralRefreshGate::default();
+    assert!(!gate.topology_changed(false));
+    assert!(!gate.request_waiting());
+    for _ in 0..8 {
+        assert!(gate.topology_changed(true));
+    }
+    assert!(gate.request_waiting());
+    gate.clear_request(); // one dispatched refresh acknowledges the burst
+    assert!(!gate.request_waiting());
+    gate.topology_changed(true);
+    gate.suspend();
+    assert!(!gate.allows_polling());
+    assert!(!gate.request_waiting());
+    assert!(!gate.topology_changed(true));
+    gate.resume();
+    assert!(gate.allows_polling());
+    assert!(
+        !gate.request_waiting(),
+        "resume must not redispatch suspended request"
+    );
+    assert!(gate.topology_changed(true));
+    assert!(gate.request_waiting());
+}
+
+#[test]
+fn verified_receiver_suppresses_only_redundant_unknown_parent_container() {
+    let container = "12345678-1234-1234-1234-123456789abc";
+    let parent = device(
+        &format!("windows-container:{container}"),
+        Some(container),
+        "Receiver",
+        true,
+        None,
+    );
+    let mut mouse = device(
+        &format!("logitech-lightspeed:{container}:1:4087:000123ab"),
+        None,
+        "G903",
+        true,
+        Some(50),
+    );
+    mouse.source = BatterySource::LogitechVoltageEstimate;
+    let mut keyboard = device(
+        &format!("logitech-lightspeed:{container}:2:4003:000123ac"),
+        None,
+        "Keyboard",
+        true,
+        Some(75),
+    );
+    keyboard.category = DeviceCategory::Keyboard;
+    keyboard.source = BatterySource::LogitechHidpp;
+    let independent = device("other", Some("other"), "Receiver", true, None);
+    let snapshot = PeripheralSnapshot::ready(vec![
+        parent.clone(),
+        mouse.clone(),
+        keyboard.clone(),
+        independent.clone(),
+    ]);
+    assert_eq!(snapshot.devices.len(), 3);
+    assert!(snapshot.devices.iter().any(|d| d.id == mouse.id));
+    assert!(snapshot.devices.iter().any(|d| d.id == keyboard.id));
+    assert!(snapshot.devices.iter().any(|d| d.id == independent.id));
+    assert!(!snapshot.devices.iter().any(|d| d.id == parent.id));
+    assert_eq!(
+        PeripheralSnapshot::ready(vec![parent.clone()])
+            .devices
+            .len(),
+        1
+    );
+    let measured_parent = PeripheralDevice {
+        battery: Some(60),
+        ..parent.clone()
+    };
+    assert_eq!(
+        PeripheralSnapshot::ready(vec![measured_parent, mouse.clone()])
+            .devices
+            .len(),
+        2
+    );
+    // A similar string or unverified source cannot suppress another record.
+    let unverified = PeripheralDevice {
+        source: BatterySource::WindowsDeviceProperty,
+        ..mouse.clone()
+    };
+    assert_eq!(
+        PeripheralSnapshot::ready(vec![parent.clone(), unverified])
+            .devices
+            .len(),
+        2
+    );
+    let invalid = PeripheralDevice {
+        id: format!("logitech-lightspeed:{container}:0:4087:000123ab"),
+        ..mouse
+    };
+    assert_eq!(
+        PeripheralSnapshot::ready(vec![parent, invalid])
+            .devices
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn oversized_or_control_identity_and_unattributed_percentage_do_not_enter_ui() {
+    let long_name = "🐁".repeat(2000);
+    let mut unknown = device("unknown", None, &long_name, true, Some(1));
+    unknown.source = BatterySource::Unknown;
+    let snapshot = PeripheralSnapshot::ready(vec![
+        unknown,
+        device(&"x".repeat(1001), None, "Too long", true, Some(2)),
+        device(
+            "bad
+id",
+            None,
+            "Control",
+            true,
+            Some(3),
+        ),
+        device("ok", Some("bad	container"), "Valid", true, Some(80)),
+    ]);
+    assert_eq!(snapshot.devices.len(), 2);
+    let unknown = snapshot.devices.iter().find(|d| d.id == "unknown").unwrap();
+    assert!(unknown.battery.is_none());
+    assert!(unknown.name.encode_utf16().count() <= 256);
+    assert!(unknown.name.ends_with('…'));
+    let valid = snapshot.devices.iter().find(|d| d.id == "ok").unwrap();
+    assert_eq!(valid.identity(), "instance:ok");
+    assert_eq!(snapshot.lowest_connected().unwrap().battery, Some(80));
+}
+
+#[test]
+fn exact_reading_wins_equal_level_tie_against_estimated() {
+    let mut estimated = device("a", None, "Estimated", true, Some(50));
+    estimated.source = BatterySource::LogitechVoltageEstimate;
+    let exact = device("z", None, "Exact", true, Some(50));
+    let snapshot = PeripheralSnapshot::ready(vec![estimated, exact]);
+    assert_eq!(snapshot.lowest_connected().unwrap().id, "z");
+}

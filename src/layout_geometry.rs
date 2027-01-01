@@ -166,6 +166,33 @@ pub(super) fn validate_arrangement(
     validate_for_primary(tiles, positions, primary)
 }
 
+/// Swap the two displayed positions using the same rectangle, connectivity
+/// and desktop bounds validator as drag, saved layouts and primary changes.
+pub(super) fn swap_positions(
+    tiles: &[DisplayTile],
+    first: &str,
+    second: &str,
+) -> Result<Vec<DisplayPosition>, String> {
+    primary_index(tiles)?;
+    if first.eq_ignore_ascii_case(second) {
+        return Err("Choose two different displays.".into());
+    }
+    let find = |name: &str| {
+        tiles
+            .iter()
+            .position(|tile| tile.device_name.eq_ignore_ascii_case(name))
+            .ok_or_else(|| {
+                "A selected display is no longer active. Refresh displays and try again.".to_owned()
+            })
+    };
+    let (first, second) = (find(first)?, find(second)?);
+    let mut positions = current_positions(tiles);
+    let old = (positions[first].x, positions[first].y);
+    (positions[first].x, positions[first].y) = (positions[second].x, positions[second].y);
+    (positions[second].x, positions[second].y) = old;
+    validate_arrangement(tiles, &positions)
+}
+
 /// A primary switch is a translation of the same validated desktop.
 pub(super) fn arrangement_with_primary(
     tiles: &[DisplayTile],
@@ -275,6 +302,36 @@ pub fn snap_move(
     x: i32,
     y: i32,
 ) -> Result<Vec<DisplayPosition>, String> {
+    snap_move_internal(tiles, device_name, x, y, None)
+}
+
+/// Keyboard-only counterpart to dragging a tile across the desktop. A regular
+/// nudge can be stuck at a connected edge; repeated keypresses cannot cross a
+/// transient gap/overlap. Jump to the nearest legal edge in the given
+/// direction, without accepting disconnected intermediate positions.
+pub fn snap_move_to_edge(
+    tiles: &[DisplayTile],
+    device_name: &str,
+    direction: (i32, i32),
+) -> Result<Vec<DisplayPosition>, String> {
+    let direction = (direction.0.signum(), direction.1.signum());
+    if direction.0.abs() + direction.1.abs() != 1 {
+        return Err("Choose one direction when moving a display to another edge.".into());
+    }
+    let tile = tiles
+        .iter()
+        .find(|tile| tile.device_name.eq_ignore_ascii_case(device_name))
+        .ok_or("A selected display is no longer active. Refresh displays.")?;
+    snap_move_internal(tiles, device_name, tile.x, tile.y, Some(direction))
+}
+
+fn snap_move_internal(
+    tiles: &[DisplayTile],
+    device_name: &str,
+    x: i32,
+    y: i32,
+    direction: Option<(i32, i32)>,
+) -> Result<Vec<DisplayPosition>, String> {
     let primary = primary_index(tiles)?;
     if tiles.len() < 2 {
         return Err("Connect and extend at least two displays to arrange them.".into());
@@ -297,6 +354,14 @@ pub fn snap_move(
         .collect();
     let mut best: Option<(i128, bool, Vec<DisplayPosition>)> = None;
     let mut consider = |pos: (i64, i64), exchange: Option<usize>| {
+        if let Some((dx, dy)) = direction {
+            // Check the unnormalized selected displacement, not its final
+            // origin-relative coordinate (the primary always rebases to 0).
+            let (ox, oy) = initial[moved];
+            if (pos.0 - ox) * i64::from(dx) + (pos.1 - oy) * i64::from(dy) <= 0 {
+                return;
+            }
+        }
         let score = distance(pos, target);
         let swaps = exchange.is_some();
         if best
@@ -314,7 +379,9 @@ pub fn snap_move(
             best = Some((score, swaps, positions));
         }
     };
-    consider(target, None);
+    if direction.is_none() {
+        consider(target, None);
+    }
     // Coordinates at the edges of all other rectangles are useful when a
     // third display would otherwise overlap a snapped tile.
     let mut xs = vec![target.0];
@@ -340,27 +407,44 @@ pub fn snap_move(
         if i == moved {
             continue;
         }
-        consider(initial[i], Some(i));
+        if direction.is_none() {
+            consider(initial[i], Some(i));
+        }
         let min_y = other.top - height + 1;
         let max_y = other.bottom - 1;
         for yy in ys.iter().copied().chain([min_y, max_y]) {
             let yy = yy.clamp(min_y, max_y);
-            consider((other.left - width, yy), None);
-            consider((other.right, yy), None);
+            if direction.is_none() || direction == Some((-1, 0)) {
+                consider((other.left - width, yy), None);
+            }
+            if direction.is_none() || direction == Some((1, 0)) {
+                consider((other.right, yy), None);
+            }
         }
         let min_x = other.left - width + 1;
         let max_x = other.right - 1;
         for xx in xs.iter().copied().chain([min_x, max_x]) {
             let xx = xx.clamp(min_x, max_x);
-            consider((xx, other.top - height), None);
-            consider((xx, other.bottom), None);
+            if direction.is_none() || direction == Some((0, -1)) {
+                consider((xx, other.top - height), None);
+            }
+            if direction.is_none() || direction == Some((0, 1)) {
+                consider((xx, other.bottom), None);
+            }
         }
     }
     // The existing position is a last resort if all candidate moves are
     // invalid. UI can treat an unchanged result as a no-op.
-    consider(initial[moved], None);
-    best.map(|(_, _, positions)| positions)
-        .ok_or_else(|| "No connected arrangement was found. Try an adjacent edge.".into())
+    if direction.is_none() {
+        consider(initial[moved], None);
+    }
+    best.map(|(_, _, positions)| positions).ok_or_else(|| {
+        if direction.is_some() {
+            "No connected edge is available in that direction; the arrangement was kept.".into()
+        } else {
+            "No connected arrangement was found. Try an adjacent edge.".into()
+        }
+    })
 }
 
 #[cfg(test)]
@@ -385,6 +469,72 @@ mod tests {
             x,
             y,
         }
+    }
+
+    #[test]
+    fn swapping_outer_displays_preserves_physical_primary_with_negative_coordinates() {
+        let mut tiles = [
+            display("A", -3840, 67, 1920, 1080, false),
+            display("B", -1920, 67, 1920, 1080, false),
+            display("C", 0, 0, 1920, 1080, true),
+        ];
+        let swapped = swap_positions(&tiles, "A", "c").unwrap();
+        assert_eq!(
+            swapped,
+            [
+                position("A", 3840, -67),
+                position("B", 1920, 0),
+                position("C", 0, 0)
+            ]
+        );
+        for (tile, placement) in tiles.iter_mut().zip(&swapped) {
+            (tile.x, tile.y) = (placement.x, placement.y);
+        }
+        assert_eq!(
+            swap_positions(&tiles, "A", "C").unwrap(),
+            [
+                position("A", -3840, 67),
+                position("B", -1920, 67),
+                position("C", 0, 0)
+            ]
+        );
+    }
+
+    #[test]
+    fn swap_rejects_overlap_disconnected_rectangles_and_oversized_edges() {
+        let overlap = [
+            display("A", 0, 0, 1280, 1080, true),
+            display("B", 1280, 0, 1920, 1080, false),
+        ];
+        assert!(
+            swap_positions(&overlap, "A", "B")
+                .unwrap_err()
+                .contains("overlap")
+        );
+        let disconnected = [
+            display("A", 0, 0, 1920, 1080, true),
+            display("B", 1920, 0, 1280, 1080, false),
+        ];
+        assert!(
+            swap_positions(&disconnected, "A", "B")
+                .unwrap_err()
+                .contains("gap")
+        );
+        // Both swapped origins are representable, but the right edge of a
+        // third monitor would overflow the signed Windows desktop bounds.
+        let overflow = [
+            display("A", 0, 0, 100, 100, true),
+            display("B", -100, 0, 100, 100, false),
+            display("C", 100, 0, i32::MAX as u32 - 100, 100, false),
+        ];
+        assert!(validate_arrangement(&overflow, &current_positions(&overflow)).is_ok());
+        assert!(
+            swap_positions(&overflow, "A", "B")
+                .unwrap_err()
+                .contains("range")
+        );
+        assert!(swap_positions(&overlap, "A", "a").is_err());
+        assert!(swap_positions(&overlap, "A", "missing").is_err());
     }
 
     #[test]
@@ -421,6 +571,30 @@ mod tests {
         ];
         let placed = snap_move(&tiles, "B", 0, 0).unwrap();
         assert_eq!(placed, [position("A", 0, 0), position("B", -1920, 0)]);
+    }
+
+    #[test]
+    fn keyboard_edge_move_crosses_a_blocked_nudge_without_invalid_intermediate_layout() {
+        let tiles = [
+            display("A", 0, 0, 1920, 1080, true),
+            display("B", 1920, 0, 1080, 1920, false),
+        ];
+        assert_eq!(
+            snap_move(&tiles, "B", 1888, 0).unwrap(),
+            current_positions(&tiles)
+        );
+        let left = snap_move_to_edge(&tiles, "B", (-1, 0)).unwrap();
+        assert_eq!(left, [position("A", 0, 0), position("B", -1080, 0)]);
+        assert_eq!(validate_arrangement(&tiles, &left).unwrap(), left);
+        // Moving the physical primary still means rebase every other display.
+        let primary = snap_move_to_edge(&tiles, "A", (1, 0)).unwrap();
+        assert_eq!(primary, [position("A", 0, 0), position("B", -1080, 0)]);
+        assert!(
+            snap_move_to_edge(&tiles, "B", (1, 0))
+                .unwrap_err()
+                .contains("No connected edge")
+        );
+        assert!(snap_move_to_edge(&tiles, "B", (1, 1)).is_err());
     }
 
     #[test]

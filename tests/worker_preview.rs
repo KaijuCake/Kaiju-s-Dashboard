@@ -160,9 +160,11 @@ mod layout {
     pub static SAVED: AtomicUsize = AtomicUsize::new(0);
     pub static RESTORED: AtomicUsize = AtomicUsize::new(0);
     pub static READ_MODES: AtomicUsize = AtomicUsize::new(0);
+    pub static PREVIEW_MAPS: AtomicUsize = AtomicUsize::new(0);
+    pub static APPLY_GATE: Mutex<()> = Mutex::new(());
     pub static TILES: Mutex<Vec<DisplayTile>> = Mutex::new(vec![]);
     pub fn reset() {
-        for n in [&APPLIED, &SAVED, &RESTORED, &READ_MODES] {
+        for n in [&APPLIED, &SAVED, &RESTORED, &READ_MODES, &PREVIEW_MAPS] {
             n.store(0, SeqCst);
         }
         *TILES.lock().unwrap() = vec![
@@ -221,6 +223,7 @@ mod layout {
             Ok(())
         }
         pub fn preview_map(&self) -> Result<Vec<DisplayTile>, String> {
+            PREVIEW_MAPS.fetch_add(1, SeqCst);
             display_map()
         }
     }
@@ -229,6 +232,7 @@ mod layout {
     }
     fn applied() -> Result<Layout, String> {
         APPLIED.fetch_add(1, SeqCst);
+        let _apply_in_flight = APPLY_GATE.lock().unwrap();
         Ok(Layout)
     }
     pub fn swap(_: &str, _: &str) -> Result<Layout, String> {
@@ -280,6 +284,7 @@ mod monitors {
     pub static WRITES: AtomicUsize = AtomicUsize::new(0);
     pub static DDC_READS: AtomicUsize = AtomicUsize::new(0);
     pub static DDC_WRITES: AtomicUsize = AtomicUsize::new(0);
+    pub static WRITE_GATE: Mutex<()> = Mutex::new(());
     pub static DEVICES: Mutex<Vec<Monitor>> = Mutex::new(vec![]);
     pub static LOG: Mutex<Vec<String>> = Mutex::new(vec![]);
     pub fn reset() {
@@ -317,6 +322,7 @@ mod monitors {
     }
     pub fn set(id: &str, setting: Setting, percent: u8) -> Result<u8, String> {
         WRITES.fetch_add(1, SeqCst);
+        let _in_flight = WRITE_GATE.lock().unwrap();
         LOG.lock()
             .unwrap()
             .push(format!("write:{id}:{setting}:{percent}"));
@@ -378,7 +384,7 @@ mod monitors {
 mod audio {
     use std::sync::{
         Mutex,
-        atomic::{AtomicUsize, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
     };
     #[derive(Clone, Debug, Eq, PartialEq)]
     pub struct AudioEndpoint {
@@ -396,8 +402,12 @@ mod audio {
     pub static DEVICES: Mutex<Vec<AudioEndpoint>> = Mutex::new(vec![]);
     pub static MUTATIONS: Mutex<Vec<Mutation>> = Mutex::new(vec![]);
     pub static SCANS: AtomicUsize = AtomicUsize::new(0);
+    pub static CREATED: AtomicUsize = AtomicUsize::new(0);
+    pub static FAIL_READBACK: AtomicUsize = AtomicUsize::new(0);
     pub fn reset() {
         SCANS.store(0, SeqCst);
+        CREATED.store(0, SeqCst);
+        FAIL_READBACK.store(0, SeqCst);
         *DEVICES.lock().unwrap() = vec![
             AudioEndpoint {
                 id: "opaque-a".into(),
@@ -419,46 +429,63 @@ mod audio {
     pub struct AudioController;
     impl AudioController {
         pub fn new() -> Result<Self, String> {
+            CREATED.fetch_add(1, SeqCst);
             Ok(Self)
         }
         pub fn enumerate(&self) -> Result<Vec<AudioEndpoint>, String> {
             SCANS.fetch_add(1, SeqCst);
             Ok(DEVICES.lock().unwrap().clone())
         }
-        pub fn read_state(&self, id: &str) -> Result<(u8, bool), String> {
-            DEVICES
-                .lock()
-                .unwrap()
-                .iter()
-                .find(|e| e.id == id)
-                .map(|e| (e.volume, e.muted))
-                .ok_or("disconnected".into())
+        fn confirm_readback<T>(&self, stopping: &AtomicBool, value: T) -> Result<T, String> {
+            if stopping.load(SeqCst) {
+                return Err("mock closing".into());
+            }
+            if FAIL_READBACK.swap(0, SeqCst) != 0 {
+                return Err("mock audio service invalidated during readback".into());
+            }
+            Ok(value)
         }
-        pub fn set_volume(&self, id: &str, volume: u8) -> Result<(), String> {
+        pub fn set_volume(
+            &self,
+            id: &str,
+            volume: u8,
+            stopping: &AtomicBool,
+        ) -> Result<u8, String> {
             let mut devices = DEVICES.lock().unwrap();
             let e = devices
                 .iter_mut()
                 .find(|e| e.id == id)
                 .ok_or("disconnected")?;
+            if stopping.load(SeqCst) {
+                return Err("mock closing".into());
+            }
             e.volume = volume;
             MUTATIONS
                 .lock()
                 .unwrap()
                 .push(Mutation::Volume(id.into(), volume));
-            Ok(())
+            self.confirm_readback(stopping, e.volume)
         }
-        pub fn set_mute(&self, id: &str, muted: bool) -> Result<(), String> {
+        pub fn set_mute(
+            &self,
+            id: &str,
+            muted: bool,
+            stopping: &AtomicBool,
+        ) -> Result<bool, String> {
             let mut devices = DEVICES.lock().unwrap();
             let e = devices
                 .iter_mut()
                 .find(|e| e.id == id)
                 .ok_or("disconnected")?;
+            if stopping.load(SeqCst) {
+                return Err("mock closing".into());
+            }
             e.muted = muted;
             MUTATIONS
                 .lock()
                 .unwrap()
                 .push(Mutation::Mute(id.into(), muted));
-            Ok(())
+            self.confirm_readback(stopping, e.muted)
         }
     }
 }
@@ -891,6 +918,58 @@ mod tests {
             ]
         );
     }
+    #[test]
+    fn failed_audio_readback_reopens_controller_without_repeating_mutation() {
+        let _f = Fixture::new();
+        let w = Worker::new(|| {});
+        audio::FAIL_READBACK.store(1, SeqCst);
+        av(&w, "opaque-a", 58, 122);
+        await_event(&w, 3000, |e| {
+            matches!(
+                e,
+                Event::AudioVolume {
+                    request: 122,
+                    result: Err(_),
+                    ..
+                }
+            )
+        });
+        assert_eq!(audio::CREATED.load(SeqCst), 1);
+        assert_eq!(
+            *audio::MUTATIONS.lock().unwrap(),
+            [audio::Mutation::Volume("opaque-a".into(), 58)]
+        );
+
+        // The next deliberate action must create a fresh controller. No
+        // implicit second volume write follows a failed confirmation.
+        audio::FAIL_READBACK.store(1, SeqCst);
+        w.submit(Command::SetAudioMute {
+            id: "opaque-a".into(),
+            muted: true,
+        });
+        await_event(&w, 3000, |e| {
+            matches!(e, Event::AudioMute { result: Err(_), .. })
+        });
+        assert_eq!(audio::CREATED.load(SeqCst), 2);
+        assert_eq!(
+            *audio::MUTATIONS.lock().unwrap(),
+            [
+                audio::Mutation::Volume("opaque-a".into(), 58),
+                audio::Mutation::Mute("opaque-a".into(), true)
+            ]
+        );
+
+        w.submit(Command::ReadAudio);
+        let event = await_event(&w, 3000, |e| matches!(e, Event::Audio(Ok(_))));
+        assert!(
+            matches!(event, Event::Audio(Ok(devices)) if devices[0].volume == 58
+            && devices[0].muted && devices[0].is_default
+            && devices[1].volume == 70 && !devices[1].muted)
+        );
+        assert_eq!(audio::CREATED.load(SeqCst), 3);
+        assert_eq!(audio::MUTATIONS.lock().unwrap().len(), 2);
+    }
+
     #[test]
     fn input_switch_flushes_pending_writes_and_never_scans_afterwards() {
         let _f = Fixture::new();
@@ -1373,6 +1452,99 @@ mod tests {
             matches!(event, Event::Peripherals { generation: 3, result: Err(ref e) } if e == "mock scan failed")
         );
         assert_eq!(peripheral_windows::SCANS.load(SeqCst), 3);
+    }
+
+    #[test]
+    fn quit_during_pending_write_flush_never_starts_next_write_or_preview() {
+        let _f = Fixture::new();
+        let w = Worker::new(|| {});
+        let stopper = w.stopping_signal_for_test();
+        // Freeze an initial audio scan so the real queue is fully ordered
+        // before it starts draining the preview's preceding slider writes.
+        let audio_gate = audio::DEVICES.lock().unwrap();
+        let write_gate = monitors::WRITE_GATE.lock().unwrap();
+        w.submit(Command::ReadAudio);
+        wait_until(|| audio::SCANS.load(SeqCst) == 1);
+        set(&w, "A", 51, 201);
+        set(&w, "B", 52, 202);
+        av(&w, "opaque-a", 60, 203);
+        w.submit(arrange());
+        drop(audio_gate);
+        wait_until(|| monitors::WRITES.load(SeqCst) == 1);
+
+        // Quit while the first native write is still in flight. It can
+        // finish, but no next hardware request may begin after stop.
+        let shutdown = thread::spawn(move || drop(w));
+        wait_until(|| stopper.load(SeqCst));
+        drop(write_gate);
+        shutdown.join().unwrap();
+        assert_eq!(monitors::WRITES.load(SeqCst), 1);
+        assert!(audio::MUTATIONS.lock().unwrap().is_empty());
+        assert_eq!(layout::APPLIED.load(SeqCst), 0);
+        assert_eq!(layout::SAVED.load(SeqCst), 0);
+    }
+
+    #[test]
+    fn quit_while_display_api_is_applying_must_restore_before_preview_queries() {
+        let _f = Fixture::new();
+        let w = Worker::new(|| {});
+        let stopper = w.stopping_signal_for_test();
+        let apply_gate = layout::APPLY_GATE.lock().unwrap();
+        w.submit(arrange());
+        wait_until(|| layout::APPLIED.load(SeqCst) == 1);
+        let shutdown = thread::spawn(move || drop(w));
+        wait_until(|| stopper.load(SeqCst));
+        drop(apply_gate);
+        shutdown.join().unwrap();
+        assert_eq!(layout::APPLIED.load(SeqCst), 1);
+        assert_eq!(layout::RESTORED.load(SeqCst), 1);
+        assert_eq!(layout::SAVED.load(SeqCst), 0);
+        assert_eq!(layout::PREVIEW_MAPS.load(SeqCst), 0);
+    }
+
+    #[test]
+    fn quit_during_refresh_audio_scan_skips_followup_monitor_query() {
+        let _f = Fixture::new();
+        let w = Worker::new(|| {});
+        let stopper = w.stopping_signal_for_test();
+        let audio_gate = audio::DEVICES.lock().unwrap();
+        w.submit(Command::Refresh);
+        wait_until(|| audio::SCANS.load(SeqCst) == 1);
+        let shutdown = thread::spawn(move || drop(w));
+        wait_until(|| stopper.load(SeqCst));
+        drop(audio_gate);
+        shutdown.join().unwrap();
+        assert_eq!(audio::SCANS.load(SeqCst), 1);
+        assert_eq!(monitors::SCANS.load(SeqCst), 0);
+        assert_eq!(monitors::WRITES.load(SeqCst), 0);
+        assert_eq!(layout::APPLIED.load(SeqCst), 0);
+    }
+
+    #[test]
+    fn quit_mid_preset_does_not_continue_writing_other_settings() {
+        let _f = Fixture::new();
+        let w = Worker::new(|| {});
+        let stopper = w.stopping_signal_for_test();
+        w.submit(Command::SavePreset("Desk".into()));
+        await_event(&w, 3000, |e| matches!(e, Event::PresetFinished(Ok(_))));
+        // At least two settings must need restoration after capturing.
+        {
+            let mut monitors = monitors::DEVICES.lock().unwrap();
+            monitors[0].brightness = Some(55);
+            monitors[0].contrast = Some(66);
+            monitors[1].brightness = Some(65);
+        }
+        let write_gate = monitors::WRITE_GATE.lock().unwrap();
+        w.submit(Command::ApplyPreset("Desk".into()));
+        wait_until(|| monitors::WRITES.load(SeqCst) == 1);
+        let shutdown = thread::spawn(move || drop(w));
+        wait_until(|| stopper.load(SeqCst));
+        drop(write_gate);
+        shutdown.join().unwrap();
+        assert_eq!(monitors::WRITES.load(SeqCst), 1);
+        // Save captured the preset, Apply enumerated once. No post-quit
+        // readback scan or second hardware call followed the in-flight write.
+        assert_eq!(monitors::SCANS.load(SeqCst), 2);
     }
 
     #[test]

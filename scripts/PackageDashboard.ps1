@@ -104,13 +104,38 @@ public static class KaijuReleaseResourceProbe {
     }
     Compress-Archive -LiteralPath (Get-ChildItem -LiteralPath $Stage | ForEach-Object FullName) -DestinationPath $Zip
 
-    # Inspect the archive to guarantee a double-clickable EXE at the ZIP root.
+    # Inspect the archive to guarantee a byte-identical, double-clickable EXE at the ZIP root.
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $Archive = [IO.Compression.ZipFile]::OpenRead($Zip)
     try {
         $Entries = @($Archive.Entries | ForEach-Object { $_.FullName.Replace("\", "/") })
+        # Windows extraction is case-insensitive. Reject duplicate entry names
+        # as well as unsafe paths rather than accepting an ambiguous package.
+        $SeenEntries = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        foreach ($EntryName in $Entries) {
+            if (-not $SeenEntries.Add($EntryName) -or $EntryName.StartsWith("/") -or
+                $EntryName.Contains(":") -or (($EntryName -split "/") -contains "..")) {
+                throw "Unsafe or duplicate archive entry: $EntryName."
+            }
+        }
         foreach ($Required in @("kaijus-dashboard.exe", "README.md", "LICENSE")) {
-            if ($Required -notin $Entries) { throw "Package is missing $Required." }
+            if ($Required -cnotin $Entries) { throw "Package is missing $Required." }
+            $RequiredEntry = $Archive.GetEntry($Required)
+            if ($null -eq $RequiredEntry -or $RequiredEntry.Length -le 0) {
+                throw "Package entry is empty: $Required."
+            }
+        }
+        $ExeEntry = $Archive.GetEntry("kaijus-dashboard.exe")
+        $Stream = $ExeEntry.Open()
+        $Sha = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            $ArchivedExeHash = [BitConverter]::ToString($Sha.ComputeHash($Stream)).Replace("-", "")
+        } finally {
+            $Stream.Dispose()
+            $Sha.Dispose()
+        }
+        if ($ArchivedExeHash -ne (Get-FileHash -Algorithm SHA256 -LiteralPath $Exe).Hash) {
+            throw "Archived dashboard executable differs from the verified build."
         }
         if ($ReleaseChecks) {
             if (-not ($Entries -like "third-party/*/LICENSE*") -or

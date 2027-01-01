@@ -118,8 +118,15 @@ fn normalize(m: Metadata) -> Option<PeripheralDevice> {
                     .is_some_and(|s| s.starts_with('.'))
         })
     });
-    let category = category(&m.categories)
-        .or_else(|| (!unrelated && battery.is_some()).then_some(DeviceCategory::Other))?;
+    // Explicit host/phone/network/battery component evidence takes
+    // precedence over an incidental input/audio interface category. A
+    // composite phone can expose headset or keyboard functionality without
+    // its system battery becoming an accessory battery.
+    if unrelated {
+        return None;
+    }
+    let category =
+        category(&m.categories).or_else(|| battery.is_some().then_some(DeviceCategory::Other))?;
     let charging = if connection == ConnectionStatus::Connected {
         match m.charging {
             Some(0) => Some(false),
@@ -175,6 +182,7 @@ mod native {
     ];
     const FILTER: &str = "(System.Devices.Connected:=System.StructuredQueryType.Boolean#True OR System.Devices.Paired:=System.StructuredQueryType.Boolean#True) AND System.Devices.LocalMachine:=System.StructuredQueryType.Boolean#False";
     const TIMEOUT: Duration = Duration::from_secs(3);
+    const MAX_INVENTORY_ROWS: usize = 256;
 
     struct Apartment;
     impl Drop for Apartment {
@@ -283,6 +291,11 @@ mod native {
                 charging: byte(&p, KEYS[6]),
             };
             if let Some(d) = normalize(metadata) {
+                if devices.len() >= MAX_INVENTORY_ROWS {
+                    return Err(
+                        "Windows peripheral inventory exceeded its 256-device safety limit.".into(),
+                    );
+                }
                 devices.push(d);
             }
         }
@@ -409,6 +422,30 @@ mod tests {
             .is_none()
         );
     }
+    #[test]
+    fn composite_host_phone_or_network_category_cannot_masquerade_as_peripheral() {
+        for unrelated in [
+            "Computer",
+            "Communication.Phone.Smartphone",
+            "Component.Battery",
+            "Network.Adapter",
+        ] {
+            for categories in [
+                vec!["Audio.Headset".into(), unrelated.into()],
+                vec![unrelated.into(), "Input.Mouse".into()],
+            ] {
+                assert!(
+                    normalize(Metadata {
+                        categories,
+                        ..mouse()
+                    })
+                    .is_none(),
+                    "{unrelated}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn transport_not_guessed_from_name_or_pairing() {
         let d = normalize(Metadata {

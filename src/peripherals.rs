@@ -1,5 +1,8 @@
 //! Read-only peripheral battery data. Voltage-derived estimates are explicitly identified; unknown is never a synthetic percentage.
-use std::{collections::BTreeMap, time::Instant};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Instant,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum DeviceCategory {
@@ -124,6 +127,40 @@ impl PeripheralDevice {
     }
 }
 
+/// Local refresh intent only; it never reads a device. Topology bursts are
+/// collapsed into one refresh on the existing freshness timer. Suspension
+/// suppresses both periodic and explicit refreshes until the resume event.
+#[derive(Debug, Default)]
+pub struct PeripheralRefreshGate {
+    suspended: bool,
+    requested: bool,
+}
+impl PeripheralRefreshGate {
+    pub fn allows_polling(&self) -> bool {
+        !self.suspended
+    }
+    pub fn topology_changed(&mut self, interested: bool) -> bool {
+        if self.suspended || !interested {
+            return false;
+        }
+        self.requested = true;
+        true
+    }
+    pub fn suspend(&mut self) {
+        self.suspended = true;
+        self.requested = false;
+    }
+    pub fn resume(&mut self) {
+        self.suspended = false;
+    }
+    pub fn request_waiting(&self) -> bool {
+        self.requested && !self.suspended
+    }
+    pub fn clear_request(&mut self) {
+        self.requested = false;
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum ScanState {
     #[default]
@@ -211,7 +248,13 @@ impl PeripheralSnapshot {
         self.devices
             .iter()
             .filter(|d| d.is_connected() && d.battery.is_some_and(|n| n <= 100))
-            .min_by_key(|d| (d.battery.unwrap_or(101), d.identity()))
+            .min_by_key(|d| {
+                (
+                    d.battery.unwrap_or(101),
+                    d.source.is_estimate(),
+                    d.identity(),
+                )
+            })
     }
     pub fn summary(&self) -> String {
         match &self.state {
@@ -269,6 +312,18 @@ impl PeripheralSnapshot {
     }
 }
 
+// Keep decoded local metadata and accessibility captions bounded. All
+// production providers use GUIDs, bounded companion keys, or short receiver
+// identities; these limits allow the persisted provider prefix as well.
+const IDENTITY_MAX_UNITS: usize = 1000;
+const DISPLAY_NAME_MAX_UNITS: usize = 256;
+
+fn valid_identity_text(id: &str) -> bool {
+    !id.trim().is_empty()
+        && id.encode_utf16().count() <= IDENTITY_MAX_UNITS
+        && !id.chars().any(char::is_control)
+}
+
 fn canonical_id(id: &str) -> String {
     id.trim().to_ascii_lowercase()
 }
@@ -276,7 +331,7 @@ fn valid_container(id: Option<&str>) -> Option<String> {
     let id = canonical_id(id?).trim_matches(['{', '}']).to_owned();
     // GUID_NULL is not a physical-device identity; grouping by it would merge
     // unrelated hardware. Instance IDs are the fallback, never device names.
-    if id.is_empty() || id.contains('\0') || id == "00000000-0000-0000-0000-000000000000" {
+    if !valid_identity_text(&id) || id == "00000000-0000-0000-0000-000000000000" {
         None
     } else {
         Some(id)
@@ -310,11 +365,55 @@ fn bounded_utf16(text: &str, max: usize) -> String {
     output
 }
 
+/// Verified vendor rows keep their receiver's GUID in the stable
+/// provider-scoped identity, but never use it as a paired-device grouping
+/// key: several devices can share one receiver. Use the exact internal
+/// identity format only to identify a redundant, *unknown* Windows receiver
+/// container row. Never merge receiver siblings or attribute its value.
+fn verified_receiver_container(device: &PeripheralDevice) -> Option<&str> {
+    if !device.source.is_logitech() || !device.is_connected() || device.container_id.is_some() {
+        return None;
+    }
+    let mut fields = device.id.split(':');
+    if !matches!(
+        fields.next()?,
+        "logitech-lightspeed" | "logitech-unifying" | "logitech-bolt" | "logitech-nano"
+    ) {
+        return None;
+    }
+    let container = fields.next()?;
+    if container.len() != 36
+        || container == "00000000-0000-0000-0000-000000000000"
+        || container.bytes().enumerate().any(|(i, byte)| {
+            if [8, 13, 18, 23].contains(&i) {
+                byte != b'-'
+            } else {
+                !byte.is_ascii_hexdigit()
+            }
+        })
+    {
+        return None;
+    }
+    let slot = fields.next()?.parse::<u8>().ok()?;
+    let wpid = fields.next()?;
+    let unit = fields.next()?;
+    if !(1..=6).contains(&slot)
+        || wpid.len() != 4
+        || unit.len() != 8
+        || !matches!(u16::from_str_radix(wpid, 16).ok(), Some(1..=0xfffe))
+        || !matches!(u32::from_str_radix(unit, 16).ok(), Some(1..=0xffff_fffe))
+        || fields.next().is_some()
+    {
+        return None;
+    }
+    Some(container)
+}
+
 fn normalize_devices(devices: Vec<PeripheralDevice>) -> Vec<PeripheralDevice> {
     let mut devices: Vec<_> = devices
         .into_iter()
         .filter_map(|mut d| {
-            if d.id.trim().is_empty() || d.id.contains('\0') {
+            if !valid_identity_text(&d.id) {
                 return None;
             }
             if !d.source.is_batteryhub() {
@@ -325,10 +424,12 @@ fn normalize_devices(devices: Vec<PeripheralDevice>) -> Vec<PeripheralDevice> {
                 d.connection = ConnectionStatus::Unknown;
             }
             d.container_id = valid_container(d.container_id.as_deref());
-            d.name = clean_text(&d.name);
+            d.name = bounded_utf16(&clean_text(&d.name), DISPLAY_NAME_MAX_UNITS);
             // Disconnected readings (including previously cached PnP values) are
             // not current, and sentinel values such as 255 are not percentages.
-            d.battery = d.battery.filter(|n| d.is_connected() && *n <= 100);
+            d.battery = d
+                .battery
+                .filter(|n| d.is_connected() && *n <= 100 && d.source != BatterySource::Unknown);
             if !d.is_connected() {
                 d.charging = None;
             }
@@ -338,6 +439,23 @@ fn normalize_devices(devices: Vec<PeripheralDevice>) -> Vec<PeripheralDevice> {
             Some(d)
         })
         .collect();
+    // Windows exposes a receiver as its own input container, while HID++
+    // reports verified paired devices. Once the latter exists, don't show an
+    // extra unknown Windows container as if another wireless battery device
+    // were detected. Retain any independent measured Windows row; never
+    // guess which paired slot that reading belongs to or merge by name.
+    let receiver_containers: BTreeSet<String> = devices
+        .iter()
+        .filter_map(|d| verified_receiver_container(d).map(str::to_owned))
+        .collect();
+    devices.retain(|d| {
+        !(d.source == BatterySource::Unknown
+            && d.battery.is_none()
+            && d.charging.is_none()
+            && d.container_id.as_deref().is_some_and(|id| {
+                receiver_containers.contains(id) && d.id == format!("windows-container:{id}")
+            }))
+    });
     // Some enumeration rows lack ContainerId even when another interface for
     // that exact instance has it. Resolve only unambiguous aliases.
     let mut aliases: BTreeMap<String, Option<String>> = BTreeMap::new();

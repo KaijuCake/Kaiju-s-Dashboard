@@ -385,3 +385,23 @@ fn linked_and_preset_plans_refuse_invalid_current_identity() {
         assert!(saved.plan(&current).is_err());
     }
 }
+
+#[test]
+fn idempotent_preset_capture_preserves_revision_and_other_open_readers() {
+    let folder = TestFolder::new();
+    let path = folder.path();
+    let monitor = [monitor("a", Some(20), Some(40), None)];
+    let mut first = PresetStore::load_from(&path).unwrap();
+    first.capture("Desk", &monitor).unwrap();
+    let bytes = fs::read(&path).unwrap();
+    let mut second = PresetStore::load_from(&path).unwrap();
+    first.capture("Desk", &monitor).unwrap();
+    assert_eq!(first.revision(), 1);
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    second.capture("Other", &monitor).unwrap();
+    assert_eq!(second.revision(), 2);
+    let changed = fs::read(&path).unwrap();
+    assert!(first.capture("Desk", &monitor).is_err());
+    assert_eq!(first.revision(), 1);
+    assert_eq!(fs::read(&path).unwrap(), changed);
+}

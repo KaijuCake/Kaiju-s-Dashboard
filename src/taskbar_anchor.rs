@@ -79,6 +79,7 @@ pub struct Anchor {
     pub rect: Rect,
     pub dpi: u32,
     pub taskbar_hwnd: usize,
+    shell_pid: u32,
     // Store the actual window (not its clipped/corroborated intersection)
     // and monitor observed alongside the accessibility snapshot. Geometry
     // changes invalidate occupancy evidence even if the old gap still lies
@@ -87,6 +88,12 @@ pub struct Anchor {
     monitor: Rect,
 }
 impl Anchor {
+    fn same_shell(self, hwnd: usize, taskbar_pid: Option<u32>, shell_pid: Option<u32>) -> bool {
+        self.taskbar_hwnd == hwnd
+            && self.shell_pid != 0
+            && taskbar_pid == Some(self.shell_pid)
+            && shell_pid == taskbar_pid
+    }
     fn same_geometry(self, taskbar_window: Rect, monitor: Rect) -> bool {
         self.taskbar_window == taskbar_window
             && self.monitor == monitor
@@ -273,6 +280,19 @@ fn structural_identity(class: &str, id: &str) -> bool {
         ]
         .iter()
         .any(|x| class.eq_ignore_ascii_case(x) || id.eq_ignore_ascii_case(x))
+}
+
+// UIA's group-role alone is not evidence that a region is empty. An
+// unknown leaf pane, toolbar, or disabled menu may still occupy the gap;
+// allow only actual grouping containers with a visible contained shell
+// child, never focusable or foreign controls.
+fn confirmed_structural(
+    focusable: bool,
+    shell_process: bool,
+    group_role_or_known_identity: bool,
+    visible_contained_shell_child: bool,
+) -> bool {
+    !focusable && shell_process && group_role_or_known_identity && visible_contained_shell_child
 }
 
 fn choose_target(
@@ -578,58 +598,63 @@ mod native {
                     carets.push(rect);
                 }
                 let focusable = uia(element.CachedIsKeyboardFocusable())?.as_bool();
-                let structural =
-                    if !focusable && pid == bar.pid as i32 && structural_identity(&class, &id) {
-                        // Cached children, not another remote provider query.
-                        // Corroborate the named container with a real visible
-                        // descendant, otherwise treat it as potentially occupied.
-                        element.GetCachedChildren().ok().is_some_and(|children| {
-                            children.Length().ok().is_some_and(|count| {
-                                (1..=MAX_CONTROLS).contains(&count)
-                                    && (0..count).any(|i| {
-                                        let Ok(child) = children.GetElement(i) else {
-                                            return false;
-                                        };
-                                        let Ok(hidden) = child.CachedIsOffscreen() else {
-                                            return false;
-                                        };
-                                        let Ok(r) = child.CachedBoundingRectangle() else {
-                                            return false;
-                                        };
-                                        !hidden.as_bool()
-                                            && rect.contains(Rect {
-                                                left: r.left,
-                                                top: r.top,
-                                                right: r.right,
-                                                bottom: r.bottom,
-                                            })
-                                    })
-                            })
+                let shell_process = pid == bar.pid as i32;
+                let known_group = structural_identity(&class, &id);
+                let grouping = known_group
+                    || [
+                        UIA_PaneControlTypeId,
+                        UIA_GroupControlTypeId,
+                        UIA_ToolBarControlTypeId,
+                        UIA_ListControlTypeId,
+                        UIA_WindowControlTypeId,
+                        UIA_TreeControlTypeId,
+                        UIA_TabControlTypeId,
+                        UIA_MenuControlTypeId,
+                    ]
+                    .contains(&role);
+                let child_evidence = if !focusable && shell_process && grouping {
+                    // Cached children, not another remote provider query.
+                    element.GetCachedChildren().ok().is_some_and(|children| {
+                        children.Length().ok().is_some_and(|count| {
+                            (1..=MAX_CONTROLS).contains(&count)
+                                && (0..count).any(|i| {
+                                    let Ok(child) = children.GetElement(i) else {
+                                        return false;
+                                    };
+                                    let Ok(hidden) = child.CachedIsOffscreen() else {
+                                        return false;
+                                    };
+                                    let Ok(r) = child.CachedBoundingRectangle() else {
+                                        return false;
+                                    };
+                                    !hidden.as_bool()
+                                        // A named shell structural container
+                                        // can legitimately host task buttons
+                                        // for separate application processes.
+                                        // For an otherwise unknown grouping,
+                                        // require a corroborating shell child.
+                                        && (known_group || child.CachedProcessId().ok() == Some(bar.pid as i32))
+                                        && rect.contains(Rect {
+                                            left: r.left,
+                                            top: r.top,
+                                            right: r.right,
+                                            bottom: r.bottom,
+                                        })
+                                })
                         })
-                    } else {
-                        false
-                    };
+                    })
+                } else {
+                    false
+                };
+                let structural =
+                    confirmed_structural(focusable, shell_process, grouping, child_evidence);
                 if structural && region_identity(&class, &id) && bar.rect.contains(rect) {
                     regions.push(rect);
                 }
-                // Control view includes structural containers. Their full
-                // area may be blank, so do not count non-leaf grouping
-                // containers. Count *all other* visible control rectangles,
-                // including text, custom controls, disabled buttons, etc.
-                if !structural
-                    && (focusable
-                        || ![
-                            UIA_PaneControlTypeId,
-                            UIA_GroupControlTypeId,
-                            UIA_ToolBarControlTypeId,
-                            UIA_ListControlTypeId,
-                            UIA_WindowControlTypeId,
-                            UIA_TreeControlTypeId,
-                            UIA_TabControlTypeId,
-                            UIA_MenuControlTypeId,
-                        ]
-                        .contains(&role))
-                {
+                // Unproven containers (including nonfocusable leaf panes,
+                // lists and toolbars) are uncertain occupied space. Never
+                // expose a guessed gap inside them.
+                if !structural {
                     occupied.push(rect);
                 }
             }
@@ -645,9 +670,7 @@ mod native {
         let hwnd = unsafe { FindWindowW(w!("Shell_TrayWnd"), std::ptr::null()) };
         let shell = unsafe { GetShellWindow() };
         if hwnd.is_null()
-            || hwnd as usize != anchor.taskbar_hwnd
-            || window_pid(hwnd).is_none()
-            || window_pid(hwnd) != window_pid(shell)
+            || !anchor.same_shell(hwnd as usize, window_pid(hwnd), window_pid(shell))
             || unsafe { IsWindowVisible(hwnd) } == 0
             || unsafe { GetDpiForWindow(hwnd) } != anchor.dpi
         {
@@ -741,6 +764,7 @@ mod native {
                 rect,
                 dpi: bar.dpi,
                 taskbar_hwnd: bar.hwnd as usize,
+                shell_pid: bar.pid,
                 taskbar_window: bar.window,
                 monitor: bar.monitor,
             },
@@ -799,6 +823,7 @@ mod tests {
             rect: r(1498, 1040, 1586, 1072),
             dpi: 96,
             taskbar_hwnd: 1,
+            shell_pid: 42,
             taskbar_window: BAR,
             monitor: MON,
         };
@@ -815,6 +840,39 @@ mod tests {
         let larger_monitor = r(0, 0, 1920, 1200);
         assert!(larger_monitor.contains(anchor.rect));
         assert!(!anchor.same_geometry(BAR, larger_monitor));
+    }
+
+    #[test]
+    fn cached_placement_rejects_reused_taskbar_handle_after_shell_restart() {
+        let anchor = Anchor {
+            rect: r(1498, 1040, 1586, 1072),
+            dpi: 96,
+            taskbar_hwnd: 1,
+            shell_pid: 42,
+            taskbar_window: BAR,
+            monitor: MON,
+        };
+        assert!(anchor.same_shell(1, Some(42), Some(42)));
+        assert!(!anchor.same_shell(1, Some(43), Some(43)));
+        assert!(!anchor.same_shell(1, Some(42), Some(43)));
+        assert!(!anchor.same_shell(2, Some(42), Some(42)));
+        assert!(!anchor.same_shell(1, None, None));
+    }
+
+    #[test]
+    fn unknown_leaf_group_blocks_gap_instead_of_implying_space() {
+        let caret = r(1590, 1038, 1630, 1074);
+        let leaf_group = r(1510, 1038, 1550, 1074);
+        assert!(!confirmed_structural(false, true, true, false));
+        let occupied = [r(800, 1034, 1400, 1078), caret, leaf_group];
+        assert_eq!(
+            layout_anchor(BAR, MON, caret, &occupied, 88, 32, 4),
+            Err(AnchorFailure::NoAvailableGap)
+        );
+        assert!(confirmed_structural(false, true, true, true));
+        assert!(!confirmed_structural(true, true, true, true));
+        assert!(!confirmed_structural(false, false, true, true));
+        assert!(!confirmed_structural(false, true, false, true));
     }
 
     #[test]

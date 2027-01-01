@@ -18,8 +18,8 @@ use windows_sys::Win32::UI::Accessibility::NotifyWinEvent;
 use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetCapture, GetFocus, IsWindowEnabled, SetFocus, TME_LEAVE, TRACKMOUSEEVENT,
-    TrackMouseEvent, VK_ESCAPE,
+    EnableWindow, GetActiveWindow, GetCapture, GetFocus, IsWindowEnabled, SetFocus, TME_LEAVE,
+    TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE,
 };
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -36,7 +36,7 @@ use crate::layout::DisplayModes;
 use crate::model::{DisplayTile, Monitor, Setting};
 use crate::nav_glyphs::{self, NavGlyph};
 use crate::peripheral_tray::Preference;
-use crate::peripherals::{BatterySource, PeripheralSnapshot, ScanState};
+use crate::peripherals::{BatterySource, PeripheralRefreshGate, PeripheralSnapshot, ScanState};
 use crate::profiles::{HotkeyAction, HotkeyBindings, HotkeyChord, Hotkeys, LayoutProfile};
 use crate::slider_design;
 use crate::taskbar_selection::{Selection, SelectionStore};
@@ -71,6 +71,12 @@ const WIDGET_TIMER: usize = 6;
 const PERIPHERAL_FRESHNESS_TIMER: usize = 7;
 const WIDGET_POLL_MS: u32 = 1_000;
 const PERIPHERALS_POLL_MS: u32 = 90_000;
+// Documented WinUser/Dbt.h notifications; no subscription or hardware wake API.
+// https://learn.microsoft.com/windows/win32/power/wm-powerbroadcast
+// https://learn.microsoft.com/windows/win32/devio/dbt-devnodes-changed
+const DEVICE_NODES_CHANGED: WPARAM = 7;
+const PERIPHERAL_SUSPEND: WPARAM = 4;
+const PERIPHERAL_RESUME: WPARAM = 0x12;
 const PERIPHERAL_SOURCE_NOTE: &str = "Uses Windows and supported Logitech battery reports, or a recent local BatteryHub snapshot if BatteryHub is already running. Some devices do not report a level.";
 const TAB_DISPLAYS: u16 = 120;
 const TAB_MONITORS: u16 = 121;
@@ -126,6 +132,70 @@ const RESET_MAP: u16 = 108;
 const TRAY_OPEN: i32 = 1101;
 const TRAY_QUIT: i32 = 1102;
 const TRAY_BATTERY_TOGGLE: i32 = 1103;
+const DEFERRED_WINDOW_TIMER: usize = 12;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(usize)]
+enum WindowAction {
+    Hide = 1,
+    Show = 2,
+    ShowDevices = 3,
+    Quit = 4,
+}
+
+impl WindowAction {
+    fn message(msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<Self> {
+        match msg {
+            WM_COMMAND if wparam == TRAY_QUIT as usize && lparam == 0 => Some(Self::Quit),
+            SHOW_DASHBOARD => Some(Self::Show),
+            SHOW_DEVICES_FROM_WIDGET => Some(Self::ShowDevices),
+            WM_CLOSE => Some(Self::Hide),
+            WM_COMMAND if wparam as u16 == IDCANCEL as u16 => Some(Self::Hide),
+            WM_KEYDOWN if wparam == VK_ESCAPE as usize => Some(Self::Hide),
+            _ => None,
+        }
+    }
+
+    fn deferred(hwnd: HWND) -> Option<Self> {
+        match unsafe { GetPropW(hwnd, w!("KaijuDeferredWindowAction")) } as usize {
+            1 => Some(Self::Hide),
+            2 => Some(Self::Show),
+            3 => Some(Self::ShowDevices),
+            4 => Some(Self::Quit),
+            _ => None,
+        }
+    }
+
+    fn defer(self, hwnd: HWND) {
+        unsafe {
+            // A requested Quit cannot be overwritten by a later request to
+            // reveal the app. Other visibility changes are last-intent-wins.
+            if Self::deferred(hwnd) != Some(Self::Quit) {
+                SetPropW(hwnd, w!("KaijuDeferredWindowAction"), self as usize as _);
+            }
+            SetTimer(hwnd, DEFERRED_WINDOW_TIMER, 100, None);
+        }
+    }
+
+    fn clear(hwnd: HWND) {
+        unsafe {
+            KillTimer(hwnd, DEFERRED_WINDOW_TIMER);
+            RemovePropW(hwnd, w!("KaijuDeferredWindowAction"));
+        }
+    }
+
+    fn dispatch(self, hwnd: HWND) {
+        unsafe {
+            let (msg, wp) = match self {
+                Self::Hide => (WM_CLOSE, 0),
+                Self::Show => (SHOW_DASHBOARD, 0),
+                Self::ShowDevices => (SHOW_DEVICES_FROM_WIDGET, 0),
+                Self::Quit => (WM_COMMAND, TRAY_QUIT as usize),
+            };
+            SendMessageW(hwnd, msg, wp, 0);
+        }
+    }
+}
 // The Windows bindings omit the trackbar's first message from commctrl.h.
 const TBM_GETPOS: u32 = WM_USER;
 
@@ -551,6 +621,7 @@ struct DevicesUi {
     generation: u64,
     checked_at: Option<Instant>,
     polling: bool,
+    refresh_gate: PeripheralRefreshGate,
     dirty: bool,
     rendered_fresh: bool,
 }
@@ -575,6 +646,7 @@ impl DevicesUi {
             generation: 0,
             checked_at: None,
             polling: false,
+            refresh_gate: PeripheralRefreshGate::default(),
             dirty: true,
             rendered_fresh: false,
         };
@@ -650,6 +722,8 @@ struct Dashboard {
     devices: DevicesUi,
     battery_preference: Option<Preference>,
     selection_store: Option<SelectionStore>,
+    preference_load_failed: bool,
+    selection_load_failed: bool,
     #[cfg(test)]
     mock_battery_enabled: bool,
     taskbar_widget: Option<TaskbarWidget>,
@@ -824,14 +898,20 @@ impl Dashboard {
         let mut dashboard = Self::new_with_worker(hwnd, accessible, worker)?;
         match Preference::load_default() {
             Ok(pref) => dashboard.battery_preference = Some(pref),
-            Err(e) => dashboard.set_status(&e),
+            Err(e) => {
+                dashboard.preference_load_failed = true;
+                dashboard.set_status(&e);
+            }
         }
         match SelectionStore::load_default() {
             Ok(store) => {
                 dashboard.devices.selection = store.current().clone();
                 dashboard.selection_store = Some(store);
             }
-            Err(e) => dashboard.set_status(&e),
+            Err(e) => {
+                dashboard.selection_load_failed = true;
+                dashboard.set_status(&e);
+            }
         }
         dashboard.update_selection_controls();
         match TaskbarWidget::new(hwnd, SHOW_DEVICES_FROM_WIDGET) {
@@ -963,6 +1043,8 @@ impl Dashboard {
             devices: DevicesUi::new(content)?,
             battery_preference: None,
             selection_store: None,
+            preference_load_failed: false,
+            selection_load_failed: false,
             #[cfg(test)]
             mock_battery_enabled: false,
             taskbar_widget: None,
@@ -1390,8 +1472,7 @@ impl Dashboard {
         if self.advanced.page == Page::Devices {
             self.devices.dirty |= self.devices.rendered_fresh != self.peripheral_reading_fresh();
             if self.devices.dirty {
-                self.rebuild_peripheral_cards();
-                self.reflow();
+                self.rebuild_device_cards_preserving_focus();
             }
         }
         self.sync_widget_timer();
@@ -1463,6 +1544,8 @@ impl Dashboard {
     }
 
     fn update_monitors(&mut self, monitors: Vec<Monitor>) {
+        let stale_header = read_control_caption(self.section) != "Monitor settings";
+        set_text(self.section, "Monitor settings");
         set_text(
             self.subtitle,
             &format!(
@@ -1522,6 +1605,9 @@ impl Dashboard {
                 self.set_status("");
             }
             self.schedule_display_refresh();
+            if stale_header && self.advanced.page == Page::Monitors {
+                self.reflow();
+            }
             return;
         }
         let selected = self
@@ -2105,13 +2191,43 @@ impl Dashboard {
                     self.schedule_display_refresh();
                 }
                 Event::Error(error) => {
+                    // Event::Error is the monitor inventory read failing.
+                    // Keep the previous visual snapshot for context, but
+                    // never make its stale controls editable. A persistent
+                    // failure must not cause an automatic refresh loop.
                     self.refreshing = false;
-                    self.update_arrangement();
-                    set_text(self.empty, "No displays detected");
-                    if self.layout_state == LayoutState::Idle {
-                        self.set_status(&error);
+                    self.display_dirty = true;
+                    self.map_fresh = false;
+                    self.suppress_auto_refresh = true;
+                    self.advanced.modes = None;
+                    self.advanced.ddc = None;
+                    self.map_error = Some(format!(
+                        "Monitor inventory unavailable: {error}. Refresh explicitly when ready."
+                    ));
+                    unsafe {
+                        KillTimer(self.hwnd, DISPLAY_REFRESH_TIMER);
                     }
-                    self.schedule_display_refresh();
+                    reset_combo(self.advanced.mode_pick, &[], None);
+                    reset_combo(self.advanced.ddc_input, &[], None);
+                    reset_combo(self.advanced.ddc_color, &[], None);
+                    set_text(self.section, "Monitor settings · Out of date");
+                    set_text(
+                        self.empty,
+                        "Monitor inventory unavailable. Refresh to try again.",
+                    );
+                    set_text(
+                        self.advanced.mode_note,
+                        "Monitor inventory unavailable. Refresh first.",
+                    );
+                    set_text(
+                        self.advanced.ddc_note,
+                        "Monitor inventory unavailable. Refresh first.",
+                    );
+                    self.update_arrangement();
+                    if self.layout_state == LayoutState::Idle {
+                        self.set_status("Monitor read failed. Refresh before making changes.");
+                    }
+                    self.reflow();
                 }
             }
         }
@@ -3978,20 +4094,37 @@ impl Dashboard {
             .is_some_and(Preference::enabled)
     }
 
-    fn widget_enabled(&self) -> bool {
-        self.battery_tray_enabled()
-            && self.taskbar_widget.is_some()
+    fn widget_preference_ready(&self) -> bool {
+        // Missing files load defaults, but corrupt/future settings are NOT
+        // authorization to publish a different device. Fail closed when
+        // either load fails; Devices itself still supports manual scans.
+        !self.preference_load_failed
+            && !self.selection_load_failed
+            && self.battery_tray_enabled()
             && !matches!(&self.devices.selection, Selection::Custom(picks) if picks.is_empty())
+    }
+
+    fn widget_enabled(&self) -> bool {
+        self.devices.refresh_gate.allows_polling()
+            && self.widget_preference_ready()
+            && self.taskbar_widget.is_some()
     }
 
     fn update_selection_controls(&self) {
         let d = &self.devices;
         let editable = self.layout_state == LayoutState::Idle;
-        let have_store = self.selection_store.is_some() || cfg!(test);
-        let can_toggle = self.battery_preference.is_some() || cfg!(test);
+        let have_store =
+            !self.selection_load_failed && (self.selection_store.is_some() || cfg!(test));
+        // When picks cannot be read, disabling an already enabled global
+        // preference is still allowed, but new activation is not.
+        let can_toggle = !self.preference_load_failed
+            && (self.battery_preference.is_some() || cfg!(test))
+            && (!self.selection_load_failed || self.battery_tray_enabled());
         set_text(
             d.taskbar_toggle,
-            if self.battery_tray_enabled() {
+            if self.preference_load_failed {
+                "Unavailable"
+            } else if self.battery_tray_enabled() {
                 "Hide battery"
             } else {
                 "Show battery"
@@ -3999,7 +4132,9 @@ impl Dashboard {
         );
         self.annotate(
             d.taskbar_toggle,
-            if self.battery_tray_enabled() {
+            if self.preference_load_failed {
+                "Taskbar battery preference unavailable"
+            } else if self.battery_tray_enabled() {
                 "Hide battery on taskbar"
             } else {
                 "Show battery on taskbar"
@@ -4015,23 +4150,27 @@ impl Dashboard {
             d.selection_auto,
             editable && have_store && !d.selection.is_auto(),
         );
-        let status = match &d.selection {
-            Selection::Auto => "Auto pick: lowest battery".to_owned(),
-            Selection::Custom(picks) => {
-                let present = d
-                    .snapshot
-                    .devices
-                    .iter()
-                    .filter(|device| d.selection.includes(&d.snapshot, device))
-                    .count();
-                if picks.is_empty() {
-                    "No devices picked".to_owned()
-                } else {
-                    format!(
-                        "{} picks saved · {} not in list",
-                        picks.len(),
-                        picks.len().saturating_sub(present)
-                    )
+        let status = if self.selection_load_failed {
+            "Saved picks unavailable. Restart to retry.".to_owned()
+        } else {
+            match &d.selection {
+                Selection::Auto => "Auto pick: lowest battery".to_owned(),
+                Selection::Custom(picks) => {
+                    let present = d
+                        .snapshot
+                        .devices
+                        .iter()
+                        .filter(|device| d.selection.includes(&d.snapshot, device))
+                        .count();
+                    if picks.is_empty() {
+                        "No devices picked".to_owned()
+                    } else {
+                        format!(
+                            "{} picks saved · {} not in list",
+                            picks.len(),
+                            picks.len().saturating_sub(present)
+                        )
+                    }
                 }
             }
         };
@@ -4052,7 +4191,9 @@ impl Dashboard {
                 let included = d.selection.includes(&d.snapshot, device);
                 set_text(
                     card.taskbar_toggle,
-                    if included {
+                    if self.selection_load_failed {
+                        "Unavailable"
+                    } else if included {
                         "Hide device"
                     } else {
                         "Show device"
@@ -4060,16 +4201,20 @@ impl Dashboard {
                 );
                 self.annotate(
                     card.taskbar_toggle,
-                    &format!(
-                        "{} {} {}",
-                        if included { "Hide" } else { "Show" },
-                        device.name,
-                        if included {
-                            "from taskbar"
-                        } else {
-                            "on taskbar"
-                        }
-                    ),
+                    &if self.selection_load_failed {
+                        format!("Taskbar picks unavailable for {}", device.name)
+                    } else {
+                        format!(
+                            "{} {} {}",
+                            if included { "Hide" } else { "Show" },
+                            device.name,
+                            if included {
+                                "from taskbar"
+                            } else {
+                                "on taskbar"
+                            }
+                        )
+                    },
                 );
                 enable(card.taskbar_toggle, editable && have_store);
             } else {
@@ -4154,7 +4299,11 @@ impl Dashboard {
     }
 
     fn update_widget_status(&self) {
-        let text = if !self.battery_tray_enabled() {
+        let text = if self.preference_load_failed {
+            "Taskbar battery preference unavailable. Widget hidden."
+        } else if self.selection_load_failed {
+            "Taskbar picks unavailable. Widget hidden."
+        } else if !self.battery_tray_enabled() {
             "Taskbar battery: Off"
         } else if matches!(&self.devices.selection, Selection::Custom(picks) if picks.is_empty()) {
             "Taskbar battery: no devices picked"
@@ -4186,9 +4335,61 @@ impl Dashboard {
     }
 
     fn peripheral_interest(&self) -> bool {
-        self.widget_enabled()
-            || (self.advanced.page == Page::Devices
-                && unsafe { IsWindowVisible(self.hwnd) != 0 && IsIconic(self.hwnd) == 0 })
+        self.devices.refresh_gate.allows_polling()
+            && (self.widget_enabled()
+                || (self.advanced.page == Page::Devices
+                    && unsafe { IsWindowVisible(self.hwnd) != 0 && IsIconic(self.hwnd) == 0 }))
+    }
+
+    // A system topology or power transition invalidates the evidence, not
+    // just the next poll timestamp: reject in-flight old-generation results
+    // immediately and mark existing live cards/widget as stale. No blocking
+    // hardware work or re-pairing takes place here.
+    fn invalidate_peripheral_inventory(&mut self) {
+        let checked = self.devices.checked_at.take().is_some();
+        let canceled = self.devices.pending.take().is_some();
+        if canceled {
+            self.devices.generation = self.devices.generation.wrapping_add(1);
+            self.worker.submit(Command::CancelPeripherals);
+        }
+        if checked || canceled {
+            self.expire_peripheral_readings();
+            self.update_peripheral_text();
+            self.update_advanced_controls();
+        }
+    }
+
+    fn peripheral_topology_changed(&mut self) {
+        let interested = self.peripheral_interest();
+        if self.devices.refresh_gate.topology_changed(interested) {
+            self.invalidate_peripheral_inventory();
+            // The already-running one-second freshness tick consumes one
+            // pending intent. A burst of DBT_DEVNODES_CHANGED broadcasts can
+            // therefore never enqueue one hardware scan per message.
+        }
+    }
+
+    fn peripheral_suspend(&mut self) {
+        self.devices.refresh_gate.suspend();
+        self.invalidate_peripheral_inventory();
+        self.sync_widget_timer();
+        self.sync_peripheral_polling();
+    }
+
+    fn peripheral_resume(&mut self) {
+        self.devices.refresh_gate.resume();
+        self.invalidate_peripheral_inventory();
+        // Even without a matching suspend message, do not reuse the old
+        // taskbar accessory geometry or pre-resume battery report.
+        if let Some(widget) = self.taskbar_widget.as_mut() {
+            widget.taskbar_created();
+        }
+        self.sync_widget_timer();
+        // Newly active interest resumes one scan. Already-open polling
+        // marks a pending refresh for the next freshness tick instead.
+        let interested = self.peripheral_interest();
+        self.devices.refresh_gate.topology_changed(interested);
+        self.sync_peripheral_polling();
     }
 
     fn sync_peripheral_polling(&mut self) {
@@ -4203,11 +4404,11 @@ impl Dashboard {
                 SetTimer(self.hwnd, PERIPHERAL_FRESHNESS_TIMER, WIDGET_POLL_MS, None);
             }
             if self.advanced.page == Page::Devices && self.devices.dirty {
-                self.rebuild_peripheral_cards();
-                self.reflow();
+                self.rebuild_device_cards_preserving_focus();
             }
             self.request_peripherals();
         } else if !interested {
+            self.devices.refresh_gate.clear_request();
             if self.devices.polling {
                 self.devices.polling = false;
                 unsafe {
@@ -4234,6 +4435,7 @@ impl Dashboard {
         if !self.peripheral_interest() || self.devices.pending.is_some() {
             return;
         }
+        self.devices.refresh_gate.clear_request();
         self.devices.generation = self.devices.generation.wrapping_add(1);
         let generation = self.devices.generation;
         self.devices.pending = Some(generation);
@@ -4264,6 +4466,8 @@ impl Dashboard {
             } else {
                 format!("Last checked: {} min ago", seconds / 60)
             }
+        } else if !d.snapshot.devices.is_empty() {
+            "Last checked: before device change".into()
         } else {
             "Last checked: never".into()
         };
@@ -4304,30 +4508,63 @@ impl Dashboard {
         // A stalled scan must not leave a gauge implying a current value.
         // Rebuild once at the freshness transition, retaining the focused
         // device action by its stable key instead of a transient HWND.
+        self.update_peripheral_text();
+        self.rebuild_device_cards_preserving_focus();
+    }
+
+    /// A real device report can replace every card control. Restore focus
+    /// by stable device identity (not the new native handle or list index).
+    /// If the focused device disappeared, return to the Devices nav rather
+    /// than unexpectedly selecting another device's action.
+    fn rebuild_device_cards_preserving_focus(&mut self) {
         let focus = unsafe { GetFocus() };
-        let focused = self
+        let remembered = self
             .devices
             .cards
             .iter()
             .find(|card| card.taskbar_toggle == focus)
-            .map(|card| card.identity.clone());
-        self.update_peripheral_text();
+            .map(|card| {
+                (
+                    card.identity.clone(),
+                    self.revealed_content_focus() == Some(focus),
+                )
+            });
         self.rebuild_peripheral_cards();
         self.reflow();
-        if let Some(identity) = focused {
-            if let Some(target) = self
+        if let Some((identity, was_revealed)) = remembered {
+            if self.advanced.page != Page::Devices
+                || unsafe {
+                    IsWindowVisible(self.hwnd) == 0
+                        || IsIconic(self.hwnd) != 0
+                        || GetActiveWindow() != self.hwnd
+                }
+            {
+                return;
+            }
+            let matching = self
                 .devices
                 .cards
                 .iter()
                 .find(|card| card.identity == identity)
                 .map(|card| card.taskbar_toggle)
-            {
-                if unsafe { IsWindowEnabled(target) != 0 } {
-                    unsafe {
-                        SetFocus(target);
+                .filter(|&target| unsafe {
+                    IsWindowVisible(target) != 0 && IsWindowEnabled(target) != 0
+                });
+            let target = matching.unwrap_or(self.advanced.nav[3]);
+            unsafe {
+                if IsWindowVisible(target) != 0 && IsWindowEnabled(target) != 0 {
+                    // Restoring the already focused action is not a new Tab
+                    // gesture. When the user manually scrolled away from it,
+                    // preserve that scroll position instead of revealing it.
+                    if !was_revealed && matching.is_some() {
+                        SetPropW(target, w!("KaijuSkipFocusReveal"), 1usize as _);
                     }
-                    self.reveal_focus(target);
+                    SetFocus(target);
+                    RemovePropW(target, w!("KaijuSkipFocusReveal"));
                 }
+            }
+            if matching.is_some() && was_revealed && unsafe { GetFocus() } == target {
+                self.reveal_focus(target);
             }
         }
     }
@@ -4344,6 +4581,14 @@ impl Dashboard {
 
     fn toggle_peripheral_tray(&mut self) {
         let enabled = !self.battery_tray_enabled();
+        if enabled && self.selection_load_failed {
+            self.set_status("Saved taskbar picks unavailable. Restart before enabling the widget.");
+            return;
+        }
+        if self.preference_load_failed {
+            self.set_status("Taskbar battery preference unavailable. Restart to retry.");
+            return;
+        }
         let result = match self.battery_preference.as_mut() {
             Some(pref) => pref.set(enabled),
             #[cfg(test)]
@@ -4396,9 +4641,8 @@ impl Dashboard {
         self.update_peripheral_text();
         self.update_taskbar_widget();
         if self.advanced.page == Page::Devices && self.peripheral_interest() && self.devices.dirty {
-            self.rebuild_peripheral_cards();
             // Snapshot content changed, so this is structural reflow, not scrolling.
-            self.reflow();
+            self.rebuild_device_cards_preserving_focus();
         }
         self.update_advanced_controls();
     }
@@ -4547,6 +4791,10 @@ impl Dashboard {
                         Some(Hotkeys::register_configured(self.hwnd, &bindings));
                     self.advanced.bindings = Some(bindings.clone());
                     self.show_hotkey_chord();
+                } else if let Some(hotkeys) = self.advanced.hotkeys.as_mut() {
+                    if !hotkeys.failures().is_empty() {
+                        hotkeys.retry_unavailable(&bindings);
+                    }
                 }
                 if self.advanced.profiles != profiles || binding_changed {
                     let names: Vec<_> = profiles
@@ -5852,7 +6100,9 @@ unsafe extern "system" fn focus_subclass(
     unsafe {
         match msg {
             WM_SETFOCUS => {
-                PostMessageW(parent as HWND, REVEAL_FOCUS, hwnd as usize, 0);
+                if GetPropW(hwnd, w!("KaijuSkipFocusReveal")).is_null() {
+                    PostMessageW(parent as HWND, REVEAL_FOCUS, hwnd as usize, 0);
+                }
             }
             WM_MOUSEMOVE
                 if GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_TABSTOP != 0
@@ -5892,6 +6142,7 @@ unsafe extern "system" fn focus_subclass(
                     w!("KaijuNavBackdrop"),
                     w!("KaijuSidebarTab"),
                     w!("KaijuBatteryLevel"),
+                    w!("KaijuSkipFocusReveal"),
                 ] {
                     RemovePropW(hwnd, prop);
                 }
@@ -5922,19 +6173,68 @@ unsafe extern "system" fn window_proc(
         if msg == WM_DRAWITEM {
             return draw_item(lparam);
         }
-        if msg == WM_COMMAND && wparam == TRAY_QUIT as usize && lparam == 0 {
-            DestroyWindow(hwnd);
-            return 0;
-        }
+        let window_action = WindowAction::message(msg, wparam, lparam);
         let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<Dashboard>;
         let Some(state) = state.as_ref() else {
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         };
+        if msg == WM_TIMER && wparam == DEFERRED_WINDOW_TIMER {
+            // A MessageBox nested pump might receive multiple retry ticks.
+            // Leave the request pending until the dashboard can dispatch it.
+            let ready = state.try_borrow_mut().is_ok();
+            if ready {
+                let action = WindowAction::deferred(hwnd);
+                WindowAction::clear(hwnd);
+                if let Some(action) = action {
+                    action.dispatch(hwnd);
+                }
+            }
+            return 0;
+        }
+        if window_action == Some(WindowAction::Quit) {
+            // WM_DESTROY needs its own mutable state borrow to cancel timers,
+            // detach the worker and post the quit message. Do not destroy
+            // the window inside an existing MessageBox command.
+            let ready = state.try_borrow_mut().is_ok();
+            if ready {
+                WindowAction::clear(hwnd);
+                DestroyWindow(hwnd);
+            } else {
+                WindowAction::Quit.defer(hwnd);
+            }
+            return 0;
+        }
         let Ok(mut dashboard) = state.try_borrow_mut() else {
+            // DefWindowProcW would DESTROY the window for WM_CLOSE. Close
+            // is our hide-to-tray command and must wait for the outer handler.
+            // A second-instance open or widget open must likewise not be lost.
+            if let Some(action) = window_action {
+                action.defer(hwnd);
+                return 0;
+            }
             // MessageBoxW has a nested pump. Do not re-enter mutable state;
             // remember topology notifications in a window property for a fresh read.
-            if msg == WM_DISPLAYCHANGE || (msg == WM_DEVICECHANGE && wparam == 7) {
+            if msg == WM_DISPLAYCHANGE || (msg == WM_DEVICECHANGE && wparam == DEVICE_NODES_CHANGED)
+            {
                 SetPropW(hwnd, w!("KaijuTopologyChanged"), 1usize as _);
+            }
+            if msg == WM_DEVICECHANGE
+                && wparam == DEVICE_NODES_CHANGED
+                && GetPropW(hwnd, w!("KaijuDeferredPeripheralEvent")).is_null()
+            {
+                SetPropW(hwnd, w!("KaijuDeferredPeripheralEvent"), 1usize as _);
+            }
+            if msg == WM_POWERBROADCAST && matches!(wparam, PERIPHERAL_SUSPEND | PERIPHERAL_RESUME)
+            {
+                // Latest power event wins over an earlier pending topology
+                // event during a nested dialog pump.
+                let event = if wparam == PERIPHERAL_SUSPEND { 2 } else { 3 };
+                SetPropW(
+                    hwnd,
+                    w!("KaijuDeferredPeripheralEvent"),
+                    event as usize as _,
+                );
+                return 1;
             }
             if msg == WORKER_READY {
                 SetTimer(hwnd, WORKER_RETRY_TIMER, 100, None);
@@ -5945,6 +6245,15 @@ unsafe extern "system" fn window_proc(
             }
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         };
+        if window_action.is_some() && WindowAction::deferred(hwnd) != Some(WindowAction::Quit) {
+            WindowAction::clear(hwnd);
+        }
+        match RemovePropW(hwnd, w!("KaijuDeferredPeripheralEvent")) as usize {
+            1 => dashboard.peripheral_topology_changed(),
+            2 => dashboard.peripheral_suspend(),
+            3 => dashboard.peripheral_resume(),
+            _ => {}
+        }
         match msg {
             SHOW_DASHBOARD => dashboard.show(),
             TRAY_CALLBACK => {
@@ -5982,6 +6291,7 @@ unsafe extern "system" fn window_proc(
                 dashboard.sync_peripheral_polling();
             }
             WM_DESTROY => {
+                WindowAction::clear(hwnd);
                 KillTimer(hwnd, WORKER_RETRY_TIMER);
                 KillTimer(hwnd, PERIPHERALS_TIMER);
                 KillTimer(hwnd, PERIPHERAL_FRESHNESS_TIMER);
@@ -5993,7 +6303,10 @@ unsafe extern "system" fn window_proc(
                     widget.hide();
                 }
                 dashboard.clear_accessibility();
-                Shell_NotifyIconW(NIM_DELETE, &dashboard.tray_data());
+                if dashboard.tray_ready {
+                    Shell_NotifyIconW(NIM_DELETE, &dashboard.tray_data());
+                    dashboard.tray_ready = false;
+                }
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 PostQuitMessage(0);
             }
@@ -6007,7 +6320,23 @@ unsafe extern "system" fn window_proc(
                 dashboard.sync_peripheral_polling();
             }
             WM_SHOWWINDOW => dashboard.sync_peripheral_polling(),
-            WM_DISPLAYCHANGE | WM_DEVICECHANGE if msg == WM_DISPLAYCHANGE || wparam == 7 => {
+            WM_POWERBROADCAST if wparam == PERIPHERAL_SUSPEND => {
+                dashboard.peripheral_suspend();
+                return 1;
+            }
+            WM_POWERBROADCAST if wparam == PERIPHERAL_RESUME => {
+                // PBT_APMRESUMEAUTOMATIC arrives for every resume. The later
+                // PBT_APMRESUMESUSPEND user-interaction event is not another
+                // device change and must not trigger a duplicate scan.
+                dashboard.peripheral_resume();
+                return 1;
+            }
+            WM_DISPLAYCHANGE | WM_DEVICECHANGE
+                if msg == WM_DISPLAYCHANGE || wparam == DEVICE_NODES_CHANGED =>
+            {
+                if msg == WM_DEVICECHANGE {
+                    dashboard.peripheral_topology_changed();
+                }
                 if msg == WM_DISPLAYCHANGE {
                     if let Some(widget) = dashboard.taskbar_widget.as_mut() {
                         widget.taskbar_created();
@@ -6047,6 +6376,9 @@ unsafe extern "system" fn window_proc(
                 if dashboard.peripheral_interest() {
                     // No device request or full reflow on steady ticks.
                     dashboard.expire_peripheral_readings();
+                    if dashboard.devices.refresh_gate.request_waiting() {
+                        dashboard.request_peripherals();
+                    }
                 }
             }
             WM_TIMER if wparam == PERIPHERALS_TIMER => {

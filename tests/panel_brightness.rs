@@ -45,6 +45,14 @@ fn closest_advertised_level_rejects_invalid_or_inconsistent_tables() {
 }
 
 #[test]
+fn inventory_brightness_uses_only_a_valid_current_level_from_the_table() {
+    assert_eq!(validated_current(&[0, 25, 50, 75, 100], 75), Ok(75));
+    assert!(validated_current(&[0, 25, 50, 75, 100], 74).is_err());
+    assert!(validated_current(&[0, 25, 50, 75, 255], 75).is_err());
+    assert!(validated_current(&[0, 25, 50, 75, 100], 256).is_err());
+}
+
+#[test]
 fn success_acknowledgment_requires_a_bounded_actual_readback() {
     let mut reads = 0;
     let mut sleeps = 0;

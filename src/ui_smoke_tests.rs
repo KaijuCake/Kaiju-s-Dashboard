@@ -312,9 +312,11 @@ impl Drop for Fixture {
         unsafe {
             // Clear the borrowed pointer *before* destroying child windows.
             // The test did not add a tray icon; don't execute tray cleanup.
-            self.state.borrow().clear_accessibility();
-            SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
-            DestroyWindow(self.hwnd);
+            if IsWindow(self.hwnd) != 0 {
+                self.state.borrow().clear_accessibility();
+                SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+                DestroyWindow(self.hwnd);
+            }
             if !self.old_dpi_context.is_null() {
                 SetThreadDpiAwarenessContext(self.old_dpi_context);
             }
@@ -1219,10 +1221,13 @@ fn native_dashboard_scroll_tabs_focus_and_mock_controls() {
     assert!(unsafe { IsWindow(first_slider) } != 0);
     // Design-only checks run through the same real fixture and mocked worker.
     verify_color_readback(&f);
+    verify_monitor_inventory_failure(&f);
     verify_device_page(&f);
+    verify_peripheral_hotplug_and_resume(&f);
     verify_batteryhub_page(&f);
     verify_logitech_page(&f);
     verify_native_device_selection(&f);
+    verify_device_rebuild_focus(&f);
     verify_adaptive_design(&f);
     verify_live_resize(&f);
     verify_mock_taskbar_widget(&f);
@@ -1256,6 +1261,145 @@ fn native_dashboard_scroll_tabs_focus_and_mock_controls() {
         )),
         "smoke test attempted an unintended hardware action"
     );
+    verify_deferred_window_actions(&f);
+}
+
+/// Model a nested modal message pump by holding Dashboard's real mutable
+/// borrow while dispatching the native window procedure. Do not create a
+/// real dialog, register hotkeys or touch the system tray.
+fn verify_deferred_window_actions(f: &Fixture) {
+    let hwnd = f.hwnd;
+    unsafe {
+        // Close while busy must be deferred as hide, NOT default Windows
+        // destruction, and timer ticks during the nested pump must not quit.
+        let held = f.dashboard_mut();
+        SendMessageW(hwnd, WM_CLOSE, 0, 0);
+        assert_ne!(IsWindow(hwnd), 0, "nested close destroyed the app");
+        assert_eq!(WindowAction::deferred(hwnd), Some(WindowAction::Hide));
+        SendMessageW(hwnd, WM_TIMER, DEFERRED_WINDOW_TIMER, 0);
+        assert_ne!(IsWindowVisible(hwnd), 0);
+        drop(held);
+        SendMessageW(hwnd, WM_TIMER, DEFERRED_WINDOW_TIMER, 0);
+        assert_ne!(IsWindow(hwnd), 0);
+        assert_eq!(IsWindowVisible(hwnd), 0);
+
+        // The tray/second-instance open must not be lost when the UI is
+        // busy. A later request to open Devices supersedes simple Open.
+        let held = f.dashboard_mut();
+        SendMessageW(hwnd, SHOW_DASHBOARD, 0, 0);
+        SendMessageW(hwnd, SHOW_DEVICES_FROM_WIDGET, 0, 0);
+        SendMessageW(hwnd, WM_TIMER, DEFERRED_WINDOW_TIMER, 0);
+        assert_eq!(
+            WindowAction::deferred(hwnd),
+            Some(WindowAction::ShowDevices)
+        );
+        assert_eq!(IsWindowVisible(hwnd), 0);
+        drop(held);
+        SendMessageW(hwnd, WM_TIMER, DEFERRED_WINDOW_TIMER, 0);
+        assert_ne!(IsWindowVisible(hwnd), 0);
+        assert!(f.dashboard().advanced.page == Page::Devices);
+        f.pump();
+
+        // Quit dominates a later visibility request, waits for the outer
+        // borrow, then takes the real WM_DESTROY path with cleanup/WM_QUIT.
+        let held = f.dashboard_mut();
+        SendMessageW(hwnd, WM_COMMAND, TRAY_QUIT as usize, 0);
+        SendMessageW(hwnd, SHOW_DASHBOARD, 0, 0);
+        SendMessageW(hwnd, WM_TIMER, DEFERRED_WINDOW_TIMER, 0);
+        assert_ne!(IsWindow(hwnd), 0, "nested quit skipped WM_DESTROY cleanup");
+        assert_eq!(WindowAction::deferred(hwnd), Some(WindowAction::Quit));
+        drop(held);
+        SendMessageW(hwnd, WM_TIMER, DEFERRED_WINDOW_TIMER, 0);
+        assert_eq!(IsWindow(hwnd), 0, "deferred quit did not destroy own HWND");
+        assert!(WindowAction::deferred(hwnd).is_none());
+        let mut msg = MSG::default();
+        assert_ne!(
+            PeekMessageW(&mut msg, null_mut(), WM_QUIT, WM_QUIT, PM_REMOVE),
+            0,
+            "destroyed window did not post quit after cleanup"
+        );
+        assert_eq!(msg.message, WM_QUIT);
+    }
+}
+
+fn verify_monitor_inventory_failure(f: &Fixture) {
+    f.tab(Page::Monitors);
+    let originals: Vec<_> = f
+        .dashboard()
+        .cards
+        .iter()
+        .map(|card| card.monitor.clone())
+        .collect();
+    let first_track = f.dashboard().cards[0].sliders[0].track;
+    assert_ne!(unsafe { IsWindowEnabled(first_track) }, 0);
+    f.drain_commands();
+    f.event(Event::Error("Mock monitor inventory failed".into()));
+    {
+        let d = f.dashboard();
+        assert_eq!(
+            d.cards.len(),
+            originals.len(),
+            "old monitoring context lost"
+        );
+        assert!(d.display_dirty && !d.map_fresh && d.suppress_auto_refresh);
+        assert!(!d.refreshing);
+        assert!(full_control_text(d.section).contains("Out of date"));
+        assert!(full_control_text(d.status).contains("Refresh"));
+        assert!(
+            d.cards
+                .iter()
+                .flat_map(|card| &card.sliders)
+                .all(|slider| unsafe { IsWindowEnabled(slider.track) } == 0)
+        );
+        for action in [
+            d.advanced.dim_all,
+            d.advanced.brighten_all,
+            d.advanced.ddc_read,
+            d.advanced.ddc_input_set,
+            d.advanced.ddc_color_set,
+            d.advanced.preset_apply,
+            d.advanced.mode_preview,
+            d.advanced.make_primary,
+        ] {
+            assert_eq!(
+                unsafe { IsWindowEnabled(action) },
+                0,
+                "stale write action still enabled"
+            );
+        }
+        assert_ne!(
+            unsafe { IsWindowEnabled(d.refresh) },
+            0,
+            "no way to retry monitor scan"
+        );
+        verify_wrapping_note(d.section, d.dpi);
+    }
+    unsafe { SendMessageW(f.hwnd, WM_TIMER, DISPLAY_REFRESH_TIMER, 0) };
+    f.pump();
+    assert!(
+        !f.drain_commands()
+            .iter()
+            .any(|c| matches!(c, Command::Refresh)),
+        "failed scan created unlimited auto-retry"
+    );
+    let refresh = f.dashboard().refresh;
+    f.click(refresh);
+    assert!(
+        f.drain_commands()
+            .iter()
+            .any(|c| matches!(c, Command::Refresh))
+    );
+    f.events([
+        Event::DisplayMap(Ok(tiles(&originals))),
+        Event::Monitors(originals),
+    ]);
+    {
+        let d = f.dashboard();
+        assert!(!d.refreshing && !d.display_dirty && !d.suppress_auto_refresh);
+        assert_eq!(full_control_text(d.section), "Monitor settings");
+        assert_ne!(unsafe { IsWindowEnabled(first_track) }, 0);
+    }
+    f.tab(Page::Displays);
 }
 
 // A color preset may change both percentages and available hardware
@@ -2579,6 +2723,53 @@ fn verify_native_device_selection(f: &Fixture) {
     f.click(auto);
     assert_eq!(f.dashboard().devices.selection, Selection::Auto);
     assert!(!f.dashboard().mock_battery_enabled);
+
+    // Simulate an enabled v1 global preference plus an unreadable future
+    // or corrupt picks file. No real settings path or taskbar anchor is
+    // accessed; confirm fallback Auto cannot silently publish a device.
+    {
+        let mut d = f.dashboard_mut();
+        d.mock_battery_enabled = true;
+        assert!(d.widget_preference_ready());
+        d.selection_load_failed = true;
+        d.update_selection_controls();
+        d.update_widget_status();
+        assert!(!d.widget_preference_ready());
+        assert!(full_control_text(d.devices.selection_status).contains("Saved picks unavailable"));
+        assert!(full_control_text(d.devices.widget_status).contains("Widget hidden"));
+        assert_eq!(unsafe { IsWindowEnabled(d.devices.selection_clear) }, 0);
+        assert!(
+            d.devices
+                .cards
+                .iter()
+                .all(|c| unsafe { IsWindowEnabled(c.taskbar_toggle) } == 0)
+        );
+        assert_ne!(unsafe { IsWindowEnabled(d.devices.taskbar_toggle) }, 0);
+    }
+    // Turning the enabled global preference off is still permitted.
+    let toggle = f.dashboard().devices.taskbar_toggle;
+    f.click(toggle);
+    assert!(!f.dashboard().mock_battery_enabled);
+    assert_eq!(unsafe { IsWindowEnabled(toggle) }, 0);
+    // The tray menu path must fail closed too, rather than re-enable Auto.
+    unsafe {
+        SendMessageW(f.hwnd, WM_COMMAND, TRAY_BATTERY_TOGGLE as usize, 0);
+    }
+    f.pump();
+    assert!(!f.dashboard().mock_battery_enabled);
+    {
+        let mut d = f.dashboard_mut();
+        d.selection_load_failed = false;
+        d.preference_load_failed = true;
+        d.update_selection_controls();
+        d.update_widget_status();
+        assert!(!d.widget_preference_ready());
+        assert!(full_control_text(d.devices.widget_status).contains("preference unavailable"));
+        assert_eq!(unsafe { IsWindowEnabled(d.devices.taskbar_toggle) }, 0);
+        d.preference_load_failed = false;
+        d.update_selection_controls();
+        d.update_widget_status();
+    }
     f.tab(Page::Displays);
     assert!(
         f.drain_commands().iter().all(|c| matches!(
@@ -2593,6 +2784,119 @@ fn verify_native_device_selection(f: &Fixture) {
         "local taskbar display picks attempted a hardware operation"
     );
     dpi_proxy(f, old_dpi, old.right, old.bottom);
+}
+
+/// Asynchronous changes must retain the focused device by stable identity,
+/// not implicitly move keyboard focus to a neighboring hardware control.
+fn verify_device_rebuild_focus(f: &Fixture) {
+    use crate::peripherals::{DeviceCategory, PeripheralSnapshot};
+    let old_dpi = f.dashboard().dpi;
+    let old_size = client_rect(f.hwnd);
+    dpi_proxy(f, 96, 480, 440);
+    f.tab(Page::Displays);
+    f.drain_commands();
+    f.tab(Page::Devices);
+    let generation = pending_peripheral_read(f);
+    let snapshot = mock_taskbar_devices();
+    let mouse_id = snapshot
+        .devices
+        .iter()
+        .find(|d| d.category == DeviceCategory::Mouse)
+        .unwrap()
+        .identity();
+    f.event(Event::Peripherals {
+        generation,
+        result: Ok(snapshot.clone()),
+    });
+    let mouse_button = || {
+        f.dashboard()
+            .devices
+            .cards
+            .iter()
+            .find(|card| card.identity == mouse_id)
+            .unwrap()
+            .taskbar_toggle
+    };
+    let focus_mouse = || {
+        let focus = mouse_button();
+        let nav = f.dashboard().advanced.nav[3];
+        unsafe {
+            SetActiveWindow(f.hwnd);
+            // Model a new keyboard focus gesture even if the same button
+            // remained focused while the user deliberately scrolled away.
+            if GetFocus() == focus {
+                SetFocus(nav);
+            }
+            SetFocus(focus);
+        }
+        f.pump();
+        assert_eq!(unsafe { GetFocus() }, focus);
+        let view = f.dashboard().view;
+        let rect = relative_rect(focus, view);
+        let h = client_rect(view).bottom;
+        assert!(
+            rect.1 >= 0 && rect.3 <= h,
+            "focused device button not revealed"
+        );
+    };
+
+    let generation = refresh_mock_peripheral_read(f);
+    focus_mouse();
+    let mut next = snapshot.devices.clone();
+    let mouse = next.iter_mut().find(|d| d.identity() == mouse_id).unwrap();
+    mouse.name = "Mock replacement caption, same stable mouse".into();
+    mouse.battery = Some(72);
+    f.event(Event::Peripherals {
+        generation,
+        result: Ok(PeripheralSnapshot::ready(next.clone())),
+    });
+    assert_eq!(
+        unsafe { GetFocus() },
+        mouse_button(),
+        "ordinary device report discarded stable focus"
+    );
+    let view = f.dashboard().view;
+    let rect = relative_rect(mouse_button(), view);
+    assert!(rect.1 >= 0 && rect.3 <= client_rect(view).bottom);
+    assert!(msaa_name(mouse_button()).contains("same stable mouse"));
+
+    // If the user manually scrolls away from a focused action, a report
+    // must not jump back to it, even though the button HWND is rebuilt.
+    let generation = refresh_mock_peripheral_read(f);
+    focus_mouse();
+    f.scroll_message(SB_TOP);
+    assert!(relative_rect(mouse_button(), view).1 >= client_rect(view).bottom);
+    assert_eq!(f.dashboard().scroll, 0);
+    next.iter_mut()
+        .find(|d| d.identity() == mouse_id)
+        .unwrap()
+        .battery = Some(73);
+    f.event(Event::Peripherals {
+        generation,
+        result: Ok(PeripheralSnapshot::ready(next.clone())),
+    });
+    assert_eq!(unsafe { GetFocus() }, mouse_button());
+    assert_eq!(
+        f.dashboard().scroll,
+        0,
+        "async device report undid manual scroll"
+    );
+
+    let generation = refresh_mock_peripheral_read(f);
+    focus_mouse();
+    next.retain(|d| d.identity() != mouse_id);
+    f.event(Event::Peripherals {
+        generation,
+        result: Ok(PeripheralSnapshot::ready(next)),
+    });
+    assert_eq!(
+        unsafe { GetFocus() },
+        f.dashboard().advanced.nav[3],
+        "removed device focus moved to an unrelated row instead of page navigation"
+    );
+    f.tab(Page::Displays);
+    dpi_proxy(f, old_dpi, old_size.right, old_size.bottom);
+    f.drain_commands();
 }
 
 fn verify_device_page(f: &Fixture) {
@@ -2936,6 +3240,168 @@ fn verify_device_page(f: &Fixture) {
     f.tab(Page::Displays);
     f.drain_commands();
     dpi_proxy(f, old_dpi, old.right, old.bottom);
+}
+
+/// Drive the genuine HWND lifecycle notifications without touching real
+/// hardware or changing system power settings.
+fn verify_peripheral_hotplug_and_resume(f: &Fixture) {
+    f.tab(Page::Displays);
+    assert!(!f.dashboard().peripheral_interest());
+    f.drain_commands();
+    unsafe {
+        SendMessageW(f.hwnd, WM_DEVICECHANGE, DEVICE_NODES_CHANGED, 0);
+        SendMessageW(f.hwnd, WM_TIMER, PERIPHERAL_FRESHNESS_TIMER, 0);
+    }
+    assert!(
+        f.drain_commands()
+            .iter()
+            .all(|c| !matches!(c, Command::ReadPeripherals { .. }))
+    );
+
+    f.tab(Page::Devices);
+    let first = pending_peripheral_read(f);
+    let ready = mock_peripherals();
+    f.event(Event::Peripherals {
+        generation: first,
+        result: Ok(ready.clone()),
+    });
+    assert!(
+        f.dashboard()
+            .devices
+            .cards
+            .iter()
+            .any(|card| card.bar.is_some())
+    );
+
+    // A topology burst immediately expires the old readbacks and cancels
+    // the read in flight, but issues no new I/O until one coalescing tick.
+    let invalid = refresh_mock_peripheral_read(f);
+    for _ in 0..3 {
+        unsafe {
+            SendMessageW(f.hwnd, WM_DEVICECHANGE, DEVICE_NODES_CHANGED, 0);
+        }
+    }
+    let commands = f.drain_commands();
+    assert_eq!(
+        commands
+            .iter()
+            .filter(|c| matches!(c, Command::CancelPeripherals))
+            .count(),
+        1
+    );
+    assert!(
+        commands
+            .iter()
+            .all(|c| !matches!(c, Command::ReadPeripherals { .. }))
+    );
+    assert!(f.dashboard().devices.pending.is_none());
+    assert!(
+        f.dashboard()
+            .devices
+            .cards
+            .iter()
+            .all(|card| card.bar.is_none())
+    );
+    f.event(Event::Peripherals {
+        generation: invalid,
+        result: Ok(ready.clone()),
+    });
+    assert!(
+        f.dashboard()
+            .devices
+            .cards
+            .iter()
+            .all(|card| card.bar.is_none())
+    );
+    assert!(f.dashboard().devices.pending.is_none());
+
+    unsafe {
+        SendMessageW(f.hwnd, WM_TIMER, PERIPHERAL_FRESHNESS_TIMER, 0);
+    }
+    let fresh = pending_peripheral_read(f);
+    assert!(fresh > invalid);
+    unsafe {
+        SendMessageW(f.hwnd, WM_TIMER, PERIPHERAL_FRESHNESS_TIMER, 0);
+    }
+    assert!(
+        f.drain_commands()
+            .iter()
+            .all(|c| !matches!(c, Command::ReadPeripherals { .. }))
+    );
+    f.event(Event::Peripherals {
+        generation: fresh,
+        result: Ok(ready.clone()),
+    });
+    assert!(
+        f.dashboard()
+            .devices
+            .cards
+            .iter()
+            .any(|card| card.bar.is_some())
+    );
+
+    // Suspend cancels the previous generation, disallows all timer/manual
+    // scans, and clears live gauges. Resume starts one new scan; the later
+    // interactive resume notification is not a second request.
+    let before_sleep = refresh_mock_peripheral_read(f);
+    unsafe {
+        SendMessageW(f.hwnd, WM_POWERBROADCAST, PERIPHERAL_SUSPEND, 0);
+        SendMessageW(f.hwnd, WM_TIMER, PERIPHERALS_TIMER, 0);
+        SendMessageW(f.hwnd, WM_TIMER, PERIPHERAL_FRESHNESS_TIMER, 0);
+        SendMessageW(f.hwnd, WM_DEVICECHANGE, DEVICE_NODES_CHANGED, 0);
+    }
+    let commands = f.drain_commands();
+    assert_eq!(
+        commands
+            .iter()
+            .filter(|c| matches!(c, Command::CancelPeripherals))
+            .count(),
+        1
+    );
+    assert!(
+        commands
+            .iter()
+            .all(|c| !matches!(c, Command::ReadPeripherals { .. }))
+    );
+    assert!(!f.dashboard().peripheral_interest());
+    assert!(
+        f.dashboard()
+            .devices
+            .cards
+            .iter()
+            .all(|card| card.bar.is_none())
+    );
+    f.event(Event::Peripherals {
+        generation: before_sleep,
+        result: Ok(ready.clone()),
+    });
+    assert!(f.dashboard().devices.pending.is_none());
+    unsafe {
+        SendMessageW(f.hwnd, WM_POWERBROADCAST, PERIPHERAL_RESUME, 0);
+        SendMessageW(f.hwnd, WM_POWERBROADCAST, 7, 0); // PBT_APMRESUMESUSPEND
+        SendMessageW(f.hwnd, WM_TIMER, PERIPHERAL_FRESHNESS_TIMER, 0);
+    }
+    let resumed = pending_peripheral_read(f);
+    assert!(resumed > before_sleep);
+    f.event(Event::Peripherals {
+        generation: before_sleep,
+        result: Ok(ready.clone()),
+    });
+    assert_eq!(f.dashboard().devices.pending, Some(resumed));
+    f.event(Event::Peripherals {
+        generation: resumed,
+        result: Ok(ready),
+    });
+    assert_eq!(f.dashboard().devices.pending, None);
+    assert!(
+        f.dashboard()
+            .devices
+            .cards
+            .iter()
+            .any(|card| card.bar.is_some())
+    );
+    f.tab(Page::Displays);
+    f.drain_commands();
 }
 
 fn verify_navigation_geometry(d: &Dashboard, hwnd: HWND) {

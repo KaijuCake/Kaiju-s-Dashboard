@@ -517,16 +517,39 @@ impl Snapshot {
             .ok_or_else(|| "A display is no longer active.".into())
     }
 
+    // A rollback or confirmation must compare a bijective physical route
+    // set. Repeated source/target endpoints, missing identities and clones
+    // are not safe layouts, even if every duplicate matches one old route.
+    fn has_independent_routes(&self) -> bool {
+        if self.paths.is_empty() || self.paths.len() != self.targets.len() {
+            return false;
+        }
+        self.paths.iter().enumerate().all(|(i, path)| {
+            let Some(identity) = self.targets[i].as_deref().filter(|id| !id.is_empty()) else {
+                return false;
+            };
+            let (source, target) = route(path);
+            path.targetInfo.targetAvailable != 0
+                && self.paths[..i].iter().all(|previous| {
+                    let (other_source, other_target) = route(previous);
+                    source != other_source && target != other_target
+                })
+                && !self.targets[..i]
+                    .iter()
+                    .any(|previous| previous.as_deref() == Some(identity))
+        })
+    }
+
     pub(super) fn same_routes(&self, other: &Self) -> bool {
         self.paths.len() == other.paths.len()
+            && self.has_independent_routes()
+            && other.has_independent_routes()
             && self.paths.iter().enumerate().all(|(i, path)| {
-                other.paths.iter().enumerate().any(|(j, p)| {
-                    route(p) == route(path)
-                        && self.targets[i].is_some()
-                        && self.targets[i] == other.targets[j]
-                        && path.targetInfo.targetAvailable != 0
-                        && p.targetInfo.targetAvailable != 0
-                })
+                other
+                    .paths
+                    .iter()
+                    .enumerate()
+                    .any(|(j, p)| route(p) == route(path) && self.targets[i] == other.targets[j])
             })
     }
 
@@ -762,6 +785,55 @@ mod tests {
             paths,
             modes,
             targets,
+        }
+    }
+
+    #[test]
+    fn duplicate_or_cloned_snapshot_never_matches_or_authorizes_rollback() {
+        let original = example_snapshot();
+        let mut reordered = original.clone();
+        reordered.paths.swap(0, 1);
+        reordered.targets.swap(0, 1);
+        assert!(reordered.same_routes(&original));
+        assert!(reordered.matches(&original).unwrap());
+        assert!(reordered.matches_full(&original).unwrap());
+
+        let mut duplicate = original.clone();
+        duplicate.paths[1] = original.paths[0];
+        duplicate.targets[1] = original.targets[0].clone();
+        let mut cloned = original.clone();
+        cloned.paths[1].sourceInfo = original.paths[0].sourceInfo;
+        let mut duplicate_target = original.clone();
+        duplicate_target.paths[1].targetInfo = original.paths[0].targetInfo;
+        let mut duplicate_identity = original.clone();
+        duplicate_identity.targets[1] = original.targets[0].clone();
+        let mut disconnected = original.clone();
+        disconnected.paths[1].targetInfo.targetAvailable = 0;
+        let mut missing_identity = original.clone();
+        missing_identity.targets.pop();
+        let mut empty = original.clone();
+        empty.paths.clear();
+        empty.targets.clear();
+
+        for invalid in [
+            duplicate,
+            cloned,
+            duplicate_target,
+            duplicate_identity,
+            disconnected,
+            missing_identity,
+            empty,
+        ] {
+            assert!(!invalid.same_routes(&original));
+            assert!(!original.same_routes(&invalid));
+            assert!(!invalid.matches(&original).unwrap());
+            assert!(!original.matches(&invalid).unwrap());
+            assert!(
+                !invalid
+                    .positions_at_known_locations(&original, &original)
+                    .unwrap()
+            );
+            assert!(!invalid.matches_full(&original).unwrap());
         }
     }
 

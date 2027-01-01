@@ -406,6 +406,15 @@ impl PresetStore {
     }
 
     fn commit(&mut self, next: Vec<Preset>) -> Result<(), String> {
+        // Re-saving an identical snapshot should not burn a revision or
+        // invalidate another reader. Still refuse any changed on-disk file.
+        if next == self.presets {
+            return if read_bytes(&self.path)? == self.loaded_bytes {
+                Ok(())
+            } else {
+                Err("Saved monitor settings have changed. Refresh before editing. Nothing was overwritten.".into())
+            };
+        }
         let next_revision = self
             .revision
             .checked_add(1)

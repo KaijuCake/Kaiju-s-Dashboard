@@ -1,6 +1,8 @@
 //! Windows system playback controls (MMDevice / Core Audio), deliberately
 //! separate from monitor firmware's DDC/CI speaker-gain controls.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AudioEndpoint {
     /// Opaque Windows endpoint ID. Never infer or select by friendly name.
@@ -33,6 +35,24 @@ fn encode_endpoint_id(id: &str) -> Result<Vec<u16>, String> {
         return Err("Invalid Windows playback device ID.".into());
     }
     Ok(id.encode_utf16().chain([0]).collect())
+}
+
+// The endpoint was validated/activated before the mutation. A shutdown
+// request arriving during activation or the setter must not initiate a new
+// mutation/readback. Keep the same endpoint object and never retry a setter.
+fn confirm_mutation<T>(
+    stopping: &AtomicBool,
+    set: impl FnOnce() -> Result<(), String>,
+    read: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    if stopping.load(Ordering::Acquire) {
+        return Err("Dashboard is closing; audio setting not changed.".into());
+    }
+    set()?;
+    if stopping.load(Ordering::Acquire) {
+        return Err("Dashboard is closing; audio readback skipped.".into());
+    }
+    read()
 }
 
 fn sort_endpoints(endpoints: &mut [AudioEndpoint]) {
@@ -170,25 +190,51 @@ mod platform {
             Ok(endpoints)
         }
 
-        /// Exact readback for one endpoint without rescanning every device.
-        pub fn read_state(&self, id: &str) -> Result<(u8, bool), String> {
-            let volume = self.active_volume(id)?;
-            read_volume(&volume)
-        }
-
-        pub fn set_volume(&self, id: &str, volume: u8) -> Result<(), String> {
+        /// Apply and read back precisely the requested control on one
+        /// validated IAudioEndpointVolume, without reactivating an endpoint
+        /// or treating failure of an unrelated getter as a failed write.
+        pub fn set_volume(
+            &self,
+            id: &str,
+            volume: u8,
+            stopping: &AtomicBool,
+        ) -> Result<u8, String> {
             let scalar = checked_scalar(volume)?;
+            if stopping.load(Ordering::Acquire) {
+                return Err("Dashboard is closing; audio setting not changed.".into());
+            }
             let endpoint = self.active_volume(id)?;
             // System scalar is audio-tapered; do not convert through dB or alter
-            // mute status implicitly when moving the slider.
-            unsafe { endpoint.SetMasterVolumeLevelScalar(scalar, ptr::null()) }
-                .map_err(|e| context("set Windows playback volume", e))
+            // mute status implicitly when moving the slider. See the documented
+            // IAudioEndpointVolume Set/GetMasterVolumeLevelScalar contract.
+            confirm_mutation(
+                stopping,
+                || {
+                    unsafe { endpoint.SetMasterVolumeLevelScalar(scalar, ptr::null()) }
+                        .map_err(|e| context("set Windows playback volume", e))
+                },
+                || read_percent(&endpoint),
+            )
         }
 
-        pub fn set_mute(&self, id: &str, muted: bool) -> Result<(), String> {
+        pub fn set_mute(
+            &self,
+            id: &str,
+            muted: bool,
+            stopping: &AtomicBool,
+        ) -> Result<bool, String> {
+            if stopping.load(Ordering::Acquire) {
+                return Err("Dashboard is closing; audio setting not changed.".into());
+            }
             let endpoint = self.active_volume(id)?;
-            unsafe { endpoint.SetMute(muted, ptr::null()) }
-                .map_err(|e| context("set Windows playback mute", e))
+            confirm_mutation(
+                stopping,
+                || {
+                    unsafe { endpoint.SetMute(muted, ptr::null()) }
+                        .map_err(|e| context("set Windows playback mute", e))
+                },
+                || read_muted(&endpoint),
+            )
         }
 
         fn active_volume(&self, id: &str) -> Result<IAudioEndpointVolume, String> {
@@ -256,13 +302,16 @@ mod platform {
         Ok(name)
     }
 
-    fn read_volume(endpoint: &IAudioEndpointVolume) -> Result<(u8, bool), String> {
+    fn read_percent(endpoint: &IAudioEndpointVolume) -> Result<u8, String> {
         let volume = unsafe { endpoint.GetMasterVolumeLevelScalar() }
             .map_err(|e| context("read Windows playback volume", e))?;
-        let muted = unsafe { endpoint.GetMute() }
-            .map_err(|e| context("read Windows playback mute", e))?
-            .as_bool();
-        Ok((percent_from_scalar(volume)?, muted))
+        percent_from_scalar(volume)
+    }
+
+    fn read_muted(endpoint: &IAudioEndpointVolume) -> Result<bool, String> {
+        unsafe { endpoint.GetMute() }
+            .map(|value| value.as_bool())
+            .map_err(|e| context("read Windows playback mute", e))
     }
 
     fn read_endpoint(
@@ -273,7 +322,8 @@ mod platform {
         let id = device_id(device)?;
         let name = friendly_name(device).unwrap_or_else(|_| "Unnamed playback device".into());
         let endpoint = endpoint_volume(device)?;
-        let (volume, muted) = read_volume(&endpoint)?;
+        let volume = read_percent(&endpoint)?;
+        let muted = read_muted(&endpoint)?;
         let is_default = default_id == Some(id.as_str());
         Ok(AudioEndpoint {
             id,
@@ -292,6 +342,61 @@ mod platform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shutdown_boundaries_do_not_start_setter_or_readback() {
+        let stopping = AtomicBool::new(true);
+        assert!(
+            confirm_mutation(
+                &stopping,
+                || panic!("must not start a setter on shutdown"),
+                || -> Result<u8, String> { panic!("must not read on shutdown") },
+            )
+            .is_err()
+        );
+        stopping.store(false, Ordering::Release);
+        let sets = std::cell::Cell::new(0);
+        assert!(
+            confirm_mutation(
+                &stopping,
+                || {
+                    sets.set(sets.get() + 1);
+                    stopping.store(true, Ordering::Release);
+                    Ok(())
+                },
+                || -> Result<u8, String> { panic!("must skip readback on shutdown") },
+            )
+            .is_err()
+        );
+        assert_eq!(sets.get(), 1);
+    }
+
+    #[test]
+    fn confirmation_calls_one_setter_and_only_the_requested_getter() {
+        let stopping = AtomicBool::new(false);
+        let order = std::cell::RefCell::new(Vec::new());
+        let actual = confirm_mutation(
+            &stopping,
+            || {
+                order.borrow_mut().push("set volume");
+                Ok(())
+            },
+            || {
+                order.borrow_mut().push("get volume");
+                Ok(57u8)
+            },
+        );
+        assert_eq!(actual, Ok(57));
+        assert_eq!(*order.borrow(), ["set volume", "get volume"]);
+        assert_eq!(
+            confirm_mutation(
+                &stopping,
+                || Err("setter failed".into()),
+                || -> Result<bool, String> { panic!("no readback after failed setter") },
+            ),
+            Err("setter failed".into())
+        );
+    }
 
     #[test]
     fn scalar_roundtrips_all_slider_positions() {

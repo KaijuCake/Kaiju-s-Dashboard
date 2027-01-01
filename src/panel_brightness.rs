@@ -36,18 +36,25 @@ pub(super) fn unique_match<T>(
 }
 
 /// Microsoft documents CurrentBrightness as one of the Level entries.
-/// Refuse to write through a malformed or inconsistent table.
-pub(super) fn choose_level(levels: &[u8], current: u32, requested: u8) -> Result<u8, String> {
+/// A malformed/inconsistent table is unavailable for reading or writing.
+pub(super) fn validated_current(levels: &[u8], current: u32) -> Result<u8, String> {
     if levels.is_empty()
         || levels.len() > 101
         || levels.iter().any(|&level| level > 100)
         || current > 100
-        || requested > 100
         || !levels.contains(&(current as u8))
     {
         return Err(
             "Windows returned invalid or inconsistent brightness levels for this panel.".into(),
         );
+    }
+    Ok(current as u8)
+}
+
+pub(super) fn choose_level(levels: &[u8], current: u32, requested: u8) -> Result<u8, String> {
+    validated_current(levels, current)?;
+    if requested > 100 {
+        return Err("Choose a brightness value from 0 to 100.".into());
     }
     levels
         .iter()

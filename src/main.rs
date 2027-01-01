@@ -38,6 +38,8 @@ mod peripherals;
 mod presets;
 #[cfg(windows)]
 mod profiles;
+#[cfg(any(windows, test))]
+mod single_instance;
 #[cfg(windows)]
 mod slider_design;
 #[cfg(windows)]
@@ -85,28 +87,54 @@ fn run_dashboard() -> Result<(), String> {
         .encode_utf16()
         .chain([0])
         .collect();
-    let mutex = unsafe { CreateMutexW(ptr::null(), 0, name.as_ptr()) };
-    let result = unsafe { GetLastError() };
-    if mutex.is_null() {
-        return Err(format!(
-            "Could not open the dashboard. Windows error {result}."
-        ));
-    }
-
-    let outcome = if result == ERROR_ALREADY_EXISTS {
-        let window = unsafe { FindWindowW(ui::WINDOW_CLASS, ptr::null()) };
-        if !window.is_null() {
-            let mut process = 0;
-            unsafe {
-                GetWindowThreadProcessId(window, &mut process);
-                AllowSetForegroundWindow(process);
-                PostMessageW(window, ui::SHOW_DASHBOARD, 0, 0);
+    // A previous instance may hold its mutex before creating a window or
+    // after the tray window is gone. Retry briefly instead of silently
+    // discarding an ordinary double-click / relaunch during that interval.
+    use single_instance::{Attempt, await_instance};
+    let mutex = await_instance(
+        || {
+            let mutex = unsafe { CreateMutexW(ptr::null(), 0, name.as_ptr()) };
+            let result = unsafe { GetLastError() };
+            if mutex.is_null() {
+                return Err(format!(
+                    "Could not open the dashboard. Windows error {result}."
+                ));
             }
-        }
-        Ok(())
-    } else {
-        ui::run()
+            if result != ERROR_ALREADY_EXISTS {
+                return Ok(Attempt::Primary(mutex));
+            }
+
+            let window = unsafe { FindWindowW(ui::WINDOW_CLASS, ptr::null()) };
+            let delivered = if window.is_null() {
+                false
+            } else {
+                let mut process = 0;
+                unsafe {
+                    if GetWindowThreadProcessId(window, &mut process) != 0 && process != 0 {
+                        // Windows may restrict foreground activation; still
+                        // request that the existing dashboard restore itself.
+                        let _ = AllowSetForegroundWindow(process);
+                        PostMessageW(window, ui::SHOW_DASHBOARD, 0, 0) != 0
+                    } else {
+                        false
+                    }
+                }
+            };
+            // Release our temporary handle so the former instance can fully
+            // exit and the next attempt can become the only running instance.
+            unsafe { CloseHandle(mutex) };
+            Ok(if delivered {
+                Attempt::Forwarded
+            } else {
+                Attempt::Retry
+            })
+        },
+        || std::thread::sleep(single_instance::RETRY_DELAY),
+    )?;
+    let Some(mutex) = mutex else {
+        return Ok(());
     };
+    let outcome = ui::run();
     unsafe { CloseHandle(mutex) };
     outcome
 }

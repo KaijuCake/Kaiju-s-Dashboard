@@ -277,3 +277,57 @@ fn voltage_estimates_stay_marked_in_fresh_widget_only() {
     assert_eq!(stale[0].percent, None);
     assert!(!stale[0].estimated);
 }
+
+#[test]
+fn selection_json_rejects_duplicate_fields_without_replacing_v1_file() {
+    let tmp = Temp::new();
+    let path = tmp.file();
+    let mut existing = SelectionStore::load(path.clone()).unwrap();
+    for invalid in [
+        br#"{"version":2,"version":1,"mode":"auto"}"#.as_slice(),
+        br#"{"version":1,"mode":"auto","mode":"auto"}"#,
+        br#"{"version":2,"\u0076ersion":1,"mode":"auto"}"#,
+        br#"{"version":1,"mode":"custom","devices":[{"key":"one","key":"two","name":"Mouse","category":"mouse"}]}"#,
+        br#"{"version":1,"mode":"custom","devices":[{"key":"one","name":"Mouse","name":"Duplicate","category":"mouse"}]}"#,
+        br#"{"version":1,"mode":"custom","devices":[{"key":"one","name":"Mouse","category":"unknown","category":"mouse"}]}"#,
+        br#"{"version":1,"mode":"custom","devices":[],"devices":[]}"#,
+        br#"{"version":1,"mode":"custom","devices":[["opaque","Mouse","mouse"]]}"#,
+        br#"["auto",1]"#,
+        br#"{"version":1.0,"mode":"auto"}"#,
+    ] {
+        fs::write(&path, invalid).unwrap();
+        assert!(SelectionStore::load(path.clone()).is_err(), "accepted ambiguous JSON: {}", String::from_utf8_lossy(invalid));
+        assert!(existing.set(Selection::Auto).is_err(), "stale no-op reported success");
+        assert!(existing.set(Selection::Custom(vec![])).is_err());
+        assert_eq!(fs::read(&path).unwrap(), invalid);
+    }
+    // A valid old v1 object remains readable regardless of layout/order.
+    let legacy = br#"{ "mode": "custom", "devices": [ { "category": "mouse", "name": "Mouse", "key": "opaque" } ], "version": 1 }"#;
+    fs::write(&path, legacy).unwrap();
+    let mut loaded = SelectionStore::load(path.clone()).unwrap();
+    let selected = Selection::Custom(vec![SelectedDevice {
+        key: "opaque".into(),
+        name: "Mouse".into(),
+        category: DeviceCategory::Mouse,
+    }]);
+    assert_eq!(loaded.current(), &selected);
+    loaded.set(selected).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), legacy);
+}
+
+#[test]
+fn unchanged_auto_setting_is_nonwriting_and_checks_disk() {
+    let tmp = Temp::new();
+    let path = tmp.file();
+    let mut a = SelectionStore::load(path.clone()).unwrap();
+    let mut b = SelectionStore::load(path.clone()).unwrap();
+    a.set(Selection::Auto).unwrap();
+    assert!(!path.exists());
+    b.set(Selection::Custom(vec![])).unwrap();
+    assert!(a.set(Selection::Auto).is_err());
+    assert_eq!(a.current(), &Selection::Auto);
+    assert_eq!(
+        SelectionStore::load(path).unwrap().current(),
+        &Selection::Custom(vec![])
+    );
+}

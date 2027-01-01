@@ -8,14 +8,14 @@ use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetCapture, GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_DOWN, VK_LEFT,
-    VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP,
+    GetCapture, GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_DOWN,
+    VK_ESCAPE, VK_LEFT, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{PCWSTR, w};
 
 use crate::design_tokens as tokens;
-use crate::layout::snap_move;
+use crate::layout::{snap_move, snap_move_to_edge};
 use crate::model::{DisplayPosition, DisplayTile};
 use crate::theme::{self, Palette};
 #[path = "map_detail.rs"]
@@ -285,11 +285,11 @@ impl State {
         }
         if let Some(tile) = selected {
             return format!(
-                "{}  |  Drag or use arrow keys to move.",
+                "{}  |  Drag, nudge with arrows, or use Ctrl+arrow to move to another edge.",
                 self.selection_caption(tile)
             );
         }
-        "Drag a display to move it. Tab to the map, then press Space to choose a display.".into()
+        "Drag a display to move it. Tab to the map, then Space to choose; Ctrl+arrow moves to another edge.".into()
     }
 }
 
@@ -423,15 +423,13 @@ impl DisplayMap {
 
     pub fn accessibility_description(&self) -> String {
         self.with_state(|state| {
-            if let Some(tile) = state.selected.as_ref().and_then(|id| {
+            let selection = state.selected.as_ref().and_then(|id| {
                 state.draft.iter().find(|tile| tile.device_name.eq_ignore_ascii_case(id))
-            }) {
-                let status = state.disabled_reason.as_deref().unwrap_or(state.note.as_str());
-                format!("Display arrangement map. {}. Desktop position {}, {}. {} Space chooses the next display; arrow keys move it. Preview layout applies staged changes temporarily.",
-                    state.selection_caption(tile), tile.x, tile.y, status)
-            } else {
-                "Display arrangement map. Space chooses a display. Arrow keys move the selected display. Preview layout applies staged changes temporarily.".into()
+            }).map(|tile| format!("{}. Desktop position {}, {}. ", state.selection_caption(tile), tile.x, tile.y)).unwrap_or_default();
+            if !state.enabled || state.draft.len() < 2 {
+                return format!("Display arrangement map. {selection}Read only. {}", state.note());
             }
+            format!("Display arrangement map. {selection}{} Space chooses the next display. Arrow keys nudge; Ctrl+arrow moves to another connected edge. Escape cancels an active drag. Preview layout applies staged changes temporarily.", state.note)
         }).unwrap_or_default()
     }
 
@@ -615,7 +613,15 @@ unsafe extern "system" fn map_proc(
                     draw_scene(dc, &state, rect, dpi, GetFocus() == hwnd, palette);
                 }
             }
-            WM_GETDLGCODE => return (DLGC_WANTARROWS | DLGC_WANTCHARS) as LRESULT,
+            WM_GETDLGCODE => {
+                let mut flags = DLGC_WANTARROWS | DLGC_WANTCHARS;
+                if state.drag.is_some() && wparam == VK_ESCAPE as usize {
+                    // The parent dialog must not turn Escape into a close
+                    // operation while the map has an active captured drag.
+                    flags |= DLGC_WANTMESSAGE;
+                }
+                return flags as LRESULT;
+            }
             WM_SIZE => {
                 let mut rect = RECT::default();
                 GetClientRect(hwnd, &mut rect);
@@ -629,7 +635,7 @@ unsafe extern "system" fn map_proc(
                     InvalidateRect(hwnd, null(), 0);
                 }
             }
-            WM_CAPTURECHANGED | WM_CANCELMODE => {
+            WM_CAPTURECHANGED | WM_CANCELMODE | WM_DPICHANGED_BEFOREPARENT => {
                 if state.drag.take().is_some() {
                     state.note = "Drag cancelled. Existing staged arrangement kept.".into();
                     if GetCapture() == hwnd {
@@ -666,6 +672,11 @@ unsafe extern "system" fn map_proc(
                         requested: None,
                     });
                     SetCapture(hwnd);
+                    if GetCapture() != hwnd {
+                        state.drag = None;
+                        state.note =
+                            "Mouse capture unavailable. Existing staged arrangement kept.".into();
+                    }
                     notify(hwnd, &mut state);
                 }
             }
@@ -682,6 +693,12 @@ unsafe extern "system" fn map_proc(
                 }
             }
             WM_LBUTTONUP => {
+                if state.drag.is_some() && GetCapture() != hwnd {
+                    state.drag = None;
+                    state.note = "Drag cancelled. Existing staged arrangement kept.".into();
+                    notify(hwnd, &mut state);
+                    return 0;
+                }
                 if state.finish_drag(coordinates(lparam)) {
                     if GetCapture() == hwnd {
                         ReleaseCapture();
@@ -690,6 +707,15 @@ unsafe extern "system" fn map_proc(
                 }
             }
             WM_KEYDOWN | WM_CHAR => {
+                if msg == WM_KEYDOWN && wparam == VK_ESCAPE as usize && state.drag.take().is_some()
+                {
+                    state.note = "Drag cancelled. Existing staged arrangement kept.".into();
+                    if GetCapture() == hwnd {
+                        ReleaseCapture();
+                    }
+                    notify(hwnd, &mut state);
+                    return 0;
+                }
                 if !state.enabled || state.draft.len() < 2 || state.drag.is_some() {
                     return 0;
                 }
@@ -734,12 +760,27 @@ unsafe extern "system" fn map_proc(
                     .or_else(|| state.draft.first().cloned());
                 if let Some(tile) = tile {
                     state.selected = Some(tile.device_name.clone());
-                    match snap_move(
-                        &state.draft,
-                        &tile.device_name,
-                        tile.x.saturating_add(dx),
-                        tile.y.saturating_add(dy),
-                    ) {
+                    let moved = if GetKeyState(VK_CONTROL as i32) < 0 {
+                        snap_move_to_edge(&state.draft, &tile.device_name, (dx, dy))
+                    } else {
+                        snap_move(
+                            &state.draft,
+                            &tile.device_name,
+                            tile.x.saturating_add(dx),
+                            tile.y.saturating_add(dy),
+                        )
+                    };
+                    match moved {
+                        Ok(positions)
+                            if positions
+                                .iter()
+                                .zip(&state.draft)
+                                .all(|(p, t)| (p.x, p.y) == (t.x, t.y)) =>
+                        {
+                            state.note =
+                                "No connected nudge here. Ctrl+arrow can move to another edge."
+                                    .into();
+                        }
                         Ok(positions) => state.stage(&positions),
                         Err(error) => state.note = error,
                     }
