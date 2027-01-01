@@ -4,8 +4,9 @@
 //! tray icons, global hotkeys or real input injection are used.
 //
 // Keep one fixture/test on one thread: Win32 class registration, focus and
-// message-queue state are thread-affine. This is not a screenshot or a claim
-// that the runner's physical hardware has been tested.
+// message-queue state are thread-affine. Optional previews are captured
+// exclusively from this fixture's own HWND using an offscreen DIB, never
+// the desktop or another application's window. No physical hardware is tested.
 use super::*;
 use std::cell::{Cell, Ref, RefMut};
 use std::sync::mpsc::{Receiver, Sender};
@@ -17,6 +18,7 @@ struct Fixture {
     commands: Receiver<Command>,
     events: Sender<Event>,
     old_dpi_context: DPI_AWARENESS_CONTEXT,
+    _com: LiveCom,
 }
 
 impl Fixture {
@@ -24,6 +26,14 @@ impl Fixture {
         unsafe {
             let old_dpi_context =
                 SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let com = LiveCom(CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) >= 0);
+            assert!(com.0, "native accessibility smoke could not initialize COM");
+            let accessible: IAccPropServices = CoCreateInstance(
+                &CLSID_AccPropServices,
+                None,
+                windows::Win32::System::Com::CLSCTX_INPROC_SERVER,
+            )
+            .expect("native MSAA property services unavailable");
             let common = INITCOMMONCONTROLSEX {
                 dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
                 dwICC: ICC_BAR_CLASSES | ICC_STANDARD_CLASSES,
@@ -47,7 +57,7 @@ impl Fixture {
                     lpfnWndProc: procedure,
                     hInstance: instance,
                     hCursor: LoadCursorW(null_mut(), IDC_ARROW),
-                    hbrBackground: CreateSolidBrush(CARD),
+                    hbrBackground: CreateSolidBrush(crate::theme::current().surface),
                     lpszClassName: name,
                     ..Default::default()
                 };
@@ -79,7 +89,7 @@ impl Fixture {
             );
             let (worker, commands, events) = Worker::test_channel();
             let state = Box::new(RefCell::new(
-                Dashboard::new_with_worker(hwnd, None, worker)
+                Dashboard::new_with_worker(hwnd, Some(accessible), worker)
                     .expect("could not construct the real Dashboard controls"),
             ));
             SetWindowLongPtrW(
@@ -104,6 +114,7 @@ impl Fixture {
                 commands,
                 events,
                 old_dpi_context,
+                _com: com,
             };
             fixture.resize_client(600, 440);
             fixture.pump();
@@ -271,6 +282,7 @@ impl Drop for Fixture {
         unsafe {
             // Clear the borrowed pointer *before* destroying child windows.
             // The test did not add a tray icon; don't execute tray cleanup.
+            self.state.borrow().clear_accessibility();
             SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
             DestroyWindow(self.hwnd);
             if !self.old_dpi_context.is_null() {
@@ -933,6 +945,10 @@ fn native_dashboard_scroll_tabs_focus_and_mock_controls() {
     f.event(Event::Monitors(monitors));
     assert_eq!(f.dashboard().cards[0].sliders[0].track, first_slider);
     assert!(unsafe { IsWindow(first_slider) } != 0);
+    // Design-only checks run through the same real fixture and mocked worker.
+    verify_adaptive_design(&f);
+    capture_design_previews(&f);
+
     // Escape/IDCANCEL is a hide operation, never the tray Quit command.
     unsafe { SendMessageW(f.hwnd, WM_COMMAND, IDCANCEL as usize, 0) };
     f.pump();
@@ -960,4 +976,694 @@ fn native_dashboard_scroll_tabs_focus_and_mock_controls() {
         )),
         "smoke test attempted an unintended hardware action"
     );
+}
+
+// Design acceptance checks use actual HWND bounds and GDI font metrics.
+// The 20-DIP target and >=13-DIP text floor are desktop translations of the
+// skill's accessibility/layout/type guidelines, not claims of macOS compliance.
+fn class_name(hwnd: HWND) -> String {
+    let mut buffer = [0u16; 64];
+    let count = unsafe { GetClassNameW(hwnd, buffer.as_mut_ptr(), buffer.len() as i32) };
+    String::from_utf16_lossy(&buffer[..count.max(0) as usize])
+}
+
+fn full_control_text(hwnd: HWND) -> String {
+    unsafe {
+        let mut text = vec![0u16; (GetWindowTextLengthW(hwnd).max(0) as usize) + 1];
+        let len = GetWindowTextW(hwnd, text.as_mut_ptr(), text.len() as i32).max(0) as usize;
+        String::from_utf16_lossy(&text[..len])
+    }
+}
+
+fn logical_font_height(hwnd: HWND, dpi: u32) -> f64 {
+    unsafe {
+        let font = SendMessageW(hwnd, WM_GETFONT, 0, 0) as HFONT;
+        assert!(
+            !font.is_null(),
+            "a text control has no assigned font: {}",
+            full_control_text(hwnd)
+        );
+        let mut info = LOGFONTW::default();
+        assert_ne!(
+            GetObjectW(
+                font.cast(),
+                size_of::<LOGFONTW>() as i32,
+                (&mut info as *mut LOGFONTW).cast()
+            ),
+            0
+        );
+        assert!(
+            info.lfWeight >= FW_NORMAL as i32,
+            "small text must not be thin"
+        );
+        f64::from(info.lfHeight.abs()) * 96.0 / f64::from(dpi.max(1))
+    }
+}
+
+// Read the actual accessible name exposed by the native MSAA system, rather
+// than equating a visible caption or an internal annotation string with it.
+fn msaa_name(hwnd: HWND) -> String {
+    use std::mem::ManuallyDrop;
+    use windows::Win32::System::Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_I4};
+    use windows::Win32::UI::Accessibility::{AccessibleObjectFromWindow, IAccessible};
+    use windows::core::Interface;
+    unsafe {
+        let mut raw = null_mut();
+        AccessibleObjectFromWindow(
+            AccessibleHwnd(hwnd),
+            OBJID_CLIENT as u32,
+            &IAccessible::IID,
+            &mut raw,
+        )
+        .expect("native accessible object missing");
+        assert!(!raw.is_null());
+        let object = IAccessible::from_raw(raw);
+        let child = VARIANT {
+            Anonymous: VARIANT_0 {
+                Anonymous: ManuallyDrop::new(VARIANT_0_0 {
+                    vt: VT_I4,
+                    Anonymous: VARIANT_0_0_0 {
+                        lVal: CHILDID_SELF as i32,
+                    },
+                    ..Default::default()
+                }),
+            },
+        };
+        object
+            .get_accName(&child)
+            .expect("native accessible name missing")
+            .to_string()
+    }
+}
+
+fn measured_button_width(hwnd: HWND, caption: &str) -> i32 {
+    // Drawing ampersands as accelerator markers must not inflate the metric.
+    let caption = caption
+        .replace("&&", "\u{1}")
+        .replace('&', "")
+        .replace('\u{1}', "&");
+    let chars: Vec<u16> = caption.encode_utf16().collect();
+    unsafe {
+        let dc = CreateCompatibleDC(null_mut());
+        assert!(!dc.is_null());
+        let font = SendMessageW(hwnd, WM_GETFONT, 0, 0) as HFONT;
+        assert!(!font.is_null());
+        let old = SelectObject(dc, font.cast());
+        let mut size = windows_sys::Win32::Foundation::SIZE::default();
+        let ok = GetTextExtentPoint32W(dc, chars.as_ptr(), chars.len() as i32, &mut size);
+        SelectObject(dc, old);
+        DeleteDC(dc);
+        assert_ne!(ok, 0, "GDI text measurement failed");
+        size.cx
+    }
+}
+
+fn verify_wrapping_note(hwnd: HWND, dpi: u32) {
+    if unsafe { IsWindowVisible(hwnd) } == 0 {
+        return;
+    }
+    let caption = full_control_text(hwnd);
+    if caption.trim().is_empty() {
+        return;
+    }
+    let actual = client_rect(hwnd);
+    let mut measured = RECT {
+        right: actual.right,
+        ..Default::default()
+    };
+    let chars: Vec<u16> = caption.encode_utf16().chain([0]).collect();
+    unsafe {
+        let dc = CreateCompatibleDC(null_mut());
+        assert!(!dc.is_null());
+        let font = SendMessageW(hwnd, WM_GETFONT, 0, 0) as HFONT;
+        assert!(!font.is_null());
+        let old = SelectObject(dc, font.cast());
+        let result = DrawTextW(
+            dc,
+            chars.as_ptr(),
+            -1,
+            &mut measured,
+            DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX,
+        );
+        SelectObject(dc, old);
+        DeleteDC(dc);
+        assert!(result > 0, "could not measure wrapped note: {caption:?}");
+    }
+    let allowance = ((2 * dpi + 95) / 96) as i32;
+    assert!(
+        measured.bottom <= actual.bottom + allowance && measured.right <= actual.right + allowance,
+        "wrapped note does not fit: {caption:?} needs {}×{}, has {}×{} @ {dpi} DPI",
+        measured.right,
+        measured.bottom,
+        actual.right,
+        actual.bottom
+    );
+}
+
+// Only direct native controls are considered. A native ComboBox has nested
+// edit/list HWNDs which are deliberately not counted as overlapping siblings.
+unsafe extern "system" fn collect_interactive(hwnd: HWND, data: LPARAM) -> i32 {
+    unsafe {
+        let items = &mut *(data as *mut Vec<HWND>);
+        if IsWindowVisible(hwnd) != 0 && GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_TABSTOP != 0 {
+            items.push(hwnd);
+        }
+    }
+    1
+}
+
+fn interactive_direct_children(parent: HWND) -> Vec<HWND> {
+    let mut items = Vec::new();
+    unsafe {
+        EnumChildWindows(
+            parent,
+            Some(collect_interactive),
+            (&mut items as *mut Vec<HWND>) as LPARAM,
+        );
+        items.retain(|&hwnd| GetParent(hwnd) == parent);
+    }
+    items
+}
+
+fn assert_no_overlap(rects: &[(HWND, (i32, i32, i32, i32))]) {
+    for (i, (hwnd, a)) in rects.iter().enumerate() {
+        for (other, b) in &rects[i + 1..] {
+            assert!(
+                a.2 <= b.0 || b.2 <= a.0 || a.3 <= b.1 || b.3 <= a.1,
+                "interactive controls overlap: {:?} {} {a:?}, {:?} {} {b:?}",
+                hwnd,
+                full_control_text(*hwnd),
+                other,
+                full_control_text(*other),
+            );
+        }
+    }
+}
+
+fn verify_visible_controls(parent: HWND, dpi: u32) -> usize {
+    let inner = client_rect(parent);
+    let mut rects = Vec::new();
+    for hwnd in interactive_direct_children(parent) {
+        let r = relative_rect(hwnd, parent);
+        let minimum = ((20 * dpi + 95) / 96) as i32;
+        assert!(
+            r.0 >= 0 && r.1 >= 0 && r.2 <= inner.right && r.3 <= inner.bottom,
+            "native interactive control is outside its own layout surface: {} ({}) {r:?} inside {}x{} @ {dpi} DPI",
+            full_control_text(hwnd),
+            class_name(hwnd),
+            inner.right,
+            inner.bottom,
+        );
+        assert!(
+            r.2 - r.0 >= minimum && r.3 - r.1 >= minimum,
+            "interactive hit area smaller than 20 logical px @ {dpi} DPI: {} ({}) {r:?}",
+            full_control_text(hwnd),
+            class_name(hwnd)
+        );
+        let class = class_name(hwnd);
+        if class.eq_ignore_ascii_case("Button") {
+            let caption = full_control_text(hwnd);
+            assert!(!caption.trim().is_empty(), "button has no text label");
+            let measured = measured_button_width(hwnd, &caption);
+            // At least one logical pixel of free space either side; the
+            // owner-drawn button adds additional padding itself.
+            let padding = ((2 * dpi + 95) / 96) as i32;
+            assert!(
+                measured + padding <= r.2 - r.0,
+                "button caption is clipped: {caption:?}, measured {measured}, available {}",
+                r.2 - r.0
+            );
+            assert!(
+                logical_font_height(hwnd, dpi) >= 13.0,
+                "caption font below legibility floor: {caption}"
+            );
+        }
+        rects.push((hwnd, r));
+    }
+    assert_no_overlap(&rects);
+    rects.len()
+}
+
+// Pointer-free DPI proxy exercises the production WM_DPICHANGED path while
+// leaving the host's actual display settings completely untouched.
+fn dpi_proxy(f: &Fixture, dpi: u32, client_w: i32, client_h: i32) {
+    let suggested = RECT {
+        left: 20,
+        top: 20,
+        right: 20 + client_w,
+        bottom: 20 + client_h,
+    };
+    unsafe {
+        SendMessageW(
+            f.hwnd,
+            WM_DPICHANGED,
+            dpi as usize | ((dpi as usize) << 16),
+            (&suggested as *const RECT) as isize,
+        );
+    }
+    f.pump();
+    assert_eq!(f.dashboard().dpi, dpi);
+    f.resize_client(client_w, client_h);
+}
+
+fn verify_adaptive_design(f: &Fixture) {
+    let old_dpi = f.dashboard().dpi;
+    let old_client = client_rect(f.hwnd);
+    let mut cases = 0;
+    let mut controls = 0;
+    for (dpi, logical_w, logical_h) in [
+        (96, 480, 440),
+        (96, 900, 720),
+        (120, 480, 440),
+        (144, 480, 440),
+        (144, 900, 720),
+        (192, 480, 440),
+    ] {
+        let w = (logical_w * dpi / 96) as i32;
+        let h = (logical_h * dpi / 96) as i32;
+        dpi_proxy(f, dpi, w, h);
+        for page in [Page::Displays, Page::Monitors, Page::Audio] {
+            f.tab(page);
+            if page == Page::Audio {
+                f.event(Event::Audio(Ok(audio_endpoints())));
+            }
+            let d = f.dashboard();
+            controls += verify_visible_controls(f.hwnd, dpi);
+            controls += verify_visible_controls(d.content, dpi);
+            for note in [
+                d.advanced.profile_note,
+                d.advanced.hotkey_hint,
+                d.advanced.mode_note,
+                d.advanced.linked_note,
+                d.advanced.preset_note,
+                d.advanced.ddc_note,
+                d.advanced.audio_note,
+            ] {
+                verify_wrapping_note(note, dpi);
+            }
+            let header = logical_font_height(d.title, dpi);
+            let body = logical_font_height(d.refresh, dpi);
+            assert!(
+                header > body,
+                "title hierarchy collapsed: title {header}, body {body}"
+            );
+            assert!(body >= 13.0, "body font below 13 logical pixels");
+            let current = match page {
+                Page::Displays => 0,
+                Page::Monitors => 1,
+                Page::Audio => 2,
+            };
+            for (i, nav) in d.advanced.nav.into_iter().enumerate() {
+                assert_visible(nav);
+                let caption = full_control_text(nav);
+                assert!(!caption.trim().is_empty());
+                let acc_name = msaa_name(nav);
+                assert!(
+                    !acc_name.trim().is_empty(),
+                    "navigation control lost its accessible name"
+                );
+                let selected = unsafe { !GetPropW(nav, w!("KaijuCurrentTab")).is_null() };
+                assert_eq!(
+                    selected,
+                    i == current,
+                    "selected navigation state inconsistent"
+                );
+                if i == current {
+                    let semantics = acc_name.to_lowercase();
+                    assert!(
+                        semantics.contains("current") || semantics.contains("selected"),
+                        "selected tab state not exposed as text to assistive technology: {acc_name}"
+                    );
+                }
+            }
+            let viewport = relative_rect(d.view, f.hwnd);
+            assert!(
+                viewport.1 > relative_rect(d.advanced.nav[0], f.hwnd).3,
+                "header overlaps content"
+            );
+            assert!(
+                viewport.3 <= relative_rect(d.status, f.hwnd).1,
+                "footer overlaps content"
+            );
+            cases += 1;
+        }
+    }
+    // Exercise the actual Windows text-scale adapter through its test-only
+    // cache. Large content scales fully; fixed chrome deliberately caps at
+    // 150% so the scrollable workspace remains available. The largest
+    // preference is tested at regular width instead of forcing desktop
+    // typography into an unrealistically narrow two-column layout.
+    let previous_scale = crate::theme::set_text_scale_for_test(100);
+    for (scale, width, height) in [(150, 480, 440), (225, 900, 720)] {
+        crate::theme::set_text_scale_for_test(scale);
+        dpi_proxy(f, 96, width, height);
+        for page in [Page::Displays, Page::Monitors, Page::Audio] {
+            f.tab(page);
+            if page == Page::Audio {
+                f.event(Event::Audio(Ok(audio_endpoints())));
+            }
+            let d = f.dashboard();
+            assert!(
+                d.text_scale >= scale,
+                "actual content did not adopt requested text scale"
+            );
+            controls += verify_visible_controls(f.hwnd, 96);
+            controls += verify_visible_controls(d.content, 96);
+            let body = match page {
+                Page::Displays => d.advanced.mode_read,
+                Page::Monitors => d.advanced.dim_all,
+                Page::Audio => d.advanced.audio_read,
+            };
+            let logical = logical_font_height(body, 96);
+            assert!(
+                logical >= 16.0 * f64::from(scale) / 100.0 - 1.0,
+                "content text did not scale: {logical} at {scale}%"
+            );
+            for note in [
+                d.advanced.profile_note,
+                d.advanced.hotkey_hint,
+                d.advanced.mode_note,
+                d.advanced.linked_note,
+                d.advanced.preset_note,
+                d.advanced.ddc_note,
+                d.advanced.audio_note,
+            ] {
+                verify_wrapping_note(note, 96);
+            }
+            cases += 1;
+            // At large accessibility text sizes, the direct-manipulation
+            // map must fit inside the viewport. Otherwise starting a drag
+            // can capture input before its other edge is reachable.
+            let map_check = (page == Page::Displays).then_some((d.map.hwnd, d.view));
+            drop(d);
+            if let Some((map, view)) = map_check {
+                let viewport_height = client_rect(view).bottom;
+                if viewport_height > 0 {
+                    let map_rect = screen_rect(map);
+                    let map_height = map_rect.bottom - map_rect.top;
+                    assert!(
+                        map_height > 0 && map_height <= viewport_height,
+                        "display map height {map_height} exceeds viewport {viewport_height} at {scale}% text scale"
+                    );
+                    f.dashboard_mut().reveal_focus(map);
+                    f.pump();
+                    let (_, top, _, bottom) = relative_rect(map, view);
+                    assert!(
+                        top >= 0 && bottom <= viewport_height,
+                        "full display map could not be revealed at {scale}% text scale: {top}..{bottom}"
+                    );
+                    assert!(
+                        !f.dashboard().scrolling_blocked(),
+                        "idle map blocks scrolling"
+                    );
+                    let before = f.dashboard().scroll;
+                    let maximum = max_scroll(&scroll_info(view));
+                    if before < maximum {
+                        f.scroll_message(SB_LINEDOWN);
+                        assert!(
+                            f.dashboard().scroll > before,
+                            "large-text map blocks native line scroll"
+                        );
+                    } else if before > 0 {
+                        f.scroll_message(SB_LINEUP);
+                        assert!(
+                            f.dashboard().scroll < before,
+                            "large-text map blocks native line scroll"
+                        );
+                    }
+                    assert!(
+                        f.drain_commands().iter().all(|command| matches!(
+                            command,
+                            Command::Refresh
+                                | Command::ReadAudio
+                                | Command::ReadModes { .. }
+                                | Command::ReadDdc { .. }
+                        )),
+                        "revealing or scrolling the map submitted a hardware write"
+                    );
+                }
+            }
+        }
+    }
+    crate::theme::set_text_scale_for_test(previous_scale);
+    dpi_proxy(f, 96, 600, 440);
+
+    // Accessible labels for controls with no native caption, plus retained
+    // keyboard selection and a real focusable map. No screen-reader app needed.
+    f.tab(Page::Monitors);
+    {
+        let d = f.dashboard();
+        let name = msaa_name(d.cards[0].sliders[0].track).to_lowercase();
+        assert!(
+            name.contains("brightness") && name.contains("built-in"),
+            "brightness accessibility label lacks monitor context: {name}"
+        );
+    }
+    f.tab(Page::Audio);
+    {
+        let d = f.dashboard();
+        let name = msaa_name(d.advanced.audio_track).to_lowercase();
+        assert!(
+            name.contains("volume") || name.contains("audio"),
+            "audio slider missing its semantic label: {name}"
+        );
+    }
+    f.tab(Page::Displays);
+    {
+        let d = f.dashboard();
+        let name = msaa_name(d.map.hwnd).to_lowercase();
+        assert!(
+            name.contains("display") && name.contains("map"),
+            "layout map missing accessibility description: {name}"
+        );
+    }
+    eprintln!(
+        "Native design geometry: {cases} page/width/DPI combinations, {controls} interactive-control size/containment/overlap checks, actual fonts and MSAA names verified"
+    );
+    dpi_proxy(f, old_dpi, old_client.right, old_client.bottom);
+}
+
+// Own-HWND design proof only. All text and data in the screenshot fixture
+// originate in deterministic test values above. Never GetDC(NULL), BitBlt
+// from the desktop, or capture another process.
+// PrintWindow lives in windows-sys' unrelated XPS feature namespace;
+// use its documented user32 ABI for this test only, with no new dependency.
+#[link(name = "user32")]
+unsafe extern "system" {
+    #[link_name = "PrintWindow"]
+    fn print_own_window(hwnd: HWND, hdc: HDC, flags: u32) -> i32;
+}
+
+fn capture_client_bmp(hwnd: HWND, path: &std::path::Path) -> Result<(), String> {
+    let r = client_rect(hwnd);
+    let (width, height) = (r.right, r.bottom);
+    if width < 20 || height < 20 || width > 4096 || height > 4096 {
+        return Err(format!("unsupported preview dimension {width}x{height}"));
+    }
+    unsafe {
+        let dc = CreateCompatibleDC(null_mut());
+        if dc.is_null() {
+            return Err("could not create offscreen memory DC".into());
+        }
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: height,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = null_mut();
+        let bitmap = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        if bitmap.is_null() || bits.is_null() {
+            if !bitmap.is_null() {
+                DeleteObject(bitmap.cast());
+            }
+            DeleteDC(dc);
+            return Err("could not allocate offscreen DIB".into());
+        }
+        let old = SelectObject(dc, bitmap.cast());
+        if old.is_null() || old as isize == -1 {
+            DeleteObject(bitmap.cast());
+            DeleteDC(dc);
+            return Err("could not select offscreen DIB".into());
+        }
+        // Distinctive sentinel helps detect unpainted, blank previews.
+        let pixel_count = width as usize * height as usize;
+        // Do not retain a Rust reference while GDI draws into the DIB.
+        std::slice::from_raw_parts_mut(bits.cast::<u32>(), pixel_count).fill(0x00fd02fd);
+        const PW_CLIENTONLY: u32 = 1;
+        let print_result = print_own_window(hwnd, dc, PW_CLIENTONLY);
+        GdiFlush();
+        let meaningful = |pixels: &[u32]| {
+            let sentinel = pixels
+                .iter()
+                .filter(|&&pixel| pixel & 0x00ff_ffff == 0x00fd02fd)
+                .count();
+            let first = pixels[0] & 0x00ff_ffff;
+            let varied = pixels
+                .iter()
+                .filter(|&&pixel| pixel & 0x00ff_ffff != first)
+                .count();
+            // Body must have some drawn content, not just a uniform surface
+            // or sentinel. Rows are bottom-up in this DIB.
+            let body = &pixels[pixels.len() / 5..pixels.len() * 4 / 5];
+            let body_first = body[0] & 0x00ff_ffff;
+            let body_varied = body
+                .iter()
+                .filter(|&&pixel| pixel & 0x00ff_ffff != body_first)
+                .count();
+            sentinel * 20 < pixels.len()
+                && varied > pixels.len() / 500
+                && body_varied > body.len() / 500
+        };
+        if print_result == 0
+            || !meaningful(std::slice::from_raw_parts(bits.cast::<u32>(), pixel_count))
+        {
+            std::slice::from_raw_parts_mut(bits.cast::<u32>(), pixel_count).fill(0x00fd02fd);
+            SendMessageW(
+                hwnd,
+                WM_PRINT,
+                dc as usize,
+                (PRF_CLIENT | PRF_ERASEBKGND | PRF_CHILDREN | PRF_CHECKVISIBLE) as isize,
+            );
+            GdiFlush();
+        }
+        let raw = std::slice::from_raw_parts(bits.cast::<u32>(), pixel_count);
+        let output = if meaningful(raw) {
+            let row_bytes = (width as usize * 3 + 3) & !3;
+            let image_bytes = row_bytes * height as usize;
+            let mut data = Vec::with_capacity(54 + image_bytes);
+            data.extend(b"BM");
+            data.extend(((54 + image_bytes) as u32).to_le_bytes());
+            data.extend(0u32.to_le_bytes());
+            data.extend(54u32.to_le_bytes());
+            data.extend(40u32.to_le_bytes());
+            data.extend(width.to_le_bytes());
+            data.extend(height.to_le_bytes());
+            data.extend(1u16.to_le_bytes());
+            data.extend(24u16.to_le_bytes());
+            data.extend(0u32.to_le_bytes()); // BI_RGB
+            data.extend((image_bytes as u32).to_le_bytes());
+            data.extend([0u8; 16]);
+            for row in raw.chunks_exact(width as usize) {
+                for &pixel in row {
+                    data.extend([pixel as u8, (pixel >> 8) as u8, (pixel >> 16) as u8]);
+                }
+                data.resize(data.len() + row_bytes - width as usize * 3, 0);
+            }
+            std::fs::write(path, data).map_err(|error| format!("write preview: {error}"))
+        } else {
+            Err("PrintWindow/WM_PRINT returned blank or incomplete content".into())
+        };
+        SelectObject(dc, old);
+        DeleteObject(bitmap.cast());
+        DeleteDC(dc);
+        output
+    }
+}
+
+fn capture_design_previews(f: &Fixture) {
+    use crate::theme::{Palette, set_for_test};
+    let screenshot_dir = std::env::var_os("KAJU_UI_SCREENSHOT_DIR").map(std::path::PathBuf::from);
+    if let Some(directory) = &screenshot_dir {
+        std::fs::create_dir_all(directory)
+            .expect("could not create requested native preview directory");
+    }
+    let old = crate::theme::current();
+    let old_dpi = f.dashboard().dpi;
+    let old_client = client_rect(f.hwnd);
+    // Use three recognizable mocked screens rather than a stress-test row
+    // of eight equally sized displays. Preserve exact physical IDs.
+    let preview_monitors = vec![monitor(0), monitor(1), monitor(2)];
+    let mut preview_tiles = tiles(&preview_monitors);
+    // Laptop in the middle, landscape right and portrait left.
+    preview_tiles[0].width = 1920;
+    preview_tiles[0].height = 1080;
+    preview_tiles[1].x = 1920;
+    preview_tiles[1].width = 2560;
+    preview_tiles[1].height = 1440;
+    preview_tiles[2].x = -1080;
+    preview_tiles[2].width = 1080;
+    preview_tiles[2].height = 1920;
+    let (mock_profiles, disabled_shortcuts) = crate::profiles::mock_profiles_for_ui(&preview_tiles);
+    f.events([
+        Event::DisplayMap(Ok(preview_tiles)),
+        Event::Monitors(preview_monitors),
+        Event::LayoutProfiles(Ok((mock_profiles, disabled_shortcuts))),
+        Event::Presets(Ok(vec!["Desk".into(), "Travel".into()])),
+        Event::Audio(Ok(audio_endpoints())),
+    ]);
+    set_text(f.dashboard().advanced.preset_name, "");
+    let palettes = [
+        ("light", Palette::light()),
+        ("dark", Palette::dark()),
+        (
+            "high-contrast",
+            Palette::contrast_from_colors(
+                crate::theme::rgb(0, 0, 0),
+                crate::theme::rgb(255, 255, 0),
+                crate::theme::rgb(255, 255, 255),
+                crate::theme::rgb(0, 0, 0),
+            ),
+        ),
+    ];
+    let mut captured = 0;
+    let mut unsupported = 0;
+    for (mode, palette) in palettes {
+        set_for_test(palette);
+        f.dashboard().repaint_theme();
+        f.pump();
+        assert_eq!(
+            crate::theme::current().appearance,
+            palette.appearance,
+            "native theme override reset unexpectedly"
+        );
+        for (page, layout, width, height) in [
+            (Page::Displays, "regular", 900, 760),
+            (Page::Monitors, "compact", 480, 600),
+            (Page::Audio, "compact", 480, 440),
+        ] {
+            dpi_proxy(f, 96, width, height);
+            f.tab(page);
+            if page == Page::Audio {
+                f.event(Event::Audio(Ok(audio_endpoints())));
+            }
+            f.scroll_message(SB_TOP);
+            f.pump();
+            let d = f.dashboard();
+            verify_visible_controls(f.hwnd, 96);
+            verify_visible_controls(d.content, 96);
+            drop(d);
+            if let Some(dir) = &screenshot_dir {
+                let page_name = match page {
+                    Page::Displays => "displays",
+                    Page::Monitors => "monitors",
+                    Page::Audio => "audio",
+                };
+                let path = dir.join(format!("dashboard-{page_name}-{layout}-{mode}.bmp"));
+                match capture_client_bmp(f.hwnd, &path) {
+                    Ok(()) => {
+                        captured += 1;
+                        eprintln!("Native mock design preview: {}", path.display());
+                    }
+                    Err(error) => {
+                        unsupported += 1;
+                        eprintln!("CAPTURE_UNAVAILABLE {mode} {page_name}: {error}");
+                    }
+                }
+            }
+        }
+    }
+    set_for_test(old);
+    f.dashboard().repaint_theme();
+    dpi_proxy(f, old_dpi, old_client.right, old_client.bottom);
+    f.tab(Page::Displays);
+    if screenshot_dir.is_some() {
+        eprintln!("Native own-window design captures: {captured} saved, {unsupported} unavailable");
+    }
 }

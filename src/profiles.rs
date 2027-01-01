@@ -471,6 +471,31 @@ fn target_key(tile: &DisplayTile) -> Result<String, String> {
     Ok(target.to_ascii_uppercase())
 }
 
+/// In-memory, hardware-free fixtures for the native UI smoke. Every shortcut
+/// is disabled so constructing the mock dashboard cannot reserve OS hotkeys.
+#[cfg(all(test, windows))]
+pub(crate) fn mock_profiles_for_ui(tiles: &[DisplayTile]) -> (Vec<LayoutProfile>, HotkeyBindings) {
+    let displays = capture(tiles).expect("valid synthetic display layout");
+    let profiles = vec![
+        LayoutProfile {
+            name: "Desk setup".into(),
+            slot: 1,
+            displays: displays.clone(),
+        },
+        LayoutProfile {
+            name: "Focus setup".into(),
+            slot: 2,
+            displays,
+        },
+    ];
+    (
+        profiles,
+        HotkeyBindings {
+            chords: [None; ACTIONS],
+        },
+    )
+}
+
 fn capture(tiles: &[DisplayTile]) -> Result<Vec<StoredDisplay>, String> {
     if tiles.is_empty() || tiles.len() > MAX_DISPLAYS {
         return Err(

@@ -21,6 +21,8 @@ mod presets;
 #[cfg(windows)]
 mod profiles;
 #[cfg(windows)]
+mod theme;
+#[cfg(windows)]
 mod ui;
 #[cfg(windows)]
 mod worker;

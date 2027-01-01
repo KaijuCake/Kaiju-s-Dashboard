@@ -16,6 +16,10 @@ use windows_sys::core::{PCWSTR, w};
 
 use crate::layout::snap_move;
 use crate::model::{DisplayPosition, DisplayTile};
+use crate::theme::{self, Palette};
+#[path = "map_detail.rs"]
+mod map_detail;
+use map_detail::{Detail, Edge, LogicalRect, detail, shared_edge};
 
 #[path = "map_paint_policy.rs"]
 mod paint_policy;
@@ -25,20 +29,6 @@ use paint_policy::{Extent, PaintAction, PaintPolicy, first_dot};
 
 const CLASS: PCWSTR = w!("KaijusDashboardDisplayMap");
 pub const MAP_CHANGED: u32 = WM_APP + 5;
-
-pub const BACKGROUND: u32 = rgb(15, 22, 35);
-pub const CARD: u32 = rgb(23, 33, 48);
-pub const MAP_BG: u32 = rgb(11, 18, 29);
-pub const BORDER: u32 = rgb(46, 65, 87);
-pub const TEXT: u32 = rgb(231, 242, 252);
-pub const MUTED: u32 = rgb(159, 180, 201);
-pub const ACCENT: u32 = rgb(70, 218, 224);
-pub const LIME: u32 = rgb(173, 228, 112);
-pub const AMBER: u32 = rgb(255, 189, 112);
-
-pub const fn rgb(r: u8, g: u8, b: u8) -> u32 {
-    r as u32 | ((g as u32) << 8) | ((b as u32) << 16)
-}
 
 #[derive(Clone, Copy)]
 struct Transform {
@@ -119,6 +109,7 @@ struct State {
     drag: Option<Drag>,
     enabled: bool,
     font: HFONT,
+    number_font: HFONT,
     note: String,
     names: Vec<(String, String)>,
     disabled_reason: Option<String>,
@@ -172,20 +163,33 @@ impl State {
         }
     }
 
-    fn caption(&self, tile: &DisplayTile) -> String {
-        let number = self
-            .original
+    fn number(&self, tile: &DisplayTile) -> usize {
+        self.original
             .iter()
             .position(|x| x.device_name.eq_ignore_ascii_case(&tile.device_name))
-            .map(|n| n + 1)
-            .unwrap_or(0);
-        let name = self
-            .names
+            .map_or(0, |index| index + 1)
+    }
+
+    fn name<'a>(&'a self, tile: &'a DisplayTile) -> &'a str {
+        self.names
             .iter()
             .find(|(id, _)| id.eq_ignore_ascii_case(&tile.device_name))
             .map(|(_, name)| name.as_str())
-            .unwrap_or(tile.device_name.as_str());
-        format!("{number}  •  {name}")
+            .unwrap_or(tile.device_name.as_str())
+    }
+
+    fn caption(&self, tile: &DisplayTile) -> String {
+        format!("{}  •  {}", self.number(tile), self.name(tile))
+    }
+
+    fn selection_caption(&self, tile: &DisplayTile) -> String {
+        format!(
+            "Selected {} · {} × {}{}",
+            self.caption(tile),
+            tile.width,
+            tile.height,
+            if tile.primary { " · Primary" } else { "" }
+        )
     }
 
     fn stage(&mut self, positions: &[DisplayPosition]) {
@@ -201,8 +205,17 @@ impl State {
         if let Some(reason) = &self.disabled_reason {
             return reason.clone();
         }
+        let selected = self.selected.as_ref().and_then(|id| {
+            self.draft
+                .iter()
+                .find(|d| d.device_name.eq_ignore_ascii_case(id))
+        });
         if !self.note.is_empty() {
-            return self.note.clone();
+            return if let Some(tile) = selected {
+                format!("{}  |  {}", self.selection_caption(tile), self.note)
+            } else {
+                self.note.clone()
+            };
         }
         if self.original.is_empty() {
             return "Waiting for the Windows display arrangement…".into();
@@ -213,14 +226,13 @@ impl State {
         if !self.enabled {
             return "Arrangement controls are temporarily unavailable.".into();
         }
-        if let Some(tile) = self.selected.as_ref().and_then(|id| {
-            self.draft
-                .iter()
-                .find(|d| d.device_name.eq_ignore_ascii_case(id))
-        }) {
-            return format!("{} — drag, or use arrow keys to nudge.", self.caption(tile));
+        if let Some(tile) = selected {
+            return format!(
+                "{}  |  Drag or use arrow keys to move.",
+                self.selection_caption(tile)
+            );
         }
-        "Drag a display to move it. Tab to the map; Space selects a display.".into()
+        "Drag a display to move it. Tab to the map, then press Space to choose a display.".into()
     }
 }
 
@@ -334,19 +346,42 @@ impl DisplayMap {
         }
     }
 
-    pub fn set_font(&self, font: HFONT) {
+    /// The dashboard owns both fonts. The map restores the previous DC font
+    /// after every draw; it does not keep either selected in a cached surface.
+    pub fn set_fonts(&self, body: HFONT, number: HFONT) {
         if self
             .with_state(|state| {
-                if state.font == font {
+                if state.font == body && state.number_font == number {
                     return false;
                 }
-                state.font = font;
+                state.font = body;
+                state.number_font = number;
                 true
             })
             .unwrap_or(false)
         {
             self.repaint();
         }
+    }
+
+    pub fn accessibility_description(&self) -> String {
+        self.with_state(|state| {
+            if let Some(tile) = state.selected.as_ref().and_then(|id| {
+                state.draft.iter().find(|tile| tile.device_name.eq_ignore_ascii_case(id))
+            }) {
+                let status = state.disabled_reason.as_deref().unwrap_or(state.note.as_str());
+                format!("Display arrangement map. {}. Desktop position {}, {}. {} Space chooses the next display; arrow keys move it. Preview layout applies staged changes temporarily.",
+                    state.selection_caption(tile), tile.x, tile.y, status)
+            } else {
+                "Display arrangement map. Space chooses a display. Arrow keys move the selected display. Preview layout applies staged changes temporarily.".into()
+            }
+        }).unwrap_or_default()
+    }
+
+    pub fn theme_changed(&self) {
+        // The palette identity also invalidates the cached backdrop, not just
+        // scene pixels. This is a repaint request, not a hardware action.
+        self.repaint();
     }
 
     pub fn reset(&self) {
@@ -460,13 +495,17 @@ fn notify(hwnd: HWND, state: &mut State) {
     notify_parent(hwnd);
 }
 
+fn transform_for(tiles: &[DisplayTile], rect: RECT, dpi: i32) -> Transform {
+    let pad = ((dpi * 24 + 48) / 96).max(12);
+    Transform::fit(tiles, rect.right - rect.left, rect.bottom - rect.top, pad)
+}
+
 fn transform(hwnd: HWND, tiles: &[DisplayTile]) -> Transform {
     let mut rect = RECT::default();
     unsafe {
         GetClientRect(hwnd, &mut rect);
     }
-    let pad = ((unsafe { GetDpiForWindow(hwnd) }.max(96) as i32 * 24 + 48) / 96).max(12);
-    Transform::fit(tiles, rect.right, rect.bottom, pad)
+    transform_for(tiles, rect, unsafe { GetDpiForWindow(hwnd) }.max(96) as i32)
 }
 
 fn within(rect: RECT, point: POINT) -> bool {
@@ -506,6 +545,19 @@ unsafe extern "system" fn map_proc(
         };
         match msg {
             WM_PAINT => paint(hwnd, &mut state),
+            WM_PRINTCLIENT => {
+                // Native PrintWindow/screenshot and print paths use a supplied
+                // offscreen DC. Do not call BeginPaint or contaminate live cache.
+                let dc = wparam as HDC;
+                let mut rect = RECT::default();
+                GetClientRect(hwnd, &mut rect);
+                if !dc.is_null() && rect.right > rect.left && rect.bottom > rect.top {
+                    let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+                    let palette = theme::current();
+                    draw_background(dc, rect, rect, dpi, palette);
+                    draw_scene(dc, &state, rect, dpi, GetFocus() == hwnd, palette);
+                }
+            }
             WM_GETDLGCODE => return (DLGC_WANTARROWS | DLGC_WANTCHARS) as LRESULT,
             WM_SIZE => {
                 let mut rect = RECT::default();
@@ -763,32 +815,36 @@ pub fn text(dc: HDC, mut rect: RECT, text: &str, color: u32, flags: u32) {
     }
 }
 
-fn draw_background(dc: HDC, rect: RECT, clip: RECT, dpi: i32) {
-    fill(dc, rect, MAP_BG);
-    let px = |n: i32| (n * dpi + 48) / 96;
-    let step = px(16).max(1);
-    // Cached at the client extent/DPI. On resource failure, draw only dots
-    // needed by the actual damage, using the same anchored grid.
-    let top = first_dot(px(8), step, clip.top.max(rect.top));
-    let left = first_dot(px(8), step, clip.left.max(rect.left));
+fn dip(n: i32, dpi: i32) -> i32 {
+    (n * dpi + 48) / 96
+}
+
+fn draw_background(dc: HDC, rect: RECT, clip: RECT, dpi: i32, palette: Palette) {
+    fill(dc, rect, palette.map_bg);
+    // The quiet grid makes alignment intuitive without taking attention away
+    // from the actual monitor outlines. It is cached by size, DPI and palette.
+    let step = dip(24, dpi).max(1);
+    if palette.map_grid == palette.map_bg {
+        return;
+    }
+    let top = first_dot(dip(8, dpi), step, clip.top.max(rect.top));
+    let left = first_dot(dip(8, dpi), step, clip.left.max(rect.left));
     unsafe {
         for y in (top..clip.bottom.min(rect.bottom)).step_by(step as usize) {
             for x in (left..clip.right.min(rect.right)).step_by(step as usize) {
-                SetPixelV(dc, x, y, rgb(36, 54, 73));
+                SetPixelV(dc, x, y, palette.map_grid);
             }
         }
     }
 }
 
-fn draw_scene(hwnd: HWND, dc: HDC, state: &State, rect: RECT, dpi: i32, focused: bool) {
-    // Restore the selected font before returning to the retained DC, otherwise
-    // the parent could not safely delete/recreate its font on a DPI change.
+fn draw_scene(dc: HDC, state: &State, rect: RECT, dpi: i32, focused: bool, palette: Palette) {
     let previous_font = if !state.font.is_null() {
         unsafe { SelectObject(dc, state.font) }
     } else {
         null_mut()
     };
-    draw_contents(hwnd, dc, state, rect, dpi, focused);
+    draw_contents(dc, state, rect, dpi, focused, palette);
     if valid_gdi(previous_font) {
         unsafe {
             SelectObject(dc, previous_font);
@@ -796,23 +852,25 @@ fn draw_scene(hwnd: HWND, dc: HDC, state: &State, rect: RECT, dpi: i32, focused:
     }
 }
 
-fn draw_contents(hwnd: HWND, dc: HDC, state: &State, rect: RECT, dpi: i32, focused: bool) {
-    let px = |n: i32| (n * dpi + 48) / 96;
+fn draw_contents(dc: HDC, state: &State, rect: RECT, dpi: i32, focused: bool, palette: Palette) {
     if state.draft.is_empty() {
         text(
             dc,
             rect,
-            "No display map available",
-            MUTED,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            "No displays detected",
+            palette.secondary,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
         );
+        if focused {
+            draw_focus(dc, rect);
+        }
         return;
     }
     let tx = state
         .drag
         .as_ref()
         .map(|d| d.transform)
-        .unwrap_or_else(|| transform(hwnd, &state.draft));
+        .unwrap_or_else(|| transform_for(&state.draft, rect, dpi));
     let mut tiles = state.draft.clone();
     // Valid snapped position is shown on the same fixed transform until release.
     if let Some(drag) = &state.drag {
@@ -839,107 +897,522 @@ fn draw_contents(hwnd: HWND, dc: HDC, state: &State, rect: RECT, dpi: i32, focus
             }
         }
     }
-    for (index, tile) in tiles.iter().enumerate() {
+    for tile in &tiles {
         let mut r = tx.rect(tile);
-        let inset = px(2).min(((r.right - r.left).min(r.bottom - r.top) / 5).max(0));
+        let inset = dip(2, dpi).min(((r.right - r.left).min(r.bottom - r.top) / 5).max(0));
         r.left += inset;
         r.top += inset;
         r.right -= inset;
         r.bottom -= inset;
+        if r.right <= r.left || r.bottom <= r.top {
+            continue;
+        }
         let selected = state
             .selected
             .as_ref()
             .is_some_and(|s| s.eq_ignore_ascii_case(&tile.device_name));
-        let border = if selected {
-            ACCENT
-        } else if tile.primary {
-            LIME
-        } else {
-            BORDER
-        };
-        let base = if selected {
-            rgb(23, 69, 83)
-        } else {
-            rgb(29, 48, 67)
-        };
-        rounded(
-            dc,
-            r,
-            px(12),
-            base,
-            border,
-            if selected { px(2).max(1) } else { 1 },
-        );
-        let w = r.right - r.left;
-        let h = r.bottom - r.top;
-        if w < px(16) || h < px(16) {
-            continue;
+        draw_tile(dc, state, tile, r, selected, dpi, palette);
+    }
+    // A tactile seam only appears on actual positive-length shared edges
+    // during a valid drag. It never invents a connection across a gap.
+    if let Some(drag) = &state.drag {
+        if drag.moved && drag.candidate.is_some() {
+            if let Some(tile) = tiles
+                .iter()
+                .find(|t| t.device_name.eq_ignore_ascii_case(&drag.device))
+            {
+                for other in tiles
+                    .iter()
+                    .filter(|t| !t.device_name.eq_ignore_ascii_case(&drag.device))
+                {
+                    if let Some(edge) = shared_edge(logical_rect(tile), logical_rect(other)) {
+                        draw_joint(dc, edge, tx, dpi, palette.map_selected_border);
+                    }
+                }
+            }
         }
-        let title = if w >= px(114) {
-            state.caption(tile)
-        } else {
-            format!("{}", index + 1)
-        };
-        let line = RECT {
-            left: r.left + px(5),
-            top: r.top + px(3),
-            right: r.right - px(5),
-            bottom: if h >= px(55) {
-                r.top + h / 2
-            } else {
-                r.bottom - px(3)
-            },
-        };
-        text(
+        if drag.candidate.is_none() {
+            if let Some(ghost) = &drag.ghost {
+                draw_invalid(dc, tx.rect(ghost), dpi, palette);
+            }
+        }
+    }
+    if focused {
+        draw_focus(dc, rect);
+    }
+}
+
+fn draw_focus(dc: HDC, mut rect: RECT) {
+    unsafe {
+        InflateRect(&mut rect, -2, -2);
+        if rect.right > rect.left && rect.bottom > rect.top {
+            DrawFocusRect(dc, &rect);
+        }
+    }
+}
+
+fn line_height(dc: HDC, dpi: i32) -> i32 {
+    let mut metrics = TEXTMETRICW::default();
+    unsafe {
+        if GetTextMetricsW(dc, &mut metrics) != 0 {
+            return metrics.tmHeight.max(dip(14, dpi));
+        }
+    }
+    dip(17, dpi).max(1)
+}
+
+fn text_width(dc: HDC, value: &str) -> i32 {
+    let chars: Vec<u16> = value.encode_utf16().collect();
+    let mut size = windows_sys::Win32::Foundation::SIZE::default();
+    if chars.is_empty() {
+        return 0;
+    }
+    if unsafe { GetTextExtentPoint32W(dc, chars.as_ptr(), chars.len() as i32, &mut size) } == 0 {
+        i32::MAX
+    } else {
+        size.cx
+    }
+}
+
+fn use_font<T>(dc: HDC, font: HFONT, action: impl FnOnce() -> T) -> T {
+    let previous = if font.is_null() {
+        null_mut()
+    } else {
+        unsafe { SelectObject(dc, font) }
+    };
+    let output = action();
+    if valid_gdi(previous) {
+        unsafe {
+            SelectObject(dc, previous);
+        }
+    }
+    output
+}
+
+const CENTER_LINE: u32 = DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX;
+const LEFT_LINE: u32 = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX;
+
+/// Draw a monitor-shaped tile without changing its proportions or shrinking
+/// the system font. Compact portraits retain a legible number and explicit
+/// selection/primary cues; their full details live in the selected-map note.
+fn draw_tile(
+    dc: HDC,
+    state: &State,
+    tile: &DisplayTile,
+    r: RECT,
+    selected: bool,
+    dpi: i32,
+    p: Palette,
+) {
+    let px = |n| dip(n, dpi);
+    let w = r.right - r.left;
+    let h = r.bottom - r.top;
+    let base = if selected {
+        p.map_tile_selected
+    } else {
+        p.map_tile
+    };
+    let border = if selected {
+        p.map_selected_border
+    } else {
+        p.map_border
+    };
+    let detail_text = if selected { p.text } else { p.secondary };
+    rounded(
+        dc,
+        r,
+        px(9).min(w.min(h) / 2).max(1),
+        base,
+        border,
+        if selected { px(2).max(2) } else { px(1).max(1) },
+    );
+
+    // A small top rail distinguishes the primary monitor by shape, even when
+    // the tile is too tiny for the full word. Larger tiles name it explicitly.
+    if tile.primary && w >= px(10) && h >= px(8) {
+        let rail = px(28).min(w - px(8)).max(1);
+        let x = r.left + (w - rail) / 2;
+        fill(
             dc,
-            line,
-            &title,
-            TEXT,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            RECT {
+                left: x,
+                top: r.top + px(3),
+                right: x + rail,
+                bottom: r.top + px(3) + px(2).max(1),
+            },
+            p.map_primary,
         );
-        if h >= px(55) && w >= px(54) {
-            let subtitle = if tile.primary {
-                format!("PRIMARY  ·  {} × {}", tile.width, tile.height)
-            } else {
-                format!("{} × {}", tile.width, tile.height)
+    }
+
+    let horizontal_pad = px(7).min(w / 5);
+    let top_pad = px(if tile.primary { 9 } else { 6 }).min(h / 4);
+    let bottom_pad = px(6).min(h / 4);
+    let content = RECT {
+        left: r.left + horizontal_pad,
+        top: r.top + top_pad,
+        right: r.right - horizontal_pad,
+        bottom: r.bottom - bottom_pad,
+    };
+    let available_w = content.right - content.left;
+    let available_h = content.bottom - content.top;
+    if available_w <= 0 || available_h <= 0 {
+        return;
+    }
+    let number = state.number(tile).to_string();
+    let body_h = line_height(dc, dpi);
+    let gap = px(2).max(1);
+    let number_h = use_font(dc, state.number_font, || line_height(dc, dpi)).max(body_h);
+    let number_w = text_width(dc, &number);
+    let heading_w = use_font(dc, state.number_font, || text_width(dc, &number));
+    let resolution = format!("{} × {}", tile.width, tile.height);
+    let primary_w = if tile.primary {
+        text_width(dc, "Primary").saturating_add(px(6))
+    } else {
+        0
+    };
+    let check_w = if selected { px(14) } else { 0 };
+    let compact_w = text_width(dc, "00 · AAA")
+        .max(number_w.saturating_add(px(18)))
+        .saturating_add(check_w);
+    let full_w = text_width(dc, "Display 00")
+        .max(text_width(dc, &resolution))
+        .max(
+            heading_w
+                .saturating_add(primary_w)
+                .saturating_add(check_w)
+                .saturating_add(px(6)),
+        );
+    let style = detail(
+        available_w,
+        available_h,
+        body_h,
+        number_h,
+        gap,
+        number_w,
+        compact_w,
+        full_w,
+    );
+
+    match style {
+        Detail::Full => {
+            let header = RECT {
+                bottom: content.top + number_h,
+                ..content
             };
-            let details = RECT {
-                left: r.left + px(4),
-                top: r.top + h / 2,
-                right: r.right - px(4),
-                bottom: r.bottom - px(4),
+            let reserved = check_w + primary_w;
+            use_font(dc, state.number_font, || {
+                text(
+                    dc,
+                    RECT {
+                        right: header.right - reserved,
+                        ..header
+                    },
+                    &number,
+                    p.text,
+                    LEFT_LINE,
+                );
+            });
+            if tile.primary {
+                text(
+                    dc,
+                    RECT {
+                        left: header.right - reserved,
+                        right: header.right - check_w,
+                        ..header
+                    },
+                    "Primary",
+                    p.map_primary,
+                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            }
+            if selected {
+                draw_check(
+                    dc,
+                    header.right - px(12),
+                    header.top + (number_h - px(10)) / 2,
+                    dpi,
+                    border,
+                );
+            }
+            let name_row = RECT {
+                top: header.bottom + gap,
+                bottom: header.bottom + gap + body_h,
+                ..content
             };
             text(
                 dc,
-                details,
-                &subtitle,
-                if tile.primary { LIME } else { MUTED },
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                name_row,
+                state.name(tile),
+                p.text,
+                LEFT_LINE | DT_END_ELLIPSIS,
+            );
+            let detail_row = RECT {
+                top: name_row.bottom + gap,
+                bottom: name_row.bottom + gap + body_h,
+                ..content
+            };
+            text(
+                dc,
+                detail_row,
+                &resolution,
+                detail_text,
+                LEFT_LINE | DT_END_ELLIPSIS,
             );
         }
+        Detail::Compact => {
+            let top = content.top + (available_h - 2 * body_h - gap) / 2;
+            let title = format!("{} · {}", number, state.name(tile));
+            let row = RECT {
+                top,
+                bottom: top + body_h,
+                right: content.right - check_w,
+                ..content
+            };
+            text(dc, row, &title, p.text, LEFT_LINE | DT_END_ELLIPSIS);
+            if selected {
+                draw_check(
+                    dc,
+                    content.right - px(12),
+                    top + (body_h - px(10)) / 2,
+                    dpi,
+                    border,
+                );
+            }
+            let primary_detail = format!("Primary · {resolution}");
+            let (detail, color) = if tile.primary && text_width(dc, &primary_detail) <= available_w
+            {
+                (primary_detail.as_str(), p.map_primary)
+            } else if tile.primary {
+                ("Primary", p.map_primary)
+            } else if text_width(dc, &resolution) <= available_w {
+                (resolution.as_str(), detail_text)
+            } else {
+                ("", detail_text)
+            };
+            text(
+                dc,
+                RECT {
+                    top: row.bottom + gap,
+                    bottom: row.bottom + gap + body_h,
+                    ..content
+                },
+                detail,
+                color,
+                LEFT_LINE,
+            );
+        }
+        Detail::Number => {
+            // Preserve one clear identifier at the supported system type size.
+            // A selected tile has a thicker outline and check when there is
+            // enough space; the full label remains outside the diagram.
+            let primary_text = tile.primary
+                && text_width(dc, "Primary") <= available_w
+                && available_h >= 2 * body_h + gap;
+            let selected_icon = selected
+                && available_w >= px(16)
+                && !primary_text
+                && available_h >= body_h + px(14);
+            let extra_h = if primary_text {
+                body_h + gap
+            } else if selected_icon {
+                px(14)
+            } else {
+                0
+            };
+            let top = content.top + (available_h - body_h - extra_h) / 2;
+            let row = RECT {
+                top,
+                bottom: top + body_h,
+                ..content
+            };
+            text(dc, row, &number, p.text, CENTER_LINE);
+            if primary_text {
+                text(
+                    dc,
+                    RECT {
+                        top: row.bottom + gap,
+                        bottom: row.bottom + gap + body_h,
+                        ..content
+                    },
+                    "Primary",
+                    p.map_primary,
+                    CENTER_LINE,
+                );
+            } else if selected_icon {
+                draw_check(
+                    dc,
+                    content.left + (available_w - px(12)) / 2,
+                    row.bottom + px(2),
+                    dpi,
+                    border,
+                );
+            }
+        }
+        Detail::None => {}
     }
-    // A distinct rejected-position ghost, never committed on mouse release.
-    if let Some(Drag {
-        candidate: None,
-        ghost: Some(ghost),
-        ..
-    }) = &state.drag
-    {
-        let r = tx.rect(ghost);
-        rounded(dc, r, px(10), rgb(72, 46, 38), AMBER, px(2).max(1));
-        text(
-            dc,
-            r,
-            "Invalid placement",
-            AMBER,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-        );
+}
+
+fn polyline(dc: HDC, points: &[POINT], color: u32, width: i32) {
+    unsafe {
+        let pen = CreatePen(PS_SOLID, width.max(1), color);
+        if !valid_gdi(pen) {
+            return;
+        }
+        let previous = SelectObject(dc, pen);
+        if valid_gdi(previous) {
+            Polyline(dc, points.as_ptr(), points.len() as i32);
+            SelectObject(dc, previous);
+        }
+        DeleteObject(pen);
     }
-    if focused {
-        unsafe {
-            let mut outline = rect;
-            InflateRect(&mut outline, -2, -2);
-            DrawFocusRect(dc, &outline);
+}
+
+fn draw_check(dc: HDC, x: i32, y: i32, dpi: i32, color: u32) {
+    let px = |n| dip(n, dpi);
+    polyline(
+        dc,
+        &[
+            POINT {
+                x: x + px(1),
+                y: y + px(5),
+            },
+            POINT {
+                x: x + px(4),
+                y: y + px(8),
+            },
+            POINT {
+                x: x + px(11),
+                y: y + px(1),
+            },
+        ],
+        color,
+        px(2),
+    );
+}
+
+fn logical_rect(tile: &DisplayTile) -> LogicalRect {
+    let left = i64::from(tile.x);
+    let top = i64::from(tile.y);
+    LogicalRect {
+        left,
+        top,
+        right: left + i64::from(tile.width),
+        bottom: top + i64::from(tile.height),
+    }
+}
+
+fn draw_joint(dc: HDC, edge: Edge, tx: Transform, dpi: i32, color: u32) {
+    let x = |v: i64| (v as f64 * tx.scale + tx.left).round() as i32;
+    let y = |v: i64| (v as f64 * tx.scale + tx.top).round() as i32;
+    let across = dip(3, dpi).max(1);
+    let half = dip(2, dpi).max(1);
+    match edge {
+        Edge::Vertical {
+            x: logical,
+            from,
+            to,
+        } if y(to).saturating_sub(y(from)) >= 2 * half => {
+            let center = y(from + (to - from) / 2);
+            let coordinate = x(logical);
+            fill(
+                dc,
+                RECT {
+                    left: coordinate.saturating_sub(across),
+                    top: center.saturating_sub(half),
+                    right: coordinate.saturating_add(across),
+                    bottom: center.saturating_add(half),
+                },
+                color,
+            );
+        }
+        Edge::Horizontal {
+            y: logical,
+            from,
+            to,
+        } if x(to).saturating_sub(x(from)) >= 2 * half => {
+            let center = x(from + (to - from) / 2);
+            let coordinate = y(logical);
+            fill(
+                dc,
+                RECT {
+                    left: center.saturating_sub(half),
+                    top: coordinate.saturating_sub(across),
+                    right: center.saturating_add(half),
+                    bottom: coordinate.saturating_add(across),
+                },
+                color,
+            );
+        }
+        _ => {}
+    }
+}
+
+fn draw_invalid(dc: HDC, r: RECT, dpi: i32, p: Palette) {
+    if r.right <= r.left || r.bottom <= r.top {
+        return;
+    }
+    // A dashed, transparent invalid outline retains context behind the ghost.
+    unsafe {
+        let pen = CreatePen(PS_DASH, 1, p.map_invalid_border);
+        let brush = GetStockObject(NULL_BRUSH);
+        if valid_gdi(pen) && valid_gdi(brush) {
+            let old_pen = SelectObject(dc, pen);
+            let old_brush = SelectObject(dc, brush);
+            if valid_gdi(old_pen) && valid_gdi(old_brush) {
+                let radius = dip(8, dpi);
+                let old_mode = SetBkMode(dc, TRANSPARENT as i32);
+                RoundRect(dc, r.left, r.top, r.right, r.bottom, radius, radius);
+                if old_mode != 0 {
+                    SetBkMode(dc, old_mode);
+                }
+            }
+            if valid_gdi(old_brush) {
+                SelectObject(dc, old_brush);
+            }
+            if valid_gdi(old_pen) {
+                SelectObject(dc, old_pen);
+            }
+        }
+        if valid_gdi(pen) {
+            DeleteObject(pen);
+        }
+    }
+    let px = |n| dip(n, dpi);
+    let line = line_height(dc, dpi);
+    let width = text_width(dc, "No connection").saturating_add(px(12));
+    let badge_w = width.min((r.right - r.left).saturating_sub(px(8)));
+    if badge_w >= px(20) && r.bottom - r.top >= line + px(12) {
+        let left = r.left + (r.right - r.left - badge_w) / 2;
+        let badge = RECT {
+            left,
+            top: r.top + px(5),
+            right: left + badge_w,
+            bottom: r.top + px(5) + line + px(4),
+        };
+        rounded(dc, badge, px(6), p.map_invalid, p.map_invalid_border, 1);
+        if badge_w >= width {
+            text(dc, badge, "No connection", p.map_invalid_text, CENTER_LINE);
+        } else {
+            let x = left + (badge_w - px(10)) / 2;
+            let y = badge.top + (badge.bottom - badge.top - px(10)) / 2;
+            polyline(
+                dc,
+                &[
+                    POINT { x, y },
+                    POINT {
+                        x: x + px(10),
+                        y: y + px(10),
+                    },
+                ],
+                p.map_invalid_text,
+                px(2),
+            );
+            polyline(
+                dc,
+                &[POINT { x: x + px(10), y }, POINT { x, y: y + px(10) }],
+                p.map_invalid_text,
+                px(2),
+            );
         }
     }
 }
@@ -1004,19 +1477,25 @@ struct Surfaces {
 struct PaintCache {
     policy: PaintPolicy,
     surfaces: Option<Surfaces>,
+    palette: Option<Palette>,
 }
 
 impl PaintCache {
     fn paint(
         &mut self,
-        hwnd: HWND,
         dc: HDC,
         state: &State,
         rect: RECT,
         clip: RECT,
         extent: Extent,
         focused: bool,
+        palette: Palette,
     ) -> bool {
+        if self.palette != Some(palette) {
+            self.surfaces = None;
+            self.policy.discard();
+            self.palette = Some(palette);
+        }
         // Avoid giant allocations if an unusual RDP/driver reports an enormous
         // HWND. Normal desktop map dimensions are far below this generous cap.
         if i64::from(extent.width) * i64::from(extent.height) > 16_000_000 {
@@ -1034,7 +1513,7 @@ impl PaintCache {
             let Some(scene) = Surface::new(dc, extent) else {
                 return false;
             };
-            draw_background(background.dc, rect, rect, extent.dpi);
+            draw_background(background.dc, rect, rect, extent.dpi, palette);
             self.surfaces = Some(Surfaces { background, scene });
         }
         let Some(surfaces) = self.surfaces.as_ref() else {
@@ -1059,7 +1538,7 @@ impl PaintCache {
                 self.policy.discard();
                 return false;
             }
-            draw_scene(hwnd, surfaces.scene.dc, state, rect, extent.dpi, focused);
+            draw_scene(surfaces.scene.dc, state, rect, extent.dpi, focused, palette);
             self.policy.composed(extent, focused);
         }
         // Copy only the damaged rectangular bounding box; BeginPaint further
@@ -1104,10 +1583,11 @@ fn paint(hwnd: HWND, state: &mut State) {
                 dpi: GetDpiForWindow(hwnd).max(96) as i32,
             };
             let focused = GetFocus() == hwnd;
+            let palette = theme::current();
             let mut cache = std::mem::take(&mut state.paint_cache);
-            if !cache.paint(hwnd, dc, state, rect, clip, extent, focused) {
-                draw_background(dc, rect, clip, extent.dpi);
-                draw_scene(hwnd, dc, state, rect, extent.dpi, focused);
+            if !cache.paint(dc, state, rect, clip, extent, focused, palette) {
+                draw_background(dc, rect, clip, extent.dpi, palette);
+                draw_scene(dc, state, rect, extent.dpi, focused, palette);
             }
             state.paint_cache = cache;
         }
@@ -1168,10 +1648,11 @@ mod tests {
                 right: 64,
                 bottom: 64,
             };
-            draw_background(dc, full, full, 96);
-            assert_eq!(GetPixel(dc, 0, 0), MAP_BG);
-            assert_eq!(GetPixel(dc, 8, 8), rgb(36, 54, 73));
-            assert_eq!(GetPixel(dc, 9, 8), MAP_BG);
+            let palette = Palette::dark();
+            draw_background(dc, full, full, 96, palette);
+            assert_eq!(GetPixel(dc, 0, 0), palette.map_bg);
+            assert_eq!(GetPixel(dc, 8, 8), palette.map_grid);
+            assert_eq!(GetPixel(dc, 9, 8), palette.map_bg);
             let box_rect = RECT {
                 left: 12,
                 top: 12,
@@ -1179,10 +1660,17 @@ mod tests {
                 bottom: 52,
             };
             for thickness in [1, 2] {
-                rounded(dc, box_rect, 8, CARD, ACCENT, thickness);
-                assert_eq!(GetPixel(dc, 32, 32), CARD);
-                assert_eq!(GetPixel(dc, 32, 12), ACCENT);
-                assert_eq!(GetPixel(dc, 0, 0), MAP_BG);
+                rounded(
+                    dc,
+                    box_rect,
+                    8,
+                    palette.map_tile,
+                    palette.map_selected_border,
+                    thickness,
+                );
+                assert_eq!(GetPixel(dc, 32, 32), palette.map_tile);
+                assert_eq!(GetPixel(dc, 32, 12), palette.map_selected_border);
+                assert_eq!(GetPixel(dc, 0, 0), palette.map_bg);
                 assert_eq!(GetCurrentObject(dc, OBJ_BRUSH as u32), prior_brush);
                 assert_eq!(GetCurrentObject(dc, OBJ_PEN as u32), prior_pen);
             }
@@ -1208,22 +1696,39 @@ mod tests {
                 right: 64,
                 bottom: 64,
             };
-            fill(dc, full, AMBER);
-            assert!(cache.paint(null_mut(), dc, &state, full, first, extent, false));
-            assert_eq!(GetPixel(dc, 8, 8), rgb(36, 54, 73));
-            assert_eq!(GetPixel(dc, 24, 24), AMBER);
+            fill(dc, full, palette.warning);
+            assert!(cache.paint(dc, &state, full, first, extent, false, palette));
+            assert_eq!(GetPixel(dc, 8, 8), palette.map_grid);
+            assert_eq!(GetPixel(dc, 24, 24), palette.warning);
             let (back, scene) = {
                 let surfaces = cache.surfaces.as_ref().unwrap();
                 (surfaces.background.bitmap, surfaces.scene.bitmap)
             };
-            assert!(cache.paint(null_mut(), dc, &state, full, second, extent, false));
-            assert_eq!(GetPixel(dc, 56, 56), rgb(36, 54, 73));
-            assert_eq!(GetPixel(dc, 24, 24), AMBER);
+            assert!(cache.paint(dc, &state, full, second, extent, false, palette));
+            assert_eq!(GetPixel(dc, 56, 56), palette.map_grid);
+            assert_eq!(GetPixel(dc, 24, 24), palette.warning);
             let surfaces = cache.surfaces.as_ref().unwrap();
             assert_eq!(
                 (surfaces.background.bitmap, surfaces.scene.bitmap),
                 (back, scene)
             );
+
+            // Appearance change is part of cache identity even at the same
+            // extent and focus; no old dark grid can survive in light mode.
+            let light = Palette::light();
+            assert!(cache.paint(dc, &state, full, first, extent, false, light));
+            assert_eq!(GetPixel(dc, 8, 8), light.map_grid);
+            assert_eq!(GetPixel(dc, 9, 8), light.map_bg);
+            assert_eq!(GetPixel(dc, 24, 24), palette.warning);
+            let high =
+                Palette::contrast_from_colors(0x00000000, 0x00FFFFFF, 0x0000FFFF, 0x00000000);
+            assert!(cache.paint(dc, &state, full, first, extent, false, high));
+            assert_eq!(
+                GetPixel(dc, 8, 8),
+                high.map_bg,
+                "no decorative grid in contrast theme"
+            );
+            assert_eq!(GetPixel(dc, 9, 8), high.map_bg);
         }
     }
 
@@ -1264,6 +1769,96 @@ mod tests {
             state.paint_cache.policy.action(extent, false),
             PaintAction::Compose
         );
+    }
+
+    #[test]
+    fn mixed_layout_draws_distinct_primary_and_selected_tiles_in_both_appearances() {
+        unsafe {
+            let dc = CreateCompatibleDC(null_mut());
+            assert!(!dc.is_null());
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: 440,
+                    biHeight: -260,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits = null_mut();
+            let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            assert!(!bitmap.is_null() && !bits.is_null());
+            let previous = SelectObject(dc, bitmap);
+            assert!(valid_gdi(previous));
+            let _surface = Surface {
+                dc,
+                bitmap,
+                previous,
+            };
+            let a = tile();
+            let b = DisplayTile {
+                device_name: "DISPLAY2".into(),
+                route_key: "portrait route".into(),
+                x: -1080,
+                y: 0,
+                width: 1080,
+                height: 1920,
+                primary: false,
+            };
+            let c = DisplayTile {
+                device_name: "DISPLAY3".into(),
+                route_key: "right route".into(),
+                x: 1920,
+                y: 0,
+                width: 1280,
+                height: 720,
+                primary: false,
+            };
+            let state = State {
+                original: vec![a.clone(), b.clone(), c.clone()],
+                draft: vec![a.clone(), b.clone(), c.clone()],
+                selected: Some(b.device_name.clone()),
+                names: vec![
+                    (a.device_name.clone(), "Main".into()),
+                    (b.device_name.clone(), "Portrait".into()),
+                ],
+                enabled: true,
+                ..Default::default()
+            };
+            let full = RECT {
+                left: 0,
+                top: 0,
+                right: 440,
+                bottom: 260,
+            };
+            let tx = transform_for(&state.draft, full, 96);
+            for p in [
+                Palette::light(),
+                Palette::dark(),
+                Palette::contrast_from_colors(0x00000000, 0x00FFFFFF, 0x0000FFFF, 0x00000000),
+            ] {
+                draw_background(dc, full, full, 96, p);
+                draw_scene(dc, &state, full, 96, false, p);
+                let primary = tx.rect(&a);
+                let portrait = tx.rect(&b);
+                let normal = tx.rect(&c);
+                assert_eq!(
+                    GetPixel(dc, (primary.left + primary.right) / 2, primary.top + 5),
+                    p.map_primary
+                );
+                assert_eq!(
+                    GetPixel(dc, portrait.left + 6, portrait.bottom - 8),
+                    p.map_tile_selected
+                );
+                assert_eq!(GetPixel(dc, normal.left + 7, normal.bottom - 8), p.map_tile);
+                assert_eq!(GetPixel(dc, 0, 0), p.map_bg);
+                assert!(state.note().contains("Portrait"));
+                assert!(state.note().contains("1080 × 1920"));
+            }
+        }
     }
 
     #[test]

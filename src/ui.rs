@@ -13,12 +13,13 @@ use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWin
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::SystemServices::{SS_LEFT, SS_NOPREFIX, SS_RIGHT};
+use windows_sys::Win32::System::SystemServices::{SS_LEFT, SS_NOPREFIX, SS_OWNERDRAW, SS_RIGHT};
 use windows_sys::Win32::UI::Accessibility::NotifyWinEvent;
 use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetCapture, GetFocus, IsWindowEnabled, SetFocus, VK_ESCAPE,
+    EnableWindow, GetCapture, GetFocus, IsWindowEnabled, SetFocus, TME_LEAVE, TRACKMOUSEEVENT,
+    TrackMouseEvent, VK_ESCAPE,
 };
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -27,19 +28,17 @@ use windows_sys::core::{PCWSTR, w};
 use crate::audio::AudioEndpoint;
 use crate::commands::{Command, Event};
 use crate::ddc_controls::{Control as DdcControl, Controls as DdcControls};
-use crate::display_map::{
-    ACCENT, BACKGROUND, BORDER, CARD, DisplayMap, MAP_CHANGED, MUTED, TEXT, fill, rgb, rounded,
-    text,
-};
+use crate::display_map::{DisplayMap, MAP_CHANGED, fill, rounded, text};
 use crate::icon::AppIcon;
 use crate::layout::DisplayModes;
 use crate::model::{DisplayTile, Monitor, Setting};
 use crate::profiles::{HotkeyAction, HotkeyBindings, HotkeyChord, Hotkeys, LayoutProfile};
+use crate::theme::{self, Appearance};
 use crate::worker::Worker;
 
 #[path = "scroll_geometry.rs"]
 mod scroll_geometry;
-use scroll_geometry::{ScrollMetrics, WheelAccumulator, dip_to_px, rescale_offset, scaled_sum};
+use scroll_geometry::{ScrollMetrics, WheelAccumulator, dip_to_px, rescale_offset};
 
 const TITLE: PCWSTR = w!("Kaiju's Dashboard");
 pub const WINDOW_CLASS: PCWSTR = w!("KaijusDashboardWindow");
@@ -172,6 +171,7 @@ struct AdvancedUi {
     profile_save: HWND,
     profile_restore: HWND,
     profile_remove: HWND,
+    profile_note: HWND,
     hotkey_hint: HWND,
     hotkey_action: HWND,
     hotkey_chord: HWND,
@@ -181,6 +181,7 @@ struct AdvancedUi {
     profiles: Vec<LayoutProfile>,
     profiles_ready: bool,
     mode_frame: HWND,
+    shortcut_frame: HWND,
     mode_display: HWND,
     mode_read: HWND,
     mode_pick: HWND,
@@ -191,6 +192,8 @@ struct AdvancedUi {
     modes_loading: bool,
     tiles: Vec<DisplayTile>,
     preset_frame: HWND,
+    linked_frame: HWND,
+    linked_note: HWND,
     preset_name: HWND,
     preset_pick: HWND,
     preset_save: HWND,
@@ -216,6 +219,8 @@ struct AdvancedUi {
     audio_device: HWND,
     audio_read: HWND,
     audio_track: HWND,
+    audio_device_label: HWND,
+    audio_label: HWND,
     audio_value: HWND,
     audio_mute: HWND,
     audio_note: HWND,
@@ -229,21 +234,24 @@ struct AdvancedUi {
 
 impl AdvancedUi {
     fn new(hwnd: HWND, view: HWND) -> Result<Self, String> {
-        let hotkey_note =
-            "Layouts restore only the connected active display set. Loading shortcuts…";
+        let hotkey_note = "Loading keyboard shortcuts…";
         let result = Self {
             page: Page::Displays,
             nav: [
-                button(hwnd, "● Displays", TAB_DISPLAYS),
+                button(hwnd, "Displays", TAB_DISPLAYS),
                 button(hwnd, "Monitors", TAB_MONITORS),
-                button(hwnd, "Windows audio", TAB_AUDIO),
+                button(hwnd, "Audio", TAB_AUDIO),
             ],
-            layout_frame: group(view, "02 / Saved arrangements"),
+            layout_frame: group(view, "Saved arrangements"),
             profile_name: edit(view, PROFILE_NAME),
             profile_choice: combo(view, PROFILE_CHOICE),
             profile_save: button(view, "Save layout", PROFILE_SAVE),
             profile_restore: button(view, "Preview saved", PROFILE_RESTORE),
             profile_remove: button(view, "Remove", PROFILE_REMOVE),
+            profile_note: label(
+                view,
+                "Saved arrangements restore the connected displays. Topology changes use Windows settings.",
+            ),
             hotkey_hint: label(view, hotkey_note),
             hotkey_action: combo(view, HOTKEY_ACTION),
             hotkey_chord: edit(view, HOTKEY_CHORD),
@@ -252,7 +260,8 @@ impl AdvancedUi {
             profiles_busy: false,
             profiles: Vec::new(),
             profiles_ready: false,
-            mode_frame: group(view, "03 / Display mode & primary"),
+            mode_frame: group(view, "Display mode"),
+            shortcut_frame: group(view, "Keyboard shortcuts"),
             mode_display: combo(view, MODE_DISPLAY),
             mode_read: button(view, "Read modes", MODE_READ),
             mode_pick: combo(view, MODE_PICK),
@@ -262,7 +271,12 @@ impl AdvancedUi {
             modes: None,
             modes_loading: false,
             tiles: Vec::new(),
-            preset_frame: group(view, "01 / Linked brightness & monitor presets"),
+            preset_frame: group(view, "Monitor presets"),
+            linked_frame: group(view, "All displays"),
+            linked_note: label(
+                view,
+                "Adjust supported displays together while preserving brightness differences.",
+            ),
             preset_name: edit(view, PRESET_NAME),
             preset_pick: combo(view, PRESET_PICK),
             preset_save: button(view, "Save preset", PRESET_SAVE),
@@ -270,16 +284,16 @@ impl AdvancedUi {
             preset_remove: button(view, "Remove", PRESET_REMOVE),
             preset_note: label(
                 view,
-                "Shared brightness steps preserve differences. Presets save hardware levels.",
+                "Presets save brightness, contrast, and monitor speaker levels.",
             ),
-            dim_all: button(view, "&Dim all by 10", DIM_ALL),
-            brighten_all: button(view, "&Brighten all by 10", BRIGHTEN_ALL),
+            dim_all: button(view, "&Dim all −10", DIM_ALL),
+            brighten_all: button(view, "&Brighten all +10", BRIGHTEN_ALL),
             presets: vec![],
             presets_ready: false,
             preset_busy: false,
-            ddc_frame: group(view, "03 / Monitor input & color"),
+            ddc_frame: group(view, "Input & color"),
             ddc_display: combo(view, DDC_DISPLAY),
-            ddc_read: button(view, "Read controls", DDC_READ),
+            ddc_read: button(view, "Check monitor", DDC_READ),
             ddc_input: combo(view, DDC_INPUT),
             ddc_color: combo(view, DDC_COLOR),
             ddc_input_set: button(view, "Switch input", DDC_INPUT_SET),
@@ -290,15 +304,17 @@ impl AdvancedUi {
             ),
             ddc: None,
             ddc_busy: false,
-            audio_frame: group(view, "01 / Windows playback (not monitor hardware volume)"),
+            audio_frame: group(view, "Windows sound output"),
             audio_device: combo(view, AUDIO_DEVICE),
-            audio_read: button(view, "Read devices", AUDIO_READ),
+            audio_read: button(view, "Refresh outputs", AUDIO_READ),
             audio_track: child(view, TRACKBAR_CLASSW, "", WS_TABSTOP | TBS_NOTICKS, 0, 0),
-            audio_value: label(view, "—"),
+            audio_device_label: label(view, "Output device"),
+            audio_label: label(view, "Volume"),
+            audio_value: child(view, w!("STATIC"), "—", SS_RIGHT, 0, 0),
             audio_mute: button(view, "Mute", AUDIO_MUTE),
             audio_note: label(
                 view,
-                "Windows playback volume and mute work independently of DDC/CI.",
+                "Select an output to adjust. Windows default is unchanged; monitor speaker levels are separate.",
             ),
             endpoints: Vec::new(),
             audio_loading: false,
@@ -335,8 +351,10 @@ impl AdvancedUi {
         }
         for handle in [
             result.layout_frame,
+            result.shortcut_frame,
             result.mode_frame,
             result.preset_frame,
+            result.linked_frame,
             result.ddc_frame,
             result.audio_frame,
         ] {
@@ -357,11 +375,13 @@ impl AdvancedUi {
     fn displays(&self) -> Vec<HWND> {
         vec![
             self.layout_frame,
+            self.shortcut_frame,
             self.profile_name,
             self.profile_choice,
             self.profile_save,
             self.profile_restore,
             self.profile_remove,
+            self.profile_note,
             self.hotkey_hint,
             self.hotkey_action,
             self.hotkey_chord,
@@ -378,6 +398,8 @@ impl AdvancedUi {
     fn monitors(&self) -> Vec<HWND> {
         vec![
             self.preset_frame,
+            self.linked_frame,
+            self.linked_note,
             self.preset_name,
             self.preset_pick,
             self.preset_save,
@@ -400,6 +422,8 @@ impl AdvancedUi {
         vec![
             self.audio_frame,
             self.audio_device,
+            self.audio_device_label,
+            self.audio_label,
             self.audio_read,
             self.audio_track,
             self.audio_value,
@@ -434,6 +458,7 @@ struct Dashboard {
     preview: HWND,
     reset_map: HWND,
     map_hint_text: String,
+    map_accessibility: String,
     map_fresh: bool,
     map_error: Option<String>,
     preview_started: Option<Instant>,
@@ -455,6 +480,12 @@ struct Dashboard {
     last_thumb: Option<i32>,
     font: HFONT,
     heading_font: HFONT,
+    section_font: HFONT,
+    meta_font: HFONT,
+    value_font: HFONT,
+    chrome_font: HFONT,
+    chrome_meta_font: HFONT,
+    text_scale: u32,
     status_visible: bool,
     status_message: String,
     refreshing: bool,
@@ -486,6 +517,7 @@ pub fn run() -> Result<(), String> {
             return Err("Could not initialize Windows controls.".into());
         }
 
+        theme::refresh_from_system();
         let instance = GetModuleHandleW(null());
         // Give Windows a stable taskbar identity even for a portable executable.
         let _ = SetCurrentProcessExplicitAppUserModelID(w!("KaijuCake.KaijusDashboard"));
@@ -504,11 +536,7 @@ pub fn run() -> Result<(), String> {
                 hInstance: instance,
                 hIcon: large_icon.handle(),
                 hCursor: LoadCursorW(null_mut(), IDC_ARROW),
-                hbrBackground: CreateSolidBrush(if name == WINDOW_CLASS {
-                    BACKGROUND
-                } else {
-                    CARD
-                }),
+                hbrBackground: (COLOR_WINDOW as usize + 1) as HBRUSH,
                 lpszClassName: name,
                 ..Default::default()
             };
@@ -546,7 +574,7 @@ pub fn run() -> Result<(), String> {
             ICON_SMALL as usize,
             small_icon.handle() as isize,
         );
-        let dark = 1i32;
+        let dark = i32::from(theme::current().appearance == Appearance::Dark);
         // Optional on early Windows 10 releases; the native frame remains functional.
         let _ = DwmSetWindowAttribute(
             hwnd,
@@ -612,10 +640,10 @@ impl Dashboard {
         accessible: Option<IAccPropServices>,
         worker: Worker,
     ) -> Result<Self, String> {
-        let title = label(hwnd, "KAIJU  /  DASHBOARD");
+        let title = label(hwnd, "Kaiju’s Dashboard");
         let subtitle = label(
             hwnd,
-            concat!("YOUR DISPLAY CONTROL DECK  ·  v", env!("CARGO_PKG_VERSION")),
+            concat!("Finding displays  ·  v", env!("CARGO_PKG_VERSION")),
         );
         let refresh = button(hwnd, "&Refresh", REFRESH);
         let status = label(hwnd, "Ready");
@@ -640,18 +668,18 @@ impl Dashboard {
         if view.is_null() || content.is_null() {
             return Err(last_error("Could not create scrolling viewport"));
         }
-        let arrangement = group(content, "01  /  Display map");
+        let arrangement = group(content, "Display arrangement");
         let map = DisplayMap::create(content);
         let map_hint = label(content, "");
-        let preview = button(content, "&Preview layout", PREVIEW);
+        let preview = button(content, "&Preview", PREVIEW);
         let reset_map = button(content, "Rese&t", RESET_MAP);
         let first = combo(content, FIRST);
         let second = combo(content, SECOND);
         let swap = button(content, "&Swap", SWAP);
-        let settings = button(content, "Display sett&ings", SETTINGS);
-        let keep = button(content, "&Keep", KEEP);
+        let settings = button(content, "Windows sett&ings", SETTINGS);
+        let keep = button(content, "&Keep changes", KEEP);
         let revert = button(content, "Re&vert", REVERT);
-        let section = label(content, "02  /  Monitor controls");
+        let section = label(content, "Monitor settings");
         let empty = label(content, "");
         if [
             view,
@@ -708,6 +736,7 @@ impl Dashboard {
             preview,
             reset_map,
             map_hint_text: String::new(),
+            map_accessibility: String::new(),
             map_fresh: false,
             map_error: None,
             preview_started: None,
@@ -729,6 +758,12 @@ impl Dashboard {
             last_thumb: None,
             font: null_mut(),
             heading_font: null_mut(),
+            section_font: null_mut(),
+            meta_font: null_mut(),
+            value_font: null_mut(),
+            chrome_font: null_mut(),
+            chrome_meta_font: null_mut(),
+            text_scale: 100,
             status_visible: false,
             status_message: String::new(),
             refreshing: false,
@@ -773,7 +808,28 @@ impl Dashboard {
             dashboard.advanced.hotkey_chord,
             "Keyboard shortcut, or blank to disable",
         );
+        for h in [
+            dashboard.subtitle,
+            dashboard.status,
+            dashboard.section,
+            dashboard.empty,
+        ] {
+            mark_label(h, true, h != dashboard.section);
+        }
+        for h in [
+            dashboard.map_hint,
+            dashboard.advanced.mode_note,
+            dashboard.advanced.profile_note,
+            dashboard.advanced.hotkey_hint,
+            dashboard.advanced.linked_note,
+            dashboard.advanced.preset_note,
+            dashboard.advanced.ddc_note,
+            dashboard.advanced.audio_note,
+        ] {
+            mark_label(h, false, true);
+        }
         dashboard.update_fonts();
+        dashboard.update_navigation();
         dashboard.order_tab_controls();
         dashboard.switch_page(Page::Displays);
         dashboard.update_arrangement();
@@ -828,13 +884,67 @@ impl Dashboard {
             {
                 return;
             }
-            let font = CreateFontIndirectW(&metrics.lfMessageFont);
-            metrics.lfMessageFont.lfHeight = metrics.lfMessageFont.lfHeight * 4 / 3;
-            metrics.lfMessageFont.lfWeight = FW_SEMIBOLD as i32;
-            let heading_font = CreateFontIndirectW(&metrics.lfMessageFont);
+            let mut base = metrics.lfMessageFont;
+            // Retain the Windows message typeface and larger OS font sizes;
+            // upgrade the tiny 9-pt default of the original beta.
+            let native = base.lfHeight.abs();
+            let min_body = self.px(16).max(1);
+            let pref = theme::text_scale_percent().clamp(100, 225);
+            let body_h = native.max((min_body as i64 * i64::from(pref) / 100) as i32);
+            self.text_scale = ((body_h as i64 * 100 / min_body as i64).clamp(100, 225)) as u32;
+            base.lfHeight = -body_h;
+            base.lfWeight = base.lfWeight.max(FW_NORMAL as i32);
+            let font = CreateFontIndirectW(&base);
+            let mut section = base;
+            section.lfHeight = -self.v(18).max(body_h);
+            section.lfWeight = FW_SEMIBOLD as i32;
+            let section_font = CreateFontIndirectW(&section);
+            let mut title = section;
+            title.lfHeight = -self.chrome_px(23).max(1);
+            let heading_font = CreateFontIndirectW(&title);
+            let mut meta = base;
+            meta.lfHeight = -self.v(14).max(1);
+            let meta_font = CreateFontIndirectW(&meta);
+            let mut value = base;
+            value.lfWeight = FW_SEMIBOLD as i32;
+            let value_font = CreateFontIndirectW(&value);
+            // Fixed window chrome remains compact at extreme accessibility
+            // scale; scrollable fields, controls, and the preview warning scale fully.
+            let mut chrome = base;
+            chrome.lfHeight = -self.chrome_px(16).max(1);
+            let chrome_font = CreateFontIndirectW(&chrome);
+            chrome.lfHeight = -self.chrome_px(14).max(1);
+            let chrome_meta_font = CreateFontIndirectW(&chrome);
+            if [
+                font,
+                section_font,
+                heading_font,
+                meta_font,
+                value_font,
+                chrome_font,
+                chrome_meta_font,
+            ]
+            .iter()
+            .any(|h| h.is_null())
+            {
+                for h in [
+                    font,
+                    section_font,
+                    heading_font,
+                    meta_font,
+                    value_font,
+                    chrome_font,
+                    chrome_meta_font,
+                ] {
+                    if !h.is_null() {
+                        DeleteObject(h);
+                    }
+                }
+                return;
+            }
             SendMessageW(self.title, WM_SETFONT, heading_font as usize, 1);
-            self.map.set_font(font);
-            for handle in [
+            self.map.set_fonts(font, heading_font);
+            for h in [
                 self.subtitle,
                 self.section,
                 self.map_hint,
@@ -850,27 +960,121 @@ impl Dashboard {
                 self.settings,
                 self.keep,
                 self.revert,
+            ]
+            .into_iter()
+            .chain(self.advanced.handles())
+            {
+                SendMessageW(h, WM_SETFONT, font as usize, 1);
+                if is_combo(h) {
+                    let height = self.v(30).max(20);
+                    SendMessageW(
+                        h,
+                        CB_SETITEMHEIGHT,
+                        usize::MAX,
+                        (height - self.px(5)).max(16) as isize,
+                    );
+                    SendMessageW(h, CB_SETITEMHEIGHT, 0, height as isize);
+                    RemovePropW(h, w!("KaijuComboHeight"));
+                }
+            }
+            for h in [
+                self.section,
+                self.arrangement,
+                self.advanced.layout_frame,
+                self.advanced.shortcut_frame,
+                self.advanced.mode_frame,
+                self.advanced.linked_frame,
+                self.advanced.preset_frame,
+                self.advanced.ddc_frame,
+                self.advanced.audio_frame,
             ] {
-                SendMessageW(handle, WM_SETFONT, font as usize, 1);
+                SendMessageW(h, WM_SETFONT, section_font as usize, 1);
             }
-            for handle in self.advanced.handles() {
-                SendMessageW(handle, WM_SETFONT, font as usize, 1);
+            for h in [
+                self.subtitle,
+                self.status,
+                self.map_hint,
+                self.advanced.mode_note,
+                self.advanced.profile_note,
+                self.advanced.hotkey_hint,
+                self.advanced.linked_note,
+                self.advanced.preset_note,
+                self.advanced.ddc_note,
+                self.advanced.audio_note,
+            ] {
+                SendMessageW(h, WM_SETFONT, meta_font as usize, 1);
             }
+            for h in self.advanced.nav.into_iter().chain([self.refresh]) {
+                SendMessageW(h, WM_SETFONT, chrome_font as usize, 1);
+            }
+            for h in [self.subtitle, self.status] {
+                SendMessageW(h, WM_SETFONT, chrome_meta_font as usize, 1);
+            }
+            SendMessageW(
+                self.advanced.audio_value,
+                WM_SETFONT,
+                value_font as usize,
+                1,
+            );
             for card in &self.cards {
-                SendMessageW(card.frame, WM_SETFONT, font as usize, 1);
-                if let Some(details) = card.details {
-                    SendMessageW(details, WM_SETFONT, font as usize, 1);
+                SendMessageW(card.frame, WM_SETFONT, section_font as usize, 1);
+                if let Some(h) = card.details {
+                    SendMessageW(h, WM_SETFONT, meta_font as usize, 1);
                 }
                 for slider in &card.sliders {
                     SendMessageW(slider.label, WM_SETFONT, font as usize, 1);
-                    SendMessageW(slider.value, WM_SETFONT, font as usize, 1);
+                    SendMessageW(slider.value, WM_SETFONT, value_font as usize, 1);
                 }
             }
-            DeleteObject(self.font);
-            DeleteObject(self.heading_font);
+            for h in [
+                self.font,
+                self.heading_font,
+                self.section_font,
+                self.meta_font,
+                self.value_font,
+                self.chrome_font,
+                self.chrome_meta_font,
+            ] {
+                if !h.is_null() {
+                    DeleteObject(h);
+                }
+            }
             self.font = font;
             self.heading_font = heading_font;
+            self.section_font = section_font;
+            self.meta_font = meta_font;
+            self.value_font = value_font;
+            self.chrome_font = chrome_font;
+            self.chrome_meta_font = chrome_meta_font;
         }
+    }
+    fn chrome_px(&self, dip: i32) -> i32 {
+        (i64::from(self.px(dip)) * i64::from(self.text_scale.min(150)) / 100) as i32
+    }
+    fn v(&self, dip: i32) -> i32 {
+        let px = i64::from(self.px(dip));
+        ((px * i64::from(self.text_scale) + 50) / 100)
+            .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+    }
+
+    fn repaint_theme(&self) {
+        let p = theme::current();
+        let dark = i32::from(p.appearance == Appearance::Dark);
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                self.hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+                (&dark as *const i32).cast(),
+                size_of::<i32>() as u32,
+            );
+            RedrawWindow(
+                self.hwnd,
+                null(),
+                null_mut(),
+                RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN,
+            );
+        }
+        self.map.theme_changed();
     }
 
     fn tray_data(&self) -> NOTIFYICONDATAW {
@@ -1012,7 +1216,7 @@ impl Dashboard {
         set_text(
             self.subtitle,
             &format!(
-                "{} CONNECTED  ·  v{}",
+                "{} connected displays  ·  v{}",
                 monitors.len(),
                 env!("CARGO_PKG_VERSION")
             ),
@@ -1149,10 +1353,11 @@ impl Dashboard {
                 (!descriptions.is_empty()).then(|| label(self.content, &descriptions.join(" · ")));
             unsafe {
                 // A decorative frame is behind controls, not part of tab order.
-                SendMessageW(frame, WM_SETFONT, self.font as usize, 1);
+                SendMessageW(frame, WM_SETFONT, self.section_font as usize, 1);
                 // Rebuilt monitor controls follow the permanent display map in tab order.
                 if let Some(handle) = details {
-                    SendMessageW(handle, WM_SETFONT, self.font as usize, 1);
+                    mark_label(handle, false, true);
+                    SendMessageW(handle, WM_SETFONT, self.meta_font as usize, 1);
                     SetWindowPos(
                         handle,
                         after,
@@ -1171,7 +1376,7 @@ impl Dashboard {
                 let label = label(
                     self.content,
                     if setting == Setting::Volume {
-                        "Monitor gain"
+                        "Speaker level"
                     } else if setting == Setting::Brightness {
                         "Brightness"
                     } else {
@@ -1197,7 +1402,7 @@ impl Dashboard {
                 };
                 unsafe {
                     SendMessageW(label, WM_SETFONT, self.font as usize, 1);
-                    SendMessageW(value, WM_SETFONT, self.font as usize, 1);
+                    SendMessageW(value, WM_SETFONT, self.value_font as usize, 1);
                     SendMessageW(track, TBM_SETRANGEMAX, 0, 100);
                     SendMessageW(track, TBM_SETPAGESIZE, 0, 10);
                     SendMessageW(track, TBM_SETPOS, 1, percent as isize);
@@ -1214,7 +1419,17 @@ impl Dashboard {
                         after = handle;
                     }
                 }
-                self.annotate(track, &format!("{setting}, {name}"));
+                self.annotate(
+                    track,
+                    &format!(
+                        "{}, {name}",
+                        if setting == Setting::Volume {
+                            "Monitor speaker level".to_owned()
+                        } else {
+                            setting.to_string()
+                        }
+                    ),
+                );
                 if focused_slider
                     .as_ref()
                     .is_some_and(|(id, remembered)| id == &monitor.id && *remembered == setting)
@@ -1405,7 +1620,31 @@ impl Dashboard {
                 );
             }
         }
-        let note = self.map.note();
+        let base = self.map.note();
+        let description = self.map.accessibility_description();
+        if self.map_accessibility != description {
+            self.map_accessibility = description;
+            self.annotate(self.map.hwnd, &self.map_accessibility);
+            unsafe {
+                NotifyWinEvent(
+                    EVENT_OBJECT_NAMECHANGE,
+                    self.map.hwnd,
+                    OBJID_CLIENT,
+                    CHILDID_SELF as i32,
+                );
+            }
+        }
+
+        let note = if let Some(deadline) = self
+            .preview_started
+            .filter(|_| self.layout_state == LayoutState::Previewing)
+        {
+            let d = deadline.saturating_duration_since(Instant::now());
+            let remaining = d.as_secs() + u64::from(d.subsec_nanos() > 0);
+            format!("Preview — reverts in {remaining}s. {base}")
+        } else {
+            base
+        };
         if self.map_hint_text != note {
             self.map_hint_text = note;
             set_text(self.map_hint, &self.map_hint_text);
@@ -1756,31 +1995,19 @@ impl Dashboard {
                     ));
                 }
             }
+            self.update_map_controls();
         }
-    }
-
-    fn arrangement_height(&self) -> i32 {
-        if self.cards.len() >= 2 { 358 } else { 318 }
     }
 
     fn view_height(&self) -> i32 {
-        match self.advanced.page {
-            Page::Displays => {
-                scaled_sum([8, self.arrangement_height() + 12, 262, 178 + 12], self.dpi)
-            }
-            Page::Monitors => scaled_sum(
-                [8, 202, 26]
-                    .into_iter()
-                    .chain(if self.cards.is_empty() {
-                        vec![44]
-                    } else {
-                        self.cards.iter().map(|c| c.height() + 12).collect()
-                    })
-                    .chain([186 + 12]),
-                self.dpi,
-            ),
-            Page::Audio => scaled_sum([8, 170 + 12], self.dpi),
+        // The exact same content-plan geometry is used to size the canvas
+        // and place controls, avoiding DPI/compact-width scroll drift.
+        let mut r = RECT::default();
+        unsafe {
+            GetClientRect(self.view, &mut r);
         }
+        let width = if r.right > 0 { r.right } else { self.px(680) };
+        self.content_plan(width, r.bottom, true).1
     }
 
     fn resize_initial(&mut self, first: bool) {
@@ -1797,7 +2024,7 @@ impl Dashboard {
             let area = info.rcWork;
             let mut desired = RECT {
                 right: self.px(700),
-                bottom: (self.px(120) + self.view_height()).clamp(self.px(420), self.px(800)),
+                bottom: (self.v(150) + self.view_height()).clamp(self.px(440), self.px(850)),
                 ..Default::default()
             };
             AdjustWindowRectExForDpi(&mut desired, WINDOW_STYLE, 0, WINDOW_EX_STYLE, self.dpi);
@@ -1829,76 +2056,92 @@ impl Dashboard {
     }
 
     fn reflow(&mut self) {
-        let mut window = RECT::default();
-        unsafe { GetClientRect(self.hwnd, &mut window) };
-        let padding = self.px(16);
-        let header = self.px(116);
-        // Keep a slim status area permanently reserved: feedback must not
-        // resize the viewport or clamp the user back up from the bottom.
-        let footer = self.px(48);
+        let mut r = RECT::default();
+        unsafe {
+            GetClientRect(self.hwnd, &mut r);
+        }
+        let padding = self.px(18);
+        let top = self.chrome_px(8);
+        let title_h = self.chrome_px(40);
+        let meta_h = self.chrome_px(22);
+        let tabs_y = top + title_h + meta_h + self.chrome_px(6);
+        let tab_h = self.chrome_px(36);
+        let header = tabs_y + tab_h + self.chrome_px(8);
+        let footer = self.chrome_px(44);
         let mut layout = PositionBatch::new(self.hwnd);
+        let refresh_w = self.chrome_px(106).min((r.right - 2 * padding).max(0) / 3);
+        set_text(
+            self.title,
+            if r.right < self.chrome_px(400) {
+                "Dashboard"
+            } else {
+                "Kaiju’s Dashboard"
+            },
+        );
         layout.place(
             self.title,
             padding,
-            self.px(13),
-            window.right - self.px(150),
-            self.px(30),
+            top,
+            (r.right - 2 * padding - refresh_w - self.px(10)).max(0),
+            title_h,
         );
         layout.place(
             self.subtitle,
             padding,
-            self.px(45),
-            window.right - self.px(130),
-            self.px(22),
+            top + title_h,
+            r.right - 2 * padding,
+            meta_h,
         );
         layout.place(
             self.refresh,
-            window.right - padding - self.px(102),
-            self.px(19),
-            self.px(102),
-            self.px(34),
+            r.right - padding - refresh_w,
+            top + self.chrome_px(2),
+            refresh_w,
+            self.chrome_px(36),
         );
-        let gap = self.px(6);
-        let tab_width = (window.right - 2 * padding - 2 * gap) / 3;
-        for (i, handle) in self.advanced.nav.into_iter().enumerate() {
+        let gap = self.px(4);
+        let tabs_w = (r.right - 2 * padding - 2 * gap).max(0);
+        for (i, h) in self.advanced.nav.into_iter().enumerate() {
+            let left = tabs_w * i as i32 / 3;
+            let right = tabs_w * (i as i32 + 1) / 3;
             layout.place(
-                handle,
-                padding + i as i32 * (tab_width + gap),
-                self.px(77),
-                tab_width,
-                self.px(30),
+                h,
+                padding + left + gap * i as i32,
+                tabs_y,
+                right - left,
+                tab_h,
             );
         }
         layout.place(
             self.view,
             0,
             header,
-            window.right,
-            window.bottom - header - footer,
+            r.right,
+            (r.bottom - header - footer).max(0),
         );
         layout.place(
             self.status,
             padding,
-            window.bottom - footer + self.px(8),
-            window.right - padding * 2,
-            footer.saturating_sub(self.px(10)),
+            r.bottom - footer + self.chrome_px(6),
+            r.right - 2 * padding,
+            footer - self.chrome_px(10),
         );
         layout.apply();
         self.layout_view();
     }
 
     fn layout_view(&mut self) {
-        // The scrollbar changes the viewport's client width. Apply the range
-        // before calculating child geometry so its right edge is exact.
         let mut viewport = RECT::default();
         unsafe {
             GetClientRect(self.view, &mut viewport);
         }
-        let full_height = self.view_height();
+        // The scrollbar changes client width. Compute height, set range,
+        // then measure the final viewport once more.
+        let full_height = self.content_plan(viewport.right, viewport.bottom, true).1;
         self.last_thumb = None;
         self.scroll_metrics = ScrollMetrics::new(full_height, viewport.bottom);
         self.scroll = self.scroll_metrics.clamp(self.scroll);
-        let info = SCROLLINFO {
+        let mut info = SCROLLINFO {
             cbSize: size_of::<SCROLLINFO>() as u32,
             fMask: SIF_RANGE | SIF_PAGE | SIF_POS,
             nMin: 0,
@@ -1911,8 +2154,15 @@ impl Dashboard {
             SetScrollInfo(self.view, SB_VERT, &info, 1);
             GetClientRect(self.view, &mut viewport);
         }
+        let (layout, full_height) = self.content_plan(viewport.right, viewport.bottom, false);
         self.scroll_metrics = ScrollMetrics::new(full_height, viewport.bottom);
         self.scroll = self.scroll_metrics.clamp(self.scroll);
+        info.nMax = self.scroll_metrics.range_max;
+        info.nPage = self.scroll_metrics.page;
+        info.nPos = self.scroll;
+        unsafe {
+            SetScrollInfo(self.view, SB_VERT, &info, 1);
+        }
         self.close_dropdowns();
         let mut canvas = PositionBatch::new(self.view);
         canvas.place(
@@ -1923,138 +2173,240 @@ impl Dashboard {
             full_height.max(viewport.bottom),
         );
         canvas.apply();
-        let mut layout = PositionBatch::new(self.content);
-        let x = self.px(16);
-        let width = (viewport.right - 2 * x).max(0);
-        let inside = x + self.px(16);
-        let inner_width = (width - self.px(32)).max(0);
-        let mut y = self.px(8);
-        if self.advanced.page == Page::Audio {
-            self.layout_audio(&mut layout, x, y, width, inside, inner_width);
-            layout.apply();
-            self.page_visibility();
-            return;
-        }
-        if self.advanced.page == Page::Displays {
-            layout.place(
-                self.arrangement,
-                x,
-                y,
-                width,
-                self.px(self.arrangement_height()),
-            );
-            layout.place(
-                self.map.hwnd,
-                inside,
-                y + self.px(32),
-                inner_width,
-                self.px(200),
-            );
-            layout.place(
-                self.map_hint,
-                inside,
-                y + self.px(238),
-                inner_width,
-                self.px(36),
-            );
-            let actions = y + self.px(278);
-            let gap = self.px(8);
-            let w = inner_width.max(0);
-            let settings_w = self.px(136).min((w - 2 * gap).max(0) / 3);
-            let left_space = (w - settings_w - 2 * gap).max(0);
-            let primary_w = self.px(122).min(left_space / 2);
-            let secondary_w = self.px(88).min((left_space - primary_w).max(0));
-            layout.place(self.preview, inside, actions, primary_w, self.px(30));
-            layout.place(
-                self.reset_map,
-                inside + primary_w + gap,
-                actions,
-                secondary_w,
-                self.px(30),
-            );
-            layout.place(self.keep, inside, actions, primary_w, self.px(30));
-            layout.place(
-                self.revert,
-                inside + primary_w + gap,
-                actions,
-                secondary_w,
-                self.px(30),
-            );
-            layout.place(
-                self.settings,
-                inside + w - settings_w,
-                actions,
-                settings_w,
-                self.px(30),
-            );
-            if self.cards.len() >= 2 {
-                let gap = self.px(8);
-                let swap_width = self.px(74).min(inner_width / 3);
-                let choice_width = (inner_width - swap_width - 2 * gap).max(0) / 2;
-                let row = y + self.px(318);
-                layout.place(self.first, inside, row, choice_width, self.px(188));
-                layout.place(
-                    self.second,
-                    inside + choice_width + gap,
-                    row,
-                    choice_width,
-                    self.px(188),
-                );
-                layout.place(
-                    self.swap,
-                    inside + inner_width - swap_width,
-                    row,
-                    swap_width,
-                    self.px(28),
-                );
-            }
-            y += self.px(self.arrangement_height() + 12);
-            self.layout_display_extras(&mut layout, x, y, width, inside, inner_width);
-            layout.apply();
-            self.page_visibility();
-            return;
-        }
-        self.layout_presets(&mut layout, x, y, width, inside, inner_width);
-        y += self.px(202);
-        layout.place(self.section, x, y, width, self.px(24));
-        y += self.px(26);
-        if self.cards.is_empty() {
-            layout.place(self.empty, x, y + self.px(8), width, self.px(28));
-            y += self.px(44);
-        } else {
-            for card in &self.cards {
-                layout.place(card.frame, x, y, width, self.px(card.height()));
-                if let Some(details) = card.details {
-                    layout.place(details, inside, y + self.px(24), inner_width, self.px(20));
-                }
-                for (index, slider) in card.sliders.iter().enumerate() {
-                    let row = y + self.px(card.settings_top() + index as i32 * 32);
-                    let label_w = self.px(90).min(inner_width / 3);
-                    let value_w = self.px(42).min(inner_width / 4);
-                    let track_start = inside + label_w + self.px(2);
-                    let value_x = inside + inner_width - value_w;
-                    layout.place(slider.label, inside, row + self.px(5), label_w, self.px(22));
-                    layout.place(
-                        slider.track,
-                        track_start,
-                        row,
-                        value_x - track_start - self.px(6),
-                        self.px(28),
-                    );
-                    layout.place(
-                        slider.value,
-                        value_x,
-                        row + self.px(5),
-                        value_w,
-                        self.px(22),
-                    );
-                }
-                y += self.px(card.height() + 12);
-            }
-        }
-        self.layout_ddc(&mut layout, x, y, width, inside, inner_width);
         layout.apply();
         self.page_visibility();
+    }
+
+    fn content_plan(
+        &self,
+        viewport_width: i32,
+        viewport_height: i32,
+        measure: bool,
+    ) -> (PositionBatch, i32) {
+        // Width is bounded so monitor sliders don't become comically long
+        // on a large desktop; at compact widths everything remains reachable.
+        let margin = self.px(14);
+        let width = (viewport_width - 2 * margin).max(0).min(self.px(860));
+        let x = (viewport_width - width).max(0) / 2;
+        let pad = self.px(16).min(width / 5);
+        let inside = x + pad;
+        let w = (width - 2 * pad).max(0);
+        let mut y = self.v(12);
+        let mut layout = PositionBatch::new(self.content);
+        layout.measure_only = measure;
+        match self.advanced.page {
+            Page::Displays => {
+                y = self.layout_map(&mut layout, x, y, width, inside, w, viewport_height);
+                y = self.layout_display_extras(&mut layout, x, y, width, inside, w);
+            }
+            Page::Monitors => {
+                y = self.layout_linked(&mut layout, x, y, width, inside, w);
+                layout.place(
+                    self.section,
+                    x + self.px(2),
+                    y,
+                    width - self.px(4),
+                    self.v(28),
+                );
+                y += self.v(34);
+                if self.cards.is_empty() {
+                    layout.place(
+                        self.empty,
+                        x + self.px(2),
+                        y,
+                        width - self.px(4),
+                        self.v(44),
+                    );
+                    y += self.v(52);
+                } else {
+                    for card in &self.cards {
+                        y = self.layout_monitor_card(&mut layout, card, x, y, width, inside, w);
+                    }
+                }
+                y = self.layout_presets(&mut layout, x, y, width, inside, w);
+                y = self.layout_ddc(&mut layout, x, y, width, inside, w);
+            }
+            Page::Audio => {
+                y = self.layout_audio(&mut layout, x, y, width, inside, w);
+            }
+        }
+        (layout, y)
+    }
+
+    // A common native field/action row; at large accessibility text sizes or
+    // constrained widths, stack instead of clipping the action.
+    fn field_row(
+        &self,
+        layout: &mut PositionBatch,
+        field: HWND,
+        action: HWND,
+        x: i32,
+        y: i32,
+        w: i32,
+        dropdown: bool,
+    ) -> i32 {
+        let row = self.v(36);
+        let gap = self.px(10);
+        let button_w = self.v(144);
+        let field_h = if dropdown { self.v(230) } else { self.v(32) };
+        let collapsed_offset = self.v(2);
+        if w >= button_w + self.v(168) + gap {
+            let fw = w - button_w - gap;
+            layout.place(field, x, y + collapsed_offset, fw, field_h);
+            layout.place(action, x + fw + gap, y, button_w, row);
+            y + row + self.v(10)
+        } else {
+            layout.place(field, x, y + collapsed_offset, w, field_h);
+            layout.place(action, x, y + row + self.v(4), w, row);
+            y + row * 2 + self.v(14)
+        }
+    }
+
+    // Keep feedback slots stable while reserving room for text that wraps
+    // more often with narrow windows or larger accessibility fonts.
+    fn note_height(&self, base: i32, width: i32) -> i32 {
+        let normal = i64::from(self.v(base));
+        let available = i64::from(width.max(self.px(1)));
+        let reference = i64::from(self.v(400));
+        let wrap_factor = reference.max(available);
+        ((normal * wrap_factor + available - 1) / available).min(i64::from(self.v(base * 3))) as i32
+    }
+
+    fn layout_map(
+        &self,
+        l: &mut PositionBatch,
+        x: i32,
+        top: i32,
+        width: i32,
+        inside: i32,
+        w: i32,
+        viewport_height: i32,
+    ) -> i32 {
+        let mut y = top + self.v(44);
+        // Keep the complete draggable diagram visible at once even when
+        // large text makes the viewport short. Labels use the scaled font.
+        let preferred = self.px(if width >= self.px(620) { 260 } else { 220 });
+        let map_h = if viewport_height > 0 {
+            let available = (viewport_height - self.px(16)).max(viewport_height.min(self.px(80)));
+            preferred.min(available)
+        } else {
+            preferred
+        };
+        l.place(self.map.hwnd, inside, y, w, map_h);
+        y += map_h + self.v(10);
+        let note_h = self.note_height(if width >= self.px(620) { 54 } else { 68 }, w);
+        l.place(self.map_hint, inside, y, w, note_h);
+        y += note_h + self.v(8);
+        let row = self.v(36);
+        let gap = self.px(8);
+        if w >= self.v(360) {
+            let first = (w - 2 * gap).max(0) / 3;
+            let second = first;
+            let third = w - first - second - 2 * gap;
+            for h in [self.preview, self.keep] {
+                l.place(h, inside, y, first, row);
+            }
+            for h in [self.reset_map, self.revert] {
+                l.place(h, inside + first + gap, y, second, row);
+            }
+            l.place(
+                self.settings,
+                inside + first + second + 2 * gap,
+                y,
+                third,
+                row,
+            );
+            y += row + self.v(10);
+        } else {
+            for h in [self.preview, self.keep] {
+                l.place(h, inside, y, w, row);
+            }
+            y += row + self.v(8);
+            let half = (w - gap).max(0) / 2;
+            for h in [self.reset_map, self.revert] {
+                l.place(h, inside, y, half, row);
+            }
+            y += row + self.v(8);
+            l.place(self.settings, inside, y, w, row);
+            y += row + self.v(10);
+        }
+        if self.cards.len() >= 2 {
+            let bw = self.v(88);
+            if w >= 2 * self.v(124) + bw + 2 * gap {
+                let fw = (w - bw - 2 * gap) / 2;
+                l.place(self.first, inside, y + self.v(2), fw, self.v(230));
+                l.place(
+                    self.second,
+                    inside + fw + gap,
+                    y + self.v(2),
+                    fw,
+                    self.v(230),
+                );
+                l.place(self.swap, inside + w - bw, y, bw, row);
+                y += row + self.v(10);
+            } else {
+                l.place(self.first, inside, y + self.v(2), w, self.v(230));
+                y += row + self.v(8);
+                y = self.field_row(l, self.second, self.swap, inside, y, w, true);
+            }
+        }
+        let bottom = y + self.v(6);
+        l.place(self.arrangement, x, top, width, bottom - top);
+        bottom + self.v(16)
+    }
+
+    fn layout_monitor_card(
+        &self,
+        l: &mut PositionBatch,
+        card: &MonitorCard,
+        x: i32,
+        top: i32,
+        width: i32,
+        inside: i32,
+        w: i32,
+    ) -> i32 {
+        let mut y = top + self.v(44);
+        if let Some(details) = card.details {
+            l.place(details, inside, y, w, self.v(24));
+            y += self.v(28);
+        }
+        let row = self.v(36);
+        let value_w = self.v(56).min(w / 4);
+        for slider in &card.sliders {
+            if w >= self.v(294) {
+                let label_w = self.v(112).min(w / 3);
+                let track_x = inside + label_w + self.px(8);
+                let value_x = inside + w - value_w;
+                l.place(slider.label, inside, y + self.v(7), label_w, self.v(26));
+                l.place(
+                    slider.track,
+                    track_x,
+                    y,
+                    (value_x - track_x - self.px(8)).max(0),
+                    row,
+                );
+                l.place(slider.value, value_x, y + self.v(7), value_w, self.v(26));
+                y += row + self.v(6);
+            } else {
+                l.place(
+                    slider.label,
+                    inside,
+                    y,
+                    w - value_w - self.px(8),
+                    self.v(28),
+                );
+                l.place(slider.value, inside + w - value_w, y, value_w, self.v(28));
+                y += self.v(28);
+                l.place(slider.track, inside, y, w, row);
+                y += row + self.v(8);
+            }
+        }
+        if card.sliders.is_empty() && card.details.is_none() {
+            y += self.v(24);
+        }
+        let bottom = y + self.v(10);
+        l.place(card.frame, x, top, width, bottom - top);
+        bottom + self.v(12)
     }
 
     fn page_visibility(&self) {
@@ -2106,6 +2458,38 @@ impl Dashboard {
         }
     }
 
+    fn update_navigation(&self) {
+        for (i, title) in ["Displays", "Monitors", "Audio"].into_iter().enumerate() {
+            let h = self.advanced.nav[i];
+            let selected = [Page::Displays, Page::Monitors, Page::Audio][i] == self.advanced.page;
+            unsafe {
+                let prior = !GetPropW(h, w!("KaijuCurrentTab")).is_null();
+                if selected {
+                    SetPropW(h, w!("KaijuCurrentTab"), 1usize as _);
+                } else {
+                    RemovePropW(h, w!("KaijuCurrentTab"));
+                }
+                self.annotate(
+                    h,
+                    &if selected {
+                        format!("{title}, current page")
+                    } else {
+                        title.to_owned()
+                    },
+                );
+                if selected != prior {
+                    InvalidateRect(h, null(), 0);
+                    NotifyWinEvent(
+                        EVENT_OBJECT_NAMECHANGE,
+                        h,
+                        OBJID_CLIENT,
+                        CHILDID_SELF as i32,
+                    );
+                }
+            }
+        }
+    }
+
     fn switch_page(&mut self, page: Page) {
         if self.advanced.page != page {
             let had_content_focus = unsafe { IsChild(self.content, GetFocus()) != 0 };
@@ -2115,19 +2499,7 @@ impl Dashboard {
             self.advanced.page = page;
             self.scroll = 0;
             self.wheel.reset();
-            for (i, title) in ["Displays", "Monitors", "Windows audio"]
-                .into_iter()
-                .enumerate()
-            {
-                set_text(
-                    self.advanced.nav[i],
-                    &if [Page::Displays, Page::Monitors, Page::Audio][i] == page {
-                        format!("● {title}")
-                    } else {
-                        title.to_owned()
-                    },
-                );
-            }
+            self.update_navigation();
             self.reflow();
             if had_content_focus {
                 let tab = match page {
@@ -2390,283 +2762,171 @@ impl Dashboard {
 
     fn layout_display_extras(
         &self,
-        layout: &mut PositionBatch,
+        l: &mut PositionBatch,
         x: i32,
-        mut y: i32,
+        top: i32,
         width: i32,
         inside: i32,
         w: i32,
-    ) {
+    ) -> i32 {
         let a = &self.advanced;
-        let gap = self.px(8);
-        let b = self.px(124).min(w.max(0) / 3);
-        layout.place(a.layout_frame, x, y, width, self.px(250));
-        layout.place(
-            a.profile_name,
-            inside,
-            y + self.px(32),
-            w - b - gap,
-            self.px(28),
-        );
-        layout.place(
-            a.profile_save,
-            inside + w - b,
-            y + self.px(32),
-            b,
-            self.px(28),
-        );
-        layout.place(
-            a.profile_choice,
-            inside,
-            y + self.px(68),
-            w - b - gap,
-            self.px(180),
-        );
-        layout.place(
-            a.profile_restore,
-            inside + w - b,
-            y + self.px(68),
-            b,
-            self.px(28),
-        );
-        layout.place(
-            a.profile_remove,
-            inside,
-            y + self.px(104),
-            self.px(88),
-            self.px(28),
-        );
-        layout.place(
-            a.hotkey_hint,
-            inside + self.px(96),
-            y + self.px(104),
-            w - self.px(96),
-            self.px(54),
-        );
-        layout.place(
-            a.hotkey_action,
-            inside,
-            y + self.px(166),
-            w - b - gap,
-            self.px(190),
-        );
-        layout.place(
-            a.hotkey_chord,
-            inside,
-            y + self.px(204),
-            w - b - gap,
-            self.px(28),
-        );
-        layout.place(
-            a.hotkey_save,
-            inside + w - b,
-            y + self.px(204),
-            b,
-            self.px(28),
-        );
-        y += self.px(262);
-        layout.place(a.mode_frame, x, y, width, self.px(178));
-        layout.place(
-            a.mode_display,
-            inside,
-            y + self.px(32),
-            w - b - gap,
-            self.px(176),
-        );
-        layout.place(a.mode_read, inside + w - b, y + self.px(32), b, self.px(28));
-        layout.place(
-            a.mode_pick,
-            inside,
-            y + self.px(68),
-            w - b - gap,
-            self.px(240),
-        );
-        layout.place(
-            a.mode_preview,
-            inside + w - b,
-            y + self.px(68),
-            b,
-            self.px(28),
-        );
-        layout.place(a.make_primary, inside, y + self.px(104), b, self.px(28));
-        layout.place(
-            a.mode_note,
-            inside + b + gap,
-            y + self.px(102),
-            w - b - gap,
-            self.px(62),
-        );
+        let row = self.v(36);
+        let mut y = top + self.v(44);
+        y = self.field_row(l, a.profile_name, a.profile_save, inside, y, w, false);
+        y = self.field_row(l, a.profile_choice, a.profile_restore, inside, y, w, true);
+        l.place(a.profile_remove, inside, y, self.v(110).min(w), row);
+        y += row + self.v(8);
+        let note_h = self.note_height(46, w);
+        l.place(a.profile_note, inside, y, w, note_h);
+        y += note_h + self.v(8);
+        l.place(a.layout_frame, x, top, width, y - top);
+        y += self.v(16);
+        let shortcut_top = y;
+        y += self.v(44);
+        l.place(a.hotkey_action, inside, y + self.v(2), w, self.v(230));
+        y += row + self.v(10);
+        y = self.field_row(l, a.hotkey_chord, a.hotkey_save, inside, y, w, false);
+        let note_h = self.note_height(54, w);
+        l.place(a.hotkey_hint, inside, y, w, note_h);
+        y += note_h + self.v(8);
+        l.place(a.shortcut_frame, x, shortcut_top, width, y - shortcut_top);
+        y += self.v(16);
+        let mode_top = y;
+        y += self.v(44);
+        y = self.field_row(l, a.mode_display, a.mode_read, inside, y, w, true);
+        y = self.field_row(l, a.mode_pick, a.mode_preview, inside, y, w, true);
+        l.place(a.make_primary, inside, y, self.v(150).min(w), row);
+        y += row + self.v(8);
+        let note_h = self.note_height(58, w);
+        l.place(a.mode_note, inside, y, w, note_h);
+        y += note_h + self.v(8);
+        l.place(a.mode_frame, x, mode_top, width, y - mode_top);
+        y + self.v(16)
     }
+
+    fn layout_linked(
+        &self,
+        l: &mut PositionBatch,
+        x: i32,
+        top: i32,
+        width: i32,
+        inside: i32,
+        w: i32,
+    ) -> i32 {
+        let a = &self.advanced;
+        let row = self.v(36);
+        let gap = self.px(10);
+        let mut y = top + self.v(44);
+        if w >= self.v(250) {
+            let half = (w - gap).max(0) / 2;
+            l.place(a.dim_all, inside, y, half, row);
+            l.place(a.brighten_all, inside + half + gap, y, w - half - gap, row);
+            y += row + self.v(8);
+        } else {
+            l.place(a.dim_all, inside, y, w, row);
+            y += row + self.v(8);
+            l.place(a.brighten_all, inside, y, w, row);
+            y += row + self.v(8);
+        }
+        let note_h = self.note_height(48, w);
+        l.place(a.linked_note, inside, y, w, note_h);
+        y += note_h + self.v(8);
+        l.place(a.linked_frame, x, top, width, y - top);
+        y + self.v(16)
+    }
+
     fn layout_presets(
         &self,
-        layout: &mut PositionBatch,
+        l: &mut PositionBatch,
         x: i32,
-        y: i32,
+        top: i32,
         width: i32,
         inside: i32,
         w: i32,
-    ) {
+    ) -> i32 {
         let a = &self.advanced;
-        let b = self.px(124).min(w.max(0) / 3);
-        let gap = self.px(8);
-        layout.place(a.preset_frame, x, y, width, self.px(190));
-        layout.place(
-            a.dim_all,
-            inside,
-            y + self.px(32),
-            (w - gap) / 2,
-            self.px(28),
-        );
-        layout.place(
-            a.brighten_all,
-            inside + (w + gap) / 2,
-            y + self.px(32),
-            (w - gap) / 2,
-            self.px(28),
-        );
-        layout.place(
-            a.preset_name,
-            inside,
-            y + self.px(68),
-            w - b - gap,
-            self.px(28),
-        );
-        layout.place(
-            a.preset_save,
-            inside + w - b,
-            y + self.px(68),
-            b,
-            self.px(28),
-        );
-        layout.place(
-            a.preset_pick,
-            inside,
-            y + self.px(104),
-            w - b - gap,
-            self.px(180),
-        );
-        layout.place(
-            a.preset_apply,
-            inside + w - b,
-            y + self.px(104),
-            b,
-            self.px(28),
-        );
-        layout.place(
-            a.preset_remove,
-            inside,
-            y + self.px(140),
-            self.px(88),
-            self.px(28),
-        );
-        layout.place(
-            a.preset_note,
-            inside + self.px(96),
-            y + self.px(137),
-            w - self.px(96),
-            self.px(48),
-        );
+        let row = self.v(36);
+        let mut y = top + self.v(44);
+        y = self.field_row(l, a.preset_name, a.preset_save, inside, y, w, false);
+        y = self.field_row(l, a.preset_pick, a.preset_apply, inside, y, w, true);
+        l.place(a.preset_remove, inside, y, self.v(110).min(w), row);
+        y += row + self.v(8);
+        let note_h = self.note_height(54, w);
+        l.place(a.preset_note, inside, y, w, note_h);
+        y += note_h + self.v(8);
+        l.place(a.preset_frame, x, top, width, y - top);
+        y + self.v(16)
     }
     fn layout_ddc(
         &self,
-        layout: &mut PositionBatch,
+        l: &mut PositionBatch,
         x: i32,
-        y: i32,
+        top: i32,
         width: i32,
         inside: i32,
         w: i32,
-    ) {
+    ) -> i32 {
         let a = &self.advanced;
-        let b = self.px(124).min(w.max(0) / 3);
-        let gap = self.px(8);
-        layout.place(a.ddc_frame, x, y, width, self.px(186));
-        layout.place(
-            a.ddc_display,
-            inside,
-            y + self.px(32),
-            w - b - gap,
-            self.px(176),
-        );
-        layout.place(a.ddc_read, inside + w - b, y + self.px(32), b, self.px(28));
-        layout.place(
-            a.ddc_input,
-            inside,
-            y + self.px(68),
-            w - b - gap,
-            self.px(180),
-        );
-        layout.place(
-            a.ddc_input_set,
-            inside + w - b,
-            y + self.px(68),
-            b,
-            self.px(28),
-        );
-        layout.place(
-            a.ddc_color,
-            inside,
-            y + self.px(104),
-            w - b - gap,
-            self.px(180),
-        );
-        layout.place(
-            a.ddc_color_set,
-            inside + w - b,
-            y + self.px(104),
-            b,
-            self.px(28),
-        );
-        layout.place(a.ddc_note, inside, y + self.px(140), w, self.px(44));
+        let mut y = top + self.v(44);
+        y = self.field_row(l, a.ddc_display, a.ddc_read, inside, y, w, true);
+        y = self.field_row(l, a.ddc_input, a.ddc_input_set, inside, y, w, true);
+        y = self.field_row(l, a.ddc_color, a.ddc_color_set, inside, y, w, true);
+        let note_h = self.note_height(58, w);
+        l.place(a.ddc_note, inside, y, w, note_h);
+        y += note_h + self.v(8);
+        l.place(a.ddc_frame, x, top, width, y - top);
+        y + self.v(16)
     }
     fn layout_audio(
         &self,
-        layout: &mut PositionBatch,
+        l: &mut PositionBatch,
         x: i32,
-        y: i32,
+        top: i32,
         width: i32,
         inside: i32,
         w: i32,
-    ) {
+    ) -> i32 {
         let a = &self.advanced;
-        let gap = self.px(8);
-        let b = self.px(124).min(w.max(0) / 3);
-        layout.place(a.audio_frame, x, y, width, self.px(170));
-        layout.place(
-            a.audio_device,
-            inside,
-            y + self.px(32),
-            w - b - gap,
-            self.px(184),
-        );
-        layout.place(
-            a.audio_read,
-            inside + w - b,
-            y + self.px(32),
-            b,
-            self.px(28),
-        );
-        layout.place(
-            a.audio_track,
-            inside,
-            y + self.px(70),
-            w - b - self.px(52),
-            self.px(28),
-        );
-        layout.place(
-            a.audio_value,
-            inside + w - b - self.px(46),
-            y + self.px(76),
-            self.px(46),
-            self.px(22),
-        );
-        layout.place(
-            a.audio_mute,
-            inside + w - b,
-            y + self.px(70),
-            b,
-            self.px(28),
-        );
-        layout.place(a.audio_note, inside, y + self.px(108), w, self.px(54));
+        let row = self.v(36);
+        let gap = self.px(10);
+        let mut y = top + self.v(44);
+        l.place(a.audio_device_label, inside, y, w, self.v(24));
+        y += self.v(28);
+        y = self.field_row(l, a.audio_device, a.audio_read, inside, y, w, true);
+        l.place(a.audio_label, inside, y, w, self.v(24));
+        y += self.v(28);
+        let value_w = self.v(62).min(w / 4);
+        let mute_w = self.v(112);
+        if w >= self.v(300) {
+            let track_w = (w - value_w - mute_w - 2 * gap).max(0);
+            l.place(a.audio_track, inside, y, track_w, row);
+            l.place(
+                a.audio_value,
+                inside + track_w + gap,
+                y + self.v(7),
+                value_w,
+                self.v(26),
+            );
+            l.place(a.audio_mute, inside + w - mute_w, y, mute_w, row);
+            y += row + self.v(12);
+        } else {
+            l.place(a.audio_track, inside, y, (w - value_w - gap).max(0), row);
+            l.place(
+                a.audio_value,
+                inside + w - value_w,
+                y + self.v(7),
+                value_w,
+                self.v(26),
+            );
+            y += row + self.v(10);
+            l.place(a.audio_mute, inside, y, w, row);
+            y += row + self.v(12);
+        }
+        let note_h = self.note_height(60, w);
+        l.place(a.audio_note, inside, y, w, note_h);
+        y += note_h + self.v(8);
+        l.place(a.audio_frame, x, top, width, y - top);
+        y + self.v(16)
     }
 
     fn show_hotkey_chord(&self) {
@@ -2720,7 +2980,7 @@ impl Dashboard {
                     .map(|h| h.failures())
                     .unwrap_or_default();
                 let note = if failures.is_empty() {
-                    "Layouts save only the active connected displays. Change topology in Windows Display Settings.".into()
+                    "Choose an action, then type a shortcut. Leave blank to disable it.".into()
                 } else {
                     format!("Some shortcuts are unavailable: {}", failures.join(", "))
                 };
@@ -2734,8 +2994,10 @@ impl Dashboard {
                     .map(HotkeyChord::label)
                     .unwrap_or_else(|| "off".into());
                 set_text(
-                    self.advanced.preset_note,
-                    &format!("Relative brightness. Dim: {dim}; brighten: {bright}."),
+                    self.advanced.linked_note,
+                    &format!(
+                        "Brightness steps preserve differences. Dim: {dim}; brighten: {bright}."
+                    ),
                 );
                 if binding_changed && !failures.is_empty() {
                     self.set_status(&note);
@@ -2907,14 +3169,16 @@ impl Dashboard {
                 if old != new {
                     let names: Vec<_> = endpoints
                         .iter()
-                        .enumerate()
-                        .map(|(i, a)| {
+                        .map(|a| {
                             let duplicate =
                                 endpoints.iter().filter(|e| e.name == a.name).count() > 1;
                             let ordinal = if duplicate {
                                 format!(
                                     " · device {}",
-                                    1 + endpoints[..i].iter().filter(|e| e.name == a.name).count()
+                                    1 + endpoints
+                                        .iter()
+                                        .filter(|e| e.name == a.name && e.id < a.id)
+                                        .count()
                                 )
                             } else {
                                 String::new()
@@ -2951,15 +3215,19 @@ impl Dashboard {
                     }
                     reset_combo(self.advanced.audio_device, &names, index);
                 }
+                let list_changed = old != new;
                 self.advanced.endpoints = endpoints;
+                if list_changed {
+                    self.annotate_audio_device();
+                }
                 set_text(
                     self.advanced.audio_note,
                     if self.advanced.endpoints.is_empty() {
-                        "No active Windows playback devices."
+                        "No sound outputs found. Connect a device, then refresh."
                     } else if combo_index(self.advanced.audio_device).is_none() {
-                        "Playback device changed. Select a device before adjusting volume."
+                        "Output disconnected. Choose another device before adjusting volume."
                     } else {
-                        "Windows playback controls are independent of monitor hardware volume."
+                        "Windows volume is separate from monitor speaker level. Default output is unchanged."
                     },
                 );
                 self.show_audio_state();
@@ -2978,6 +3246,13 @@ impl Dashboard {
             }
         }
         self.update_advanced_controls();
+    }
+    fn annotate_audio_device(&self) {
+        let name = combo_index(self.advanced.audio_device)
+            .and_then(|i| self.advanced.endpoints.get(i))
+            .map(|e| format!("Windows volume, {}", e.name))
+            .unwrap_or_else(|| "Windows volume, no output selected".into());
+        self.annotate(self.advanced.audio_track, &name);
     }
     fn show_audio_state(&self) {
         let a = &self.advanced;
@@ -3001,9 +3276,14 @@ impl Dashboard {
                 .map(|(_, v)| *v)
                 .unwrap_or(endpoint.muted);
             set_text(a.audio_mute, if muted { "Unmute" } else { "Mute" });
+            set_text(
+                a.audio_label,
+                if muted { "Volume · Muted" } else { "Volume" },
+            );
         } else {
             set_text(a.audio_value, "—");
             set_text(a.audio_mute, "Mute");
+            set_text(a.audio_label, "Volume");
         }
     }
     fn audio_slider_changed(&mut self) {
@@ -3136,11 +3416,13 @@ impl Dashboard {
                     plan.applied_delta.unwrap_or(0),
                     plan.skipped.len()
                 );
-                set_text(self.advanced.preset_note, &note);
-                self.set_status(&note);
+                set_text(self.advanced.linked_note, &note);
+                if self.advanced.page != Page::Monitors {
+                    self.set_status(&note);
+                }
             }
             Err(e) => {
-                set_text(self.advanced.preset_note, &e);
+                set_text(self.advanced.linked_note, &e);
                 self.set_status(&e);
             }
         }
@@ -3215,6 +3497,7 @@ impl Dashboard {
                 AUDIO_DEVICE => {
                     self.advanced.audio_needs_selection = false;
                     self.show_audio_state();
+                    self.annotate_audio_device();
                 }
                 HOTKEY_ACTION => self.show_hotkey_chord(),
                 MODE_PICK | DDC_INPUT | DDC_COLOR | PROFILE_CHOICE | PRESET_PICK => {}
@@ -3520,11 +3803,6 @@ impl Dashboard {
             self.advanced.make_primary,
             self.advanced.dim_all,
             self.advanced.brighten_all,
-            self.advanced.preset_name,
-            self.advanced.preset_save,
-            self.advanced.preset_pick,
-            self.advanced.preset_apply,
-            self.advanced.preset_remove,
         ];
         body.extend(
             self.cards
@@ -3532,6 +3810,11 @@ impl Dashboard {
                 .flat_map(|c| c.sliders.iter().map(|s| s.track)),
         );
         body.extend([
+            self.advanced.preset_name,
+            self.advanced.preset_save,
+            self.advanced.preset_pick,
+            self.advanced.preset_apply,
+            self.advanced.preset_remove,
             self.advanced.ddc_display,
             self.advanced.ddc_read,
             self.advanced.ddc_input,
@@ -3807,8 +4090,19 @@ impl Dashboard {
 impl Drop for Dashboard {
     fn drop(&mut self) {
         unsafe {
-            DeleteObject(self.font);
-            DeleteObject(self.heading_font);
+            for h in [
+                self.font,
+                self.heading_font,
+                self.section_font,
+                self.meta_font,
+                self.value_font,
+                self.chrome_font,
+                self.chrome_meta_font,
+            ] {
+                if !h.is_null() {
+                    DeleteObject(h);
+                }
+            }
         }
     }
 }
@@ -3824,10 +4118,12 @@ unsafe extern "system" fn view_proc(
             WM_COMMAND | WM_HSCROLL | WM_VSCROLL | WM_MOUSEWHEEL => {
                 SendMessageW(GetParent(hwnd), msg, wparam, lparam)
             }
+            WM_ERASEBKGND => erase_surface(hwnd, wparam as HDC),
             WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
-                static_colors(wparam as HDC, hwnd, CARD)
+                static_colors(wparam as HDC, lparam as HWND, msg, false)
             }
             WM_DRAWITEM => draw_item(lparam),
+            WM_MEASUREITEM => measure_item(hwnd, lparam),
             WM_NOTIFY => draw_notification(lparam),
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
@@ -3847,6 +4143,27 @@ unsafe extern "system" fn focus_subclass(
             WM_SETFOCUS => {
                 PostMessageW(parent as HWND, REVEAL_FOCUS, hwnd as usize, 0);
             }
+            WM_MOUSEMOVE
+                if GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_TABSTOP != 0 && is_button(hwnd) =>
+            {
+                if GetPropW(hwnd, w!("KaijuHovered")).is_null() {
+                    let mut track = TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    if TrackMouseEvent(&mut track) != 0 {
+                        SetPropW(hwnd, w!("KaijuHovered"), 1usize as _);
+                        InvalidateRect(hwnd, null(), 0);
+                    }
+                }
+            }
+            WM_MOUSELEAVE => {
+                if !RemovePropW(hwnd, w!("KaijuHovered")).is_null() {
+                    InvalidateRect(hwnd, null(), 0);
+                }
+            }
             WM_MOUSEWHEEL => {
                 // Open native drop-downs retain their own list scrolling;
                 // closed combos and trackbars never change settings via wheel.
@@ -3855,8 +4172,13 @@ unsafe extern "system" fn focus_subclass(
                 }
             }
             WM_NCDESTROY => {
-                if is_combo(hwnd) {
-                    RemovePropW(hwnd, w!("KaijuComboHeight"));
+                for prop in [
+                    w!("KaijuComboHeight"),
+                    w!("KaijuCurrentTab"),
+                    w!("KaijuHovered"),
+                    w!("KaijuLabelRole"),
+                ] {
+                    RemovePropW(hwnd, prop);
                 }
                 RemoveWindowSubclass(hwnd, Some(focus_subclass), id);
             }
@@ -3873,8 +4195,14 @@ unsafe extern "system" fn window_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     unsafe {
-        if msg == WM_CTLCOLORSTATIC || msg == WM_CTLCOLORBTN {
-            return static_colors(wparam as HDC, hwnd, BACKGROUND);
+        if msg == WM_ERASEBKGND {
+            return erase_surface(hwnd, wparam as HDC);
+        }
+        if matches!(
+            msg,
+            WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX
+        ) {
+            return static_colors(wparam as HDC, lparam as HWND, msg, true);
         }
         if msg == WM_DRAWITEM {
             return draw_item(lparam);
@@ -3996,20 +4324,31 @@ unsafe extern "system" fn window_proc(
                 dashboard.update_fonts();
                 dashboard.reflow();
             }
+            WM_THEMECHANGED | WM_SYSCOLORCHANGE => {
+                if theme::refresh_from_system() {
+                    dashboard.update_fonts();
+                    dashboard.reflow();
+                    dashboard.repaint_theme();
+                }
+            }
             WM_SETTINGCHANGE => {
                 let lines = system_wheel_lines();
                 if lines != dashboard.wheel_lines {
                     dashboard.wheel_lines = lines;
                     dashboard.wheel.reset();
                 }
-                // Font metrics affect native dimensions. A wheel preference or
-                // unrelated settings broadcast should not close an active combo.
-                if matches!(
-                    wparam as u32,
-                    0 | SPI_SETNONCLIENTMETRICS | SPI_SETICONTITLELOGFONT
-                ) {
+                let changed = theme::refresh_from_system();
+                if changed
+                    || matches!(
+                        wparam as u32,
+                        0 | SPI_SETNONCLIENTMETRICS | SPI_SETICONTITLELOGFONT
+                    )
+                {
                     dashboard.update_fonts();
                     dashboard.reflow();
+                }
+                if changed {
+                    dashboard.repaint_theme();
                 }
             }
             WM_GETMINMAXINFO => {
@@ -4063,102 +4402,285 @@ unsafe extern "system" fn window_proc(
     0
 }
 
-fn static_colors(hdc: HDC, owner: HWND, color: u32) -> LRESULT {
+fn mark_label(hwnd: HWND, background: bool, secondary: bool) {
+    let role = 1usize + usize::from(background) + 2 * usize::from(secondary);
     unsafe {
-        SetTextColor(hdc, TEXT);
-        SetBkColor(hdc, color);
-        GetClassLongPtrW(owner, GCLP_HBRBACKGROUND) as LRESULT
+        SetPropW(hwnd, w!("KaijuLabelRole"), role as _);
     }
 }
-
+fn erase_surface(hwnd: HWND, hdc: HDC) -> LRESULT {
+    let mut r = RECT::default();
+    unsafe {
+        GetClientRect(hwnd, &mut r);
+    }
+    fill(hdc, r, theme::current().background);
+    1
+}
+fn static_colors(hdc: HDC, child: HWND, msg: u32, root: bool) -> LRESULT {
+    let p = theme::current();
+    unsafe {
+        let role = (GetPropW(child, w!("KaijuLabelRole")) as usize).saturating_sub(1);
+        let background = root || role & 1 != 0;
+        let secondary = role & 2 != 0;
+        let control = matches!(msg, WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX);
+        let bg = if control {
+            p.control
+        } else if background {
+            p.background
+        } else {
+            p.surface
+        };
+        SetTextColor(
+            hdc,
+            if secondary {
+                p.secondary
+            } else if IsWindowEnabled(child) == 0 && control {
+                p.disabled_text
+            } else {
+                p.text
+            },
+        );
+        SetBkColor(hdc, bg);
+        theme::brush(bg) as LRESULT
+    }
+}
+fn measure_item(owner: HWND, lparam: LPARAM) -> LRESULT {
+    let Some(item) = (unsafe { (lparam as *mut MEASUREITEMSTRUCT).as_mut() }) else {
+        return 0;
+    };
+    if item.CtlType != ODT_COMBOBOX {
+        return 0;
+    }
+    item.itemHeight = dip_to_px(28, unsafe { GetDpiForWindow(owner) }.max(96)) as u32;
+    1
+}
+fn read_control_caption(hwnd: HWND) -> String {
+    unsafe {
+        let mut chars = vec![0u16; GetWindowTextLengthW(hwnd).max(0) as usize + 1];
+        let n = GetWindowTextW(hwnd, chars.as_mut_ptr(), chars.len() as i32).max(0) as usize;
+        String::from_utf16_lossy(&chars[..n])
+    }
+}
 fn draw_item(lparam: LPARAM) -> LRESULT {
     let Some(item) = (unsafe { (lparam as *const DRAWITEMSTRUCT).as_ref() }) else {
         return 0;
     };
-    if item.CtlType != ODT_BUTTON {
-        return 0;
-    }
+    let p = theme::current();
     unsafe {
-        let mut chars = vec![0u16; GetWindowTextLengthW(item.hwndItem).max(0) as usize + 1];
-        let n =
-            GetWindowTextW(item.hwndItem, chars.as_mut_ptr(), chars.len() as i32).max(0) as usize;
-        let caption = String::from_utf16_lossy(&chars[..n]);
-        let dpi = GetDpiForWindow(item.hwndItem).max(96) as i32;
-        let px = |v: i32| (v * dpi + 48) / 96;
+        let dpi = GetDpiForWindow(item.hwndItem).max(96);
+        let px = |v| dip_to_px(v, dpi);
         let rect = item.rcItem;
         let font = SendMessageW(item.hwndItem, WM_GETFONT, 0, 0) as HFONT;
         let saved = SaveDC(item.hDC);
         if !font.is_null() {
             SelectObject(item.hDC, font);
         }
-        if item.CtlID == 0 {
-            // Frame controls are non-interactive and sit behind native children.
+        if item.CtlType == ODT_COMBOBOX {
+            let closed = item.itemState & ODS_COMBOBOXEDIT != 0;
+            let selected = !closed && item.itemState & ODS_SELECTED != 0;
+            let disabled =
+                item.itemState & ODS_DISABLED != 0 || IsWindowEnabled(item.hwndItem) == 0;
+            let bg = if selected { p.accent } else { p.control };
+            fill(item.hDC, rect, bg);
+            let caption = if item.itemID == u32::MAX {
+                "Choose…".into()
+            } else {
+                let len = SendMessageW(item.hwndItem, CB_GETLBTEXTLEN, item.itemID as usize, 0);
+                if len < 0 {
+                    String::new()
+                } else {
+                    let mut value = vec![0u16; len as usize + 1];
+                    let n = SendMessageW(
+                        item.hwndItem,
+                        CB_GETLBTEXT,
+                        item.itemID as usize,
+                        value.as_mut_ptr() as isize,
+                    );
+                    if n < 0 {
+                        String::new()
+                    } else {
+                        String::from_utf16_lossy(&value[..n as usize])
+                    }
+                }
+            };
+            let fg = if selected {
+                p.on_accent
+            } else if disabled || item.itemID == u32::MAX {
+                p.disabled_text
+            } else {
+                p.text
+            };
+            text(
+                item.hDC,
+                RECT {
+                    left: rect.left + px(6),
+                    right: rect.right - px(4),
+                    ..rect
+                },
+                &caption,
+                fg,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+            if item.itemState & ODS_FOCUS != 0 {
+                focus_outline(
+                    item.hDC,
+                    rect,
+                    if selected { p.on_accent } else { p.focus },
+                    px(2).max(1),
+                );
+            }
+        } else if item.CtlType == ODT_STATIC || (item.CtlType == ODT_BUTTON && item.CtlID == 0) {
+            // Decorative sections expose static text, not disabled actions.
+            fill(item.hDC, rect, p.background);
             let mut frame = rect;
             frame.right -= 1;
             frame.bottom -= 1;
-            rounded(item.hDC, frame, px(12), CARD, BORDER, 1);
+            rounded(
+                item.hDC,
+                frame,
+                px(14),
+                p.surface,
+                p.separator,
+                px(1).max(1),
+            );
+            let mut tm = TEXTMETRICW::default();
+            GetTextMetricsW(item.hDC, &mut tm);
             let header = RECT {
-                left: rect.left + px(14),
-                top: rect.top + px(5),
+                left: rect.left + px(16),
+                top: rect.top + px(8),
                 right: rect.right - px(12),
-                bottom: rect.top + px(27),
+                bottom: rect.top + px(12) + tm.tmHeight.max(px(20)),
             };
             text(
                 item.hDC,
                 header,
-                &caption,
-                ACCENT,
+                &read_control_caption(item.hwndItem),
+                p.text,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
             );
-        } else {
-            fill(
-                item.hDC,
-                rect,
-                if item.CtlID == REFRESH as u32 {
-                    BACKGROUND
-                } else {
-                    CARD
-                },
-            );
+        } else if item.CtlType == ODT_BUTTON {
+            let id = item.CtlID as u16;
+            let nav = [TAB_DISPLAYS, TAB_MONITORS, TAB_AUDIO].contains(&id);
+            let header = nav || id == REFRESH;
+            let active = nav && !GetPropW(item.hwndItem, w!("KaijuCurrentTab")).is_null();
+            let hover = !GetPropW(item.hwndItem, w!("KaijuHovered")).is_null();
             let disabled = item.itemState & ODS_DISABLED != 0;
-            let selected = item.itemState & ODS_SELECTED != 0;
-            let emphasis = [PREVIEW, KEEP].contains(&(item.CtlID as u16));
-            let border = if disabled {
-                BORDER
-            } else if emphasis {
-                ACCENT
+            let pressed = item.itemState & ODS_SELECTED != 0;
+            let primary = [PREVIEW, KEEP].contains(&id) && !disabled;
+            let surrounding = if header { p.background } else { p.surface };
+            fill(item.hDC, rect, surrounding);
+            let (bg, border, fg) = if primary {
+                (
+                    if pressed {
+                        p.accent_pressed
+                    } else if hover {
+                        p.accent_hover
+                    } else {
+                        p.accent
+                    },
+                    p.accent,
+                    p.on_accent,
+                )
+            } else if active {
+                (
+                    p.raised,
+                    p.accent,
+                    if disabled { p.disabled_text } else { p.text },
+                )
+            } else if disabled {
+                (p.control, p.separator, p.disabled_text)
             } else {
-                rgb(69, 100, 127)
-            };
-            let bg = if disabled {
-                rgb(31, 44, 58)
-            } else if selected {
-                rgb(26, 93, 105)
-            } else if emphasis {
-                rgb(26, 70, 83)
-            } else {
-                rgb(38, 54, 73)
+                (
+                    if pressed {
+                        p.pressed
+                    } else if hover {
+                        p.hover
+                    } else if nav {
+                        p.background
+                    } else {
+                        p.control
+                    },
+                    if nav && !hover && !pressed {
+                        p.separator
+                    } else {
+                        p.border
+                    },
+                    p.text,
+                )
             };
             let mut box_rect = rect;
             box_rect.right -= 1;
             box_rect.bottom -= 1;
-            rounded(item.hDC, box_rect, px(9), bg, border, 1);
+            rounded(
+                item.hDC,
+                box_rect,
+                px(8),
+                bg,
+                border,
+                px(if active { 2 } else { 1 }).max(1),
+            );
+            if active {
+                // The line and heavier outline identify the selected segment
+                // even when the accent hue cannot be distinguished.
+                fill(
+                    item.hDC,
+                    RECT {
+                        left: box_rect.left + px(10),
+                        right: box_rect.right - px(10),
+                        top: box_rect.bottom - px(4),
+                        bottom: box_rect.bottom - px(1),
+                    },
+                    p.accent,
+                );
+            }
             text(
                 item.hDC,
-                rect,
-                &caption,
-                if disabled { MUTED } else { TEXT },
+                RECT {
+                    left: rect.left + px(5),
+                    right: rect.right - px(5),
+                    ..rect
+                },
+                &read_control_caption(item.hwndItem),
+                fg,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
             );
             if item.itemState & ODS_FOCUS != 0 {
-                let mut focus = rect;
-                InflateRect(&mut focus, -px(3), -px(3));
-                DrawFocusRect(item.hDC, &focus);
+                focus_outline(
+                    item.hDC,
+                    rect,
+                    if primary { p.on_accent } else { p.focus },
+                    px(2).max(1),
+                );
             }
+        } else {
+            RestoreDC(item.hDC, saved);
+            return 0;
         }
         RestoreDC(item.hDC, saved);
     }
     1
+}
+fn focus_outline(hdc: HDC, mut rect: RECT, color: u32, thickness: i32) {
+    unsafe {
+        InflateRect(&mut rect, -thickness - 1, -thickness - 1);
+        let pen = CreatePen(PS_SOLID as i32, thickness, color);
+        if !pen.is_null() {
+            let prev = SelectObject(hdc, pen);
+            let brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+            RoundRect(
+                hdc,
+                rect.left,
+                rect.top,
+                rect.right,
+                rect.bottom,
+                thickness * 3,
+                thickness * 3,
+            );
+            SelectObject(hdc, brush);
+            SelectObject(hdc, prev);
+            DeleteObject(pen);
+        }
+    }
 }
 
 fn draw_notification(lparam: LPARAM) -> LRESULT {
@@ -4179,6 +4701,7 @@ fn draw_notification(lparam: LPARAM) -> LRESULT {
         if item.dwDrawStage != CDDS_PREPAINT {
             return CDRF_DODEFAULT as LRESULT;
         }
+        let p = theme::current();
         let mut bounds = RECT::default();
         GetClientRect(header.hwndFrom, &mut bounds);
         let mut channel = RECT::default();
@@ -4195,45 +4718,41 @@ fn draw_notification(lparam: LPARAM) -> LRESULT {
             0,
             (&mut thumb as *mut RECT) as isize,
         );
-        let dpi = GetDpiForWindow(header.hwndFrom).max(96) as i32;
-        let px = |v: i32| (v * dpi + 48) / 96;
+        let dpi = GetDpiForWindow(header.hwndFrom).max(96);
+        let px = |v| dip_to_px(v, dpi);
         let y = bounds.bottom / 2;
-        fill(item.hdc, bounds, CARD);
+        let enabled = IsWindowEnabled(header.hwndFrom) != 0;
+        fill(item.hdc, bounds, p.surface);
         channel.top = y - px(3);
         channel.bottom = y + px(3);
-        rounded(item.hdc, channel, px(6), BORDER, BORDER, 1);
-        let enabled = IsWindowEnabled(header.hwndFrom) != 0;
+        rounded(item.hdc, channel, px(6), p.control, p.border, px(1).max(1));
         let center = (thumb.right + thumb.left) / 2;
-        let filled = RECT {
-            right: center.clamp(channel.left, channel.right),
-            ..channel
-        };
-        rounded(
-            item.hdc,
-            filled,
-            px(6),
-            if enabled { ACCENT } else { MUTED },
-            if enabled { ACCENT } else { MUTED },
-            1,
-        );
-        let knob_radius = px(7).max(3);
+        let end = center.clamp(channel.left, channel.right);
+        if end > channel.left + px(1) {
+            let filled = RECT {
+                right: end,
+                ..channel
+            };
+            let color = if enabled { p.accent } else { p.disabled_text };
+            rounded(item.hdc, filled, px(6), color, color, px(1).max(1));
+        }
+        let r = px(8).max(4);
         let knob = RECT {
-            left: center - knob_radius,
-            top: y - knob_radius,
-            right: center + knob_radius + 1,
-            bottom: y + knob_radius + 1,
+            left: center - r,
+            top: y - r,
+            right: center + r + 1,
+            bottom: y + r + 1,
         };
         rounded(
             item.hdc,
             knob,
-            2 * knob_radius,
-            if enabled { TEXT } else { MUTED },
-            if enabled { ACCENT } else { BORDER },
-            1,
+            2 * r,
+            if enabled { p.raised } else { p.control },
+            if enabled { p.accent } else { p.border },
+            px(2).max(1),
         );
         if GetFocus() == header.hwndFrom {
-            InflateRect(&mut bounds, -1, -1);
-            DrawFocusRect(item.hdc, &bounds);
+            focus_outline(item.hdc, bounds, p.focus, px(2).max(1));
         }
         CDRF_SKIPDEFAULT as LRESULT
     }
@@ -4365,6 +4884,13 @@ fn system_wheel_lines() -> u32 {
     }
     lines
 }
+fn is_button(hwnd: HWND) -> bool {
+    unsafe {
+        let mut name = [0u16; 16];
+        let len = GetClassNameW(hwnd, name.as_mut_ptr(), name.len() as i32);
+        len > 0 && String::from_utf16_lossy(&name[..len as usize]).eq_ignore_ascii_case("Button")
+    }
+}
 fn is_combo(hwnd: HWND) -> bool {
     unsafe {
         let mut name = [0u16; 32];
@@ -4384,16 +4910,18 @@ struct Placement {
 struct PositionBatch {
     parent: HWND,
     items: Vec<Placement>,
+    measure_only: bool,
 }
 impl PositionBatch {
     fn new(parent: HWND) -> Self {
         Self {
             parent,
             items: vec![],
+            measure_only: false,
         }
     }
     fn place(&mut self, hwnd: HWND, x: i32, y: i32, width: i32, height: i32) {
-        if hwnd.is_null() {
+        if hwnd.is_null() || self.measure_only {
             return;
         }
         let w = width.max(0);
@@ -4474,6 +5002,12 @@ impl PositionBatch {
                     ) != 0;
                 if moved && p.combo {
                     SetPropW(p.hwnd, w!("KaijuComboHeight"), (p.h as usize + 1) as _);
+                    SendMessageW(
+                        p.hwnd,
+                        CB_SETDROPPEDWIDTH,
+                        p.w.max(dip_to_px(380, GetDpiForWindow(p.hwnd))) as usize,
+                        0,
+                    );
                 }
             }
         }
@@ -4497,7 +5031,7 @@ fn child(parent: HWND, class: PCWSTR, text: &str, style: u32, ex_style: u32, id:
             GetModuleHandleW(null()),
             null::<c_void>(),
         );
-        if style & WS_TABSTOP != 0 && !hwnd.is_null() {
+        if !hwnd.is_null() {
             SetWindowSubclass(
                 hwnd,
                 Some(focus_subclass),
@@ -4509,17 +5043,16 @@ fn child(parent: HWND, class: PCWSTR, text: &str, style: u32, ex_style: u32, id:
     }
 }
 
-fn group(parent: HWND, text: &str) -> HWND {
+fn group(parent: HWND, caption: &str) -> HWND {
     child(
         parent,
-        w!("BUTTON"),
-        text,
-        WS_GROUP | WS_DISABLED | BS_OWNERDRAW as u32 | WS_CLIPSIBLINGS,
+        w!("STATIC"),
+        caption,
+        WS_GROUP | SS_OWNERDRAW | SS_NOPREFIX,
         0,
         0,
     )
 }
-
 fn label(parent: HWND, text: &str) -> HWND {
     child(parent, w!("STATIC"), text, SS_LEFT | SS_NOPREFIX, 0, 0)
 }
@@ -4555,15 +5088,24 @@ fn combo(parent: HWND, id: u16) -> HWND {
         parent,
         w!("COMBOBOX"),
         "",
-        WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
+        WS_TABSTOP
+            | WS_VSCROLL
+            | CBS_DROPDOWNLIST as u32
+            | CBS_OWNERDRAWFIXED as u32
+            | CBS_HASSTRINGS as u32,
         0,
         id,
     )
 }
 
-fn set_text(hwnd: HWND, text: &str) {
-    let text = wide(text);
-    unsafe { SetWindowTextW(hwnd, text.as_ptr()) };
+fn set_text(hwnd: HWND, value: &str) {
+    if read_control_caption(hwnd) == value {
+        return;
+    }
+    let text = wide(value);
+    unsafe {
+        SetWindowTextW(hwnd, text.as_ptr());
+    }
 }
 
 fn wide(text: &str) -> Vec<u16> {
