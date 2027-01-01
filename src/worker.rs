@@ -161,8 +161,13 @@ impl Drop for Worker {
 // Do not merge companion and Windows identities or attempt a connection.
 // Missing, stale, malformed and empty exports return None or normalize to
 // empty, and therefore fall back to the existing local Windows enumeration.
-fn read_peripheral_snapshot() -> Result<crate::peripherals::PeripheralSnapshot, String> {
+fn read_peripheral_snapshot(
+    active: &dyn Fn() -> bool,
+) -> Result<crate::peripherals::PeripheralSnapshot, String> {
     use crate::peripherals::PeripheralSnapshot;
+    if !active() {
+        return Err("Peripheral scan canceled".into());
+    }
     if let Some(snapshot) =
         crate::batteryhub::read_default().filter(|snapshot| !snapshot.devices.is_empty())
     {
@@ -173,8 +178,11 @@ fn read_peripheral_snapshot() -> Result<crate::peripherals::PeripheralSnapshot, 
     // provider can query only validated HID++ battery getters on its own
     // eligible collections; never poll those while the companion owns the
     // snapshot. Container identities, not names, determine deduplication.
-    let native = crate::peripheral_windows::scan();
-    let direct = crate::logitech_windows::scan(native.as_deref().unwrap_or(&[]));
+    let native = crate::peripheral_windows::scan(active);
+    if !active() {
+        return Err("Peripheral scan canceled".into());
+    }
+    let direct = crate::logitech_windows::scan(native.as_deref().unwrap_or(&[]), active);
     match (native, direct) {
         (Ok(mut windows), Ok((logitech, note))) => {
             windows.extend(logitech);
@@ -200,6 +208,24 @@ fn read_peripheral_snapshot() -> Result<crate::peripherals::PeripheralSnapshot, 
     }
 }
 
+#[cfg(test)]
+#[test]
+fn canceled_peripheral_scan_starts_no_provider_work() {
+    let canceled = || false;
+    assert_eq!(
+        read_peripheral_snapshot(&canceled).unwrap_err(),
+        "Peripheral scan canceled"
+    );
+    assert_eq!(
+        crate::peripheral_windows::scan(&canceled).unwrap_err(),
+        "Peripheral scan canceled"
+    );
+    assert_eq!(
+        crate::logitech_windows::scan(&[], &canceled).unwrap_err(),
+        "Peripheral scan canceled"
+    );
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct ScanRequest {
     generation: u64,
@@ -216,8 +242,9 @@ struct PeripheralInbox {
 
 // One worker thread, at most one active scan plus one pending latest request.
 // No polling loop or timers: the UI explicitly requests every scan. A
-// cancellation is immediate for queued work; the in-progress Windows call
-// may finish later, but its result is discarded. The serial invalidates a
+// cancellation is immediate for queued work and cooperative within providers;
+// a submitted platform call may finish later, but its result is discarded.
+// The serial invalidates a
 // canceled request even if a caller accidentally reuses its generation.
 struct PeripheralScanner {
     inbox: Arc<(Mutex<PeripheralInbox>, Condvar)>,
@@ -244,7 +271,11 @@ impl PeripheralScanner {
                 };
                 // Scanner work happens outside lock and on this dedicated
                 // thread. It may initialize its own WinRT apartment.
-                let result = read_peripheral_snapshot();
+                let active = || {
+                    let state = lock.lock().expect("peripheral inbox");
+                    !state.stopped && state.latest == Some(request)
+                };
+                let result = read_peripheral_snapshot(&active);
                 let state = lock.lock().expect("peripheral inbox");
                 if state.stopped {
                     return;
@@ -414,9 +445,10 @@ fn publish_presets(store: &mut Option<PresetStore>, publish: &impl Fn(Event)) {
         preset_store(store).map(|s| s.presets.iter().map(|p| p.name.clone()).collect()),
     ));
 }
-fn publish_audio(controller: &mut Option<AudioController>, publish: &impl Fn(Event)) {
-    let result = with_audio_controller(controller, AudioController::enumerate);
-    publish(Event::Audio(result));
+fn read_audio(
+    controller: &mut Option<AudioController>,
+) -> Result<Vec<crate::audio::AudioEndpoint>, String> {
+    with_audio_controller(controller, AudioController::enumerate)
 }
 fn audio_write(
     write: PendingAudio,
@@ -505,7 +537,7 @@ fn run(commands: Receiver<Command>, stopping: &AtomicBool, publish: impl Fn(Even
             {
                 continue;
             }
-            publish_audio(&mut audio, &publish);
+            publish(Event::AudioFromRefresh(read_audio(&mut audio)));
             if stopping.load(Ordering::Acquire) {
                 continue;
             }
@@ -568,7 +600,7 @@ fn run(commands: Receiver<Command>, stopping: &AtomicBool, publish: impl Fn(Even
                 {
                     continue;
                 }
-                publish_audio(&mut audio, &publish);
+                publish(Event::AudioFromRefresh(read_audio(&mut audio)));
                 if stopping.load(Ordering::Acquire) {
                     continue;
                 }
@@ -701,7 +733,7 @@ fn run(commands: Receiver<Command>, stopping: &AtomicBool, publish: impl Fn(Even
                         }
                         publish(Event::LayoutPending { deadline });
                         if !stopping.load(Ordering::Acquire)
-                            && let Some((saved, _)) = &trial
+                            && let Some((saved, _)) = &mut trial
                         {
                             publish(Event::DisplayMap(saved.preview_map()));
                         }
@@ -791,6 +823,68 @@ fn run(commands: Receiver<Command>, stopping: &AtomicBool, publish: impl Fn(Even
                 }
                 publish(Event::Notice(result));
                 publish_profiles(&mut profiles, &publish);
+            }
+            Ok(Command::ShiftBrightness {
+                mut expected,
+                delta,
+            }) => {
+                let result = (|| {
+                    if trial.is_some() {
+                        return Err("Finish the display preview first.".into());
+                    }
+                    if !flush_pending(&mut writes, stopping, |write| apply_write(write, &publish)) {
+                        return Err("Dashboard is closing.".into());
+                    }
+                    // The user may have adjusted a display using its
+                    // front-panel controls since the last UI refresh. Plan
+                    // from fresh hardware readings, not cached slider values.
+                    let current = monitors::list_brightness()?;
+                    let mut observed: Vec<_> = current
+                        .iter()
+                        .map(|m| {
+                            (
+                                m.id.to_ascii_uppercase(),
+                                m.device_name.to_ascii_uppercase(),
+                            )
+                        })
+                        .collect();
+                    for (id, source) in &mut expected {
+                        id.make_ascii_uppercase();
+                        source.make_ascii_uppercase();
+                    }
+                    observed.sort_unstable();
+                    expected.sort_unstable();
+                    if expected != observed {
+                        return Err("The display inventory changed. Refresh before using linked brightness.".into());
+                    }
+                    if stopping.load(Ordering::Acquire) {
+                        return Err("Dashboard is closing.".into());
+                    }
+                    let plan = crate::presets::shift_brightness(&current, delta)?;
+                    let batch = plan.execute(|id, setting, percent| {
+                        if stopping.load(Ordering::Acquire) {
+                            return Err("Dashboard is closing; setting not changed.".into());
+                        }
+                        let before = current
+                            .iter()
+                            .find(|m| m.id.eq_ignore_ascii_case(id))
+                            .and_then(|m| m.brightness)
+                            .ok_or(
+                                "Brightness was not available in the current linked snapshot.",
+                            )?;
+                        debug_assert_eq!(setting, Setting::Brightness);
+                        if before == percent {
+                            // The common shift was constrained to zero.
+                            // A current read already confirmed the level;
+                            // no need to reopen the hardware or write.
+                            Ok(before)
+                        } else {
+                            monitors::set_linked_brightness(id, before, percent)
+                        }
+                    });
+                    Ok((current, batch))
+                })();
+                publish(Event::LinkedBrightness(result));
             }
             Ok(Command::SavePreset(name)) => {
                 if trial.is_some() {
@@ -906,7 +1000,7 @@ fn run(commands: Receiver<Command>, stopping: &AtomicBool, publish: impl Fn(Even
                     }) {
                         continue;
                     }
-                    publish_audio(&mut audio, &publish);
+                    publish(Event::Audio(read_audio(&mut audio)));
                 } else {
                     publish(Event::Audio(
                         Err("Finish the display preview first.".into()),
@@ -999,9 +1093,11 @@ fn run(commands: Receiver<Command>, stopping: &AtomicBool, publish: impl Fn(Even
                     let result = if Instant::now() >= deadline {
                         timeout(&saved)
                     } else {
-                        saved.save_trial().map_err(|error| match saved.restore() {
-                            Ok(()) => format!("{error} Previous arrangement restored."),
-                            Err(restore_error) => format!("{error} {restore_error}"),
+                        saved.save_trial(deadline, stopping).map_err(|error| {
+                            match saved.restore() {
+                                Ok(()) => format!("{error} Previous arrangement restored."),
+                                Err(restore_error) => format!("{error} {restore_error}"),
+                            }
                         })
                     };
                     publish_finished(result, stopping, &publish);

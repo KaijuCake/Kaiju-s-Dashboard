@@ -313,6 +313,38 @@ pub fn preview_mode(
 }
 
 impl ModeChange {
+    pub(super) fn promote_observation(
+        &mut self,
+        current: &Snapshot,
+        trial: &mut Snapshot,
+    ) -> Result<(), String> {
+        // Caller has already matched the requested preview and confirmed
+        // its tiles. A verified capture owns the real target signal entry.
+        if !self.verified {
+            if !current.matches_full(current)? {
+                return Err(
+                    "Windows did not report complete preview timings. The preview cannot be kept."
+                        .into(),
+                );
+            }
+            self.verified = true;
+            *trial = current.clone();
+        }
+        Ok(())
+    }
+
+    fn matches_required_rate(
+        &self,
+        current: &Snapshot,
+        path: &DISPLAYCONFIG_PATH_INFO,
+    ) -> Result<bool, String> {
+        let Some(rate) = self.required_rate else {
+            return Ok(true);
+        };
+        let (_, target) = current.target(path)?;
+        Ok(same_rate(rate, target.targetVideoSignalInfo.vSyncFreq))
+    }
+
     pub(super) fn matches_trial(
         &self,
         current: &Snapshot,
@@ -323,14 +355,15 @@ impl ModeChange {
         }
         let current_path = current.find_route(self.selected)?;
         let trial_path = trial.find_route(self.selected)?;
+        // Always require the actual physical signal entry, even if the
+        // requested refresh changed and no original fractional rate is pinned.
+        // A nominal GDI label alone cannot establish a verified rollback anchor.
+        current.target(current_path)?;
         if current_mode(current, current_path)? != self.requested {
             return Ok(false);
         }
-        if let Some(rate) = self.required_rate {
-            let (_, current_target) = current.target(current_path)?;
-            if !same_rate(rate, current_target.targetVideoSignalInfo.vSyncFreq) {
-                return Ok(false);
-            }
+        if !self.matches_required_rate(current, current_path)? {
+            return Ok(false);
         }
         // For a verified trial we guard the selected timing exactly (including
         // numerator/denominator). Other monitors may change their refresh while
@@ -384,71 +417,64 @@ impl ModeChange {
         if !current.same_routes(original) || !current.same_routes(trial) {
             return Err("The connected displays changed. Review Windows Display settings; the dashboard will not overwrite an unrelated topology.".into());
         }
-        if self.verified {
-            // The complete observed trial is our rollback anchor.
-            if !current.matches(trial)?
-                || !current.target_matches(
-                    current.find_route(self.selected)?,
-                    trial,
-                    trial.find_route(self.selected)?,
-                )?
+        for path in &current.paths {
+            // Preserve immediate-driver correction policy: the selected
+            // source may not yet have a readable mode table. All unrelated
+            // routes still have to prove original signal + known positions.
+            if route(path) == self.selected && immediate_driver_correction && !self.verified {
+                continue;
+            }
+            let before = original.find_route(route(path))?;
+            let predicted = trial.find_route(route(path))?;
+            let (_, source) = current.source(path)?;
+            let (_, old) = original.source(before)?;
+            let (_, proposed) = trial.source(predicted)?;
+            let at_known_position = [old.position, proposed.position]
+                .iter()
+                .any(|p| (p.x, p.y) == (source.position.x, source.position.y));
+
+            if route(path) == self.selected {
+                // Every delayed retry needs actual known evidence.
+                let original_signal = (source.width, source.height, source.pixelFormat)
+                    == (old.width, old.height, old.pixelFormat)
+                    && current.target_matches(path, original, before)?;
+                let requested_signal = if original_signal {
+                    // A partial restore may already have recovered the exact
+                    // old selected signal while another position remains at
+                    // the verified preview. No GDI requery is needed here.
+                    false
+                } else if (source.width, source.height, source.pixelFormat)
+                    != (proposed.width, proposed.height, proposed.pixelFormat)
+                {
+                    false
+                } else if self.verified {
+                    current.target_matches(path, trial, predicted)?
+                } else {
+                    // With no observed anchor, do not treat an arbitrary
+                    // timing of the same nominal GDI rate as our mode.
+                    let (_, target) = current.target(path)?;
+                    path.targetInfo.rotation == predicted.targetInfo.rotation
+                        && path.targetInfo.outputTechnology == predicted.targetInfo.outputTechnology
+                        && self.matches_required_rate(current, path)?
+                        && same_rate(
+                            target.targetVideoSignalInfo.vSyncFreq,
+                            predicted.targetInfo.refreshRate,
+                        )
+                        && current_mode(current, path)? == self.requested
+                };
+                if !at_known_position || !(original_signal || requested_signal) {
+                    return Err("The selected display changed during preview. Review Windows Display settings.".into());
+                }
+            } else if !at_known_position
+                || (source.width, source.height, source.pixelFormat)
+                    != (old.width, old.height, old.pixelFormat)
+                || path.targetInfo.rotation != before.targetInfo.rotation
+                || path.targetInfo.outputTechnology != before.targetInfo.outputTechnology
             {
                 return Err(
-                    "The display mode changed during preview. Review Windows Display settings."
+                    "An unrelated display changed during preview. Review Windows Display settings."
                         .into(),
                 );
-            }
-        } else {
-            // A failed initial verification may mean the driver adjusted just
-            // the selected target. Every other source must still have its
-            // original dimensions, rotation and original OR requested position.
-            // A concurrent refresh change is preserved via the current target
-            // table, never restored from the old one.
-            for path in &current.paths {
-                if route(path) == self.selected {
-                    // The immediate post-apply recapture can safely repair a
-                    // driver-adjusted version of just this target. A delayed
-                    // rollback after a failed capture must also identify the
-                    // target's original or requested mode, as an external app
-                    // may have edited it while the confirmation was open.
-                    if !immediate_driver_correction {
-                        let before = original.find_route(self.selected)?;
-                        let predicted = trial.find_route(self.selected)?;
-                        let (_, now) = current.source(path)?;
-                        let (_, old) = original.source(before)?;
-                        let (_, intended) = trial.source(predicted)?;
-                        let known_position = [old.position, intended.position]
-                            .iter()
-                            .any(|p| (p.x, p.y) == (now.position.x, now.position.y));
-                        let original_signal = (now.width, now.height, now.pixelFormat)
-                            == (old.width, old.height, old.pixelFormat)
-                            && current.target_matches(path, original, before)?;
-                        let requested_signal = (now.width, now.height, now.pixelFormat)
-                            == (intended.width, intended.height, intended.pixelFormat)
-                            && path.targetInfo.rotation == predicted.targetInfo.rotation
-                            && current_mode(&current, path)? == self.requested;
-                        if !known_position || !(original_signal || requested_signal) {
-                            return Err("The selected display changed after an unverified preview. Review Windows Display settings.".into());
-                        }
-                    }
-                    continue;
-                }
-                let before = original.find_route(route(path))?;
-                let predicted = trial.find_route(route(path))?;
-                let (_, source) = current.source(path)?;
-                let (_, old) = original.source(before)?;
-                let (_, proposed) = trial.source(predicted)?;
-                let at_known_position = [old.position, proposed.position]
-                    .iter()
-                    .any(|p| p.x == source.position.x && p.y == source.position.y);
-                if !at_known_position
-                    || (source.width, source.height, source.pixelFormat)
-                        != (old.width, old.height, old.pixelFormat)
-                    || path.targetInfo.rotation != before.targetInfo.rotation
-                    || path.targetInfo.outputTechnology != before.targetInfo.outputTechnology
-                {
-                    return Err("An unrelated display changed during preview. Review Windows Display settings.".into());
-                }
             }
         }
         Ok(false)
@@ -893,6 +919,47 @@ mod tests {
             change.check_restore(&original, &original, &observed, false),
             Ok(true)
         );
+        // An immediate repair may have restored the selected signal
+        // but left the other display at its previously verified position.
+        // Exact old and exact observed signals with known positions are
+        // attributable; a third timing/position must still be refused.
+        let mut partial_restore = original.clone();
+        partial_restore.modes[2].Anonymous.sourceMode.position.x = 1440;
+        assert_eq!(
+            change.check_restore(&partial_restore, &original, &observed, false),
+            Ok(false)
+        );
+        let mut partial_other = observed.clone();
+        partial_other.modes[2].Anonymous.sourceMode.position.x = 1920;
+        assert_eq!(
+            change.check_restore(&partial_other, &original, &observed, false),
+            Ok(false)
+        );
+        let mut third_timing = observed.clone();
+        third_timing.modes[1]
+            .Anonymous
+            .targetMode
+            .targetVideoSignalInfo
+            .vSyncFreq
+            .Numerator = 60;
+        third_timing.modes[1]
+            .Anonymous
+            .targetMode
+            .targetVideoSignalInfo
+            .vSyncFreq
+            .Denominator = 1;
+        assert!(
+            change
+                .check_restore(&third_timing, &original, &observed, false)
+                .is_err()
+        );
+        let mut third_position = observed.clone();
+        third_position.modes[2].Anonymous.sourceMode.position.x = 1600;
+        assert!(
+            change
+                .check_restore(&third_position, &original, &observed, false)
+                .is_err()
+        );
         let mut external = observed.clone();
         external.modes[0].Anonymous.sourceMode.width = 1280;
         assert!(
@@ -909,7 +976,7 @@ mod tests {
         );
 
         // Both UI verification/Keep paths reject before any native IO.
-        let layout = Layout {
+        let mut layout = Layout {
             original,
             trial: observed,
             mode: Some(change),
@@ -921,14 +988,128 @@ mod tests {
                 .unwrap_err()
                 .contains("Rollback is pending")
         );
-        assert!(layout.save_trial().unwrap_err().contains("cannot be saved"));
+        assert!(
+            layout
+                .save_trial(Instant::now(), &AtomicBool::new(false))
+                .unwrap_err()
+                .contains("cannot be saved")
+        );
+    }
+
+    #[test]
+    fn later_complete_capture_pins_exact_mode_and_fractional_rate() {
+        let original = example_snapshot();
+        let mut predicted = original.clone();
+        predicted.omit_target_mode(0).unwrap();
+        let mut change = ModeChange {
+            selected: route(&original.paths[0]),
+            requested: DisplayMode {
+                width: 1920,
+                height: 1080,
+                refresh_hz: 60,
+                rotation: 0,
+            },
+            required_rate: Some(DISPLAYCONFIG_RATIONAL {
+                Numerator: 60_000,
+                Denominator: 1001,
+            }),
+            verified: false,
+        };
+        let incomplete = predicted.clone();
+        assert!(
+            change
+                .promote_observation(&incomplete, &mut predicted)
+                .is_err()
+        );
+        assert!(!change.verified);
+        change
+            .promote_observation(&original, &mut predicted)
+            .unwrap();
+        assert!(change.verified);
+        assert!(predicted.matches_full(&original).unwrap());
+        assert!(
+            change
+                .matches_required_rate(&original, &original.paths[0])
+                .unwrap()
+        );
+        let mut normalized_to_different_rate = original.clone();
+        normalized_to_different_rate.modes[1]
+            .Anonymous
+            .targetMode
+            .targetVideoSignalInfo
+            .vSyncFreq
+            .Numerator = 60;
+        normalized_to_different_rate.modes[1]
+            .Anonymous
+            .targetMode
+            .targetVideoSignalInfo
+            .vSyncFreq
+            .Denominator = 1;
+        assert!(
+            !change
+                .matches_required_rate(
+                    &normalized_to_different_rate,
+                    &normalized_to_different_rate.paths[0]
+                )
+                .unwrap()
+        );
+        change
+            .promote_observation(&normalized_to_different_rate, &mut predicted)
+            .unwrap();
+        assert!(
+            predicted.matches_full(&original).unwrap(),
+            "a verified anchor must never be replaced"
+        );
+    }
+
+    #[test]
+    fn unverified_rollback_rejects_a_different_fractional_rate_before_gdi_query() {
+        let original = example_snapshot();
+        let mut predicted = original.clone();
+        predicted.modes[0].Anonymous.sourceMode.width = 1440;
+        predicted.omit_target_mode(0).unwrap();
+        let mut external = original.clone();
+        external.modes[0].Anonymous.sourceMode.width = 1440;
+        external.modes[1]
+            .Anonymous
+            .targetMode
+            .targetVideoSignalInfo
+            .vSyncFreq
+            .Numerator = 60;
+        external.modes[1]
+            .Anonymous
+            .targetMode
+            .targetVideoSignalInfo
+            .vSyncFreq
+            .Denominator = 1;
+        let change = ModeChange {
+            selected: route(&original.paths[0]),
+            requested: DisplayMode {
+                width: 1440,
+                height: 1080,
+                refresh_hz: 60,
+                rotation: 0,
+            },
+            required_rate: Some(DISPLAYCONFIG_RATIONAL {
+                Numerator: 60_000,
+                Denominator: 1001,
+            }),
+            verified: false,
+        };
+        // Different actual rate, same possible nominal 60 Hz label. The
+        // exact rational check rejects without invoking Windows GDI.
+        assert!(
+            change
+                .check_restore(&external, &original, &predicted, false)
+                .is_err()
+        );
     }
 
     #[test]
     fn failed_unverified_preview_cannot_be_persisted() {
         let original = example_snapshot();
         let trial = original.clone();
-        let change = Layout {
+        let mut change = Layout {
             original,
             trial,
             mode: None,
@@ -943,7 +1124,7 @@ mod tests {
         );
         assert!(
             change
-                .save_trial()
+                .save_trial(Instant::now(), &AtomicBool::new(false))
                 .unwrap_err()
                 .contains("Mock driver apply error")
         );

@@ -17,13 +17,13 @@ This is an unsigned beta, so Windows may show a publisher warning. Review the so
 
 ### Displays
 - Arrange active extended monitors using the proportional setup map, including portrait, mixed sizes and negative desktop coordinates. Drag a tile, then preview it. Tab to the map and use Space to select, arrow keys to nudge, or Ctrl+arrow to move to another connected edge.
-- Save named arrangements and restore them by shortcut; make a selected display primary. Profiles match physical monitor identity, not an unstable Windows display number. Currently restoration is limited to the same active displays and saved dimensions. Use Windows Display Settings to enable or disable screens, then load or save the matching profile.
+- Save named arrangements and restore them by shortcut. Select a monitor on the display map and click **Make primary**, then Keep or Revert within 15 seconds. Profiles match physical monitor identity, not an unstable Windows display number. Currently restoration is limited to the same active displays and saved dimensions. Use Windows Display Settings to enable or disable screens, then load or save the matching profile.
 - Select from driver-reported size, refresh-rate and rotation combinations. Unsupported, duplicated or no-longer-active displays are rejected. Fractional refresh rates are shown using Windows' nominal integer-Hz labels; the driver must validate an exact requested mode.
 - All arrangement, primary and mode changes are temporary until explicitly kept within 15 seconds. Revert, a timeout or closing the dashboard attempts to restore the original configuration. If Windows changes the topology independently, the dashboard refuses to overwrite unrelated settings and directs you to Windows Display Settings.
 
 ### Monitor controls
 - Adjust supported monitor hardware brightness, contrast and speaker gain. Integrated panel brightness works where Windows exposes it.
-- Shift all supported brightness levels together while preserving their relative differences; limits constrain the whole group. Save and restore named hardware settings presets by physical monitor identity. Unavailable devices/settings are not changed; individual errors and actual values are reported.
+- Shift all supported brightness levels together from fresh hardware readings; a shared limit constrains the group, and actual monitor rounding is reported. Save and restore named hardware settings presets by physical monitor identity. Unavailable devices/settings are not changed; individual errors and actual values are reported.
 - Load input source and color preset options on demand. Only readable, firmware-advertised choices are offered. Switching inputs is never automatic: it can lose the screen or software connection, so confirm the specific change and be ready to use the monitor's physical input menu to return. Color changes have readback verification.
 
 ### Windows audio
@@ -39,7 +39,7 @@ This is an unsigned beta, so Windows may show a publisher warning. Review the so
 
 While the dashboard is running (including in the tray):
 
-- **Ctrl+Alt+Shift+1–9:** preview the saved arrangement in the corresponding slot.
+- **Ctrl+Alt+Shift+1–9:** preview the saved arrangement in the corresponding slot. Empty slots do not reserve a global shortcut.
 - **Ctrl+Alt+Shift+P:** preview making the selected display primary.
 - **Ctrl+Alt+Shift+F7 / F8:** dim or brighten supported monitors together by ten percentage points, subject to group limits.
 
@@ -47,7 +47,7 @@ Use the shortcut controls in the Displays section to reassign or disable binding
 
 The dashboard has a taskbar button when open and a notification-area icon for background access. Minimize to retain its taskbar button; close to hide in the tray. Right-click the tray icon and choose **Quit** to exit completely. Launching while the previous instance is starting or exiting retries briefly rather than opening a second dashboard.
 
-A calmer, system-aware display deck uses a readable physical setup map, consistent native typography, explicitly selected pages, and semantic light/dark/contrast-theme colors. The [dashboard design system](docs/UI_DESIGN_SYSTEM.md) defines the shared four-DIP spacing foundation, responsive grid, hierarchy, accessibility and control-state rules. Scrolling uses a clipped native content panel and moves the content as a group rather than relaying out every control on every wheel or thumb movement. The tab bar and status remain visible, and monitor changes stay on the hardware worker.
+A calmer, system-aware display deck uses a readable physical setup map, consistent native typography, explicitly selected pages, and semantic light/dark/contrast-theme colors. The [dashboard design system](docs/UI_DESIGN_SYSTEM.md) defines the shared four-DIP spacing foundation, responsive grid, hierarchy, accessibility and control-state rules. Scrolling uses a clipped native content panel and moves the content as a group rather than relaying out every control on every wheel or thumb movement. The navigation and status remain visible; when a long diagnostic exceeds the fixed footer, Details presents the full text. Monitor changes stay on the hardware worker.
 
 Support depends on monitor firmware, GPU, driver and connection. Enable DDC/CI in the monitor's own menu if available. Windows audio and arrangement controls do not depend on DDC/CI. Slow monitor operations run off the UI thread; slider changes are coalesced to reduce hardware requests. Settings presets and layout profiles are stored locally under `%LOCALAPPDATA%\KaijusDashboard` with no cloud sync.
 

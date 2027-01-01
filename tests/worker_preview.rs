@@ -56,7 +56,13 @@ mod logitech_windows {
         *ERROR.lock().unwrap() = None;
         *NOTE.lock().unwrap() = None;
     }
-    pub fn scan(_: &[PeripheralDevice]) -> Result<(Vec<PeripheralDevice>, Option<String>), String> {
+    pub fn scan(
+        _: &[PeripheralDevice],
+        active: &dyn Fn() -> bool,
+    ) -> Result<(Vec<PeripheralDevice>, Option<String>), String> {
+        if !active() {
+            return Err("Peripheral scan canceled".into());
+        }
         SCANS.fetch_add(1, SeqCst);
         if let Some(error) = ERROR.lock().unwrap().clone() {
             Err(error)
@@ -88,7 +94,10 @@ mod peripheral_windows {
         FAIL_SCAN.store(0, SeqCst);
         DEVICES.lock().unwrap().clear();
     }
-    pub fn scan() -> Result<Vec<PeripheralDevice>, String> {
+    pub fn scan(active: &dyn Fn() -> bool) -> Result<Vec<PeripheralDevice>, String> {
+        if !active() {
+            return Err("Peripheral scan canceled".into());
+        }
         let scan = SCANS.fetch_add(1, SeqCst) + 1;
         let _g = GATE.lock().unwrap();
         let result = if FAIL.load(SeqCst) || FAIL_SCAN.load(SeqCst) == scan {
@@ -132,6 +141,7 @@ mod profiles {
     }
 }
 mod presets {
+    pub use crate::preset_impl::{BatchResult, shift_brightness};
     pub struct PresetStore(crate::preset_impl::PresetStore);
     impl PresetStore {
         pub fn load_default() -> Result<Self, String> {
@@ -154,10 +164,11 @@ mod layout {
     use crate::model::{DisplayPosition, DisplayTile};
     use std::sync::{
         Mutex,
-        atomic::{AtomicUsize, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
     };
     pub static APPLIED: AtomicUsize = AtomicUsize::new(0);
     pub static SAVED: AtomicUsize = AtomicUsize::new(0);
+    pub static SAVE_DEADLINE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     pub static RESTORED: AtomicUsize = AtomicUsize::new(0);
     pub static READ_MODES: AtomicUsize = AtomicUsize::new(0);
     pub static PREVIEW_MAPS: AtomicUsize = AtomicUsize::new(0);
@@ -167,6 +178,7 @@ mod layout {
         for n in [&APPLIED, &SAVED, &RESTORED, &READ_MODES, &PREVIEW_MAPS] {
             n.store(0, SeqCst);
         }
+        *SAVE_DEADLINE.lock().unwrap() = None;
         *TILES.lock().unwrap() = vec![
             DisplayTile {
                 device_name: "DISPLAY1".into(),
@@ -214,7 +226,15 @@ mod layout {
         rotation: 90,
     };
     impl Layout {
-        pub fn save_trial(&self) -> Result<(), String> {
+        pub fn save_trial(
+            &self,
+            deadline: std::time::Instant,
+            stopping: &AtomicBool,
+        ) -> Result<(), String> {
+            if std::time::Instant::now() >= deadline || stopping.load(SeqCst) {
+                return Err("Mock confirmation timed out or dashboard closing".into());
+            }
+            *SAVE_DEADLINE.lock().unwrap() = Some(deadline);
             SAVED.fetch_add(1, SeqCst);
             Ok(())
         }
@@ -222,7 +242,7 @@ mod layout {
             RESTORED.fetch_add(1, SeqCst);
             Ok(())
         }
-        pub fn preview_map(&self) -> Result<Vec<DisplayTile>, String> {
+        pub fn preview_map(&mut self) -> Result<Vec<DisplayTile>, String> {
             PREVIEW_MAPS.fetch_add(1, SeqCst);
             display_map()
         }
@@ -319,6 +339,32 @@ mod monitors {
         SCANS.fetch_add(1, SeqCst);
         LOG.lock().unwrap().push("scan".into());
         Ok(DEVICES.lock().unwrap().clone())
+    }
+    pub fn list_brightness() -> Result<Vec<Monitor>, String> {
+        LOG.lock().unwrap().push("brightness-scan".into());
+        Ok(DEVICES
+            .lock()
+            .unwrap()
+            .iter()
+            .cloned()
+            .map(|mut m| {
+                m.volume = None;
+                m.contrast = None;
+                m
+            })
+            .collect())
+    }
+    pub fn set_linked_brightness(id: &str, before: u8, percent: u8) -> Result<u8, String> {
+        let current = DEVICES
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|m| m.id == id)
+            .and_then(|m| m.brightness);
+        if current != Some(before) {
+            return Err("Mock brightness changed externally".into());
+        }
+        set(id, Setting::Brightness, percent)
     }
     pub fn set(id: &str, setting: Setting, percent: u8) -> Result<u8, String> {
         WRITES.fetch_add(1, SeqCst);
@@ -550,10 +596,15 @@ mod tests {
         }
         panic!("worker did not deliver expected event");
     }
-    fn start(w: &Worker, command: Command) {
+    fn start(w: &Worker, command: Command) -> Instant {
         w.submit(command);
-        await_event(w, 3000, |x| matches!(x, Event::LayoutPending { .. }));
+        let Event::LayoutPending { deadline } =
+            await_event(w, 3000, |x| matches!(x, Event::LayoutPending { .. }))
+        else {
+            unreachable!("matched layout pending event");
+        };
         await_event(w, 3000, |x| matches!(x, Event::DisplayMap(Ok(_))));
+        deadline
     }
     fn arrange() -> Command {
         Command::Arrange {
@@ -584,7 +635,7 @@ mod tests {
         w.submit(Command::Refresh);
         await_event(&w, 3000, |x| matches!(x, Event::DisplayMap(Ok(_))));
         await_event(&w, 3000, |x| matches!(x, Event::Monitors(_)));
-        start(&w, arrange());
+        let deadline = start(&w, arrange());
         assert_eq!(layout::APPLIED.load(SeqCst), 1);
         assert_eq!(layout::SAVED.load(SeqCst), 0);
         w.submit(Command::Refresh);
@@ -605,6 +656,7 @@ mod tests {
         await_event(&w, 3000, |x| matches!(x, Event::LayoutFinished(Ok(()))));
         await_event(&w, 3000, |x| matches!(x, Event::Monitors(_)));
         assert_eq!(layout::SAVED.load(SeqCst), 1);
+        assert_eq!(*layout::SAVE_DEADLINE.lock().unwrap(), Some(deadline));
         assert_eq!(layout::RESTORED.load(SeqCst), 0);
         assert_eq!(monitors::SCANS.load(SeqCst), 2);
     }
@@ -998,6 +1050,109 @@ mod tests {
         assert_eq!(monitors::SCANS.load(SeqCst), 0);
     }
     #[test]
+    fn linked_brightness_plans_from_live_levels_after_pending_writes() {
+        let _f = Fixture::new();
+        let w = Worker::new(|| {});
+        // Actual hardware changed outside the dashboard since its cached
+        // inventory. One earlier queued individual write must flush first.
+        monitors::DEVICES.lock().unwrap()[1].brightness = Some(45);
+        set(&w, "A", 90, 1);
+        w.submit(Command::ShiftBrightness {
+            expected: vec![
+                ("a".into(), "display1".into()),
+                ("B".into(), "DISPLAY2".into()),
+            ],
+            delta: 20,
+        });
+        let event = await_event(&w, 3000, |event| {
+            matches!(event, Event::LinkedBrightness(_))
+        });
+        let Event::LinkedBrightness(Ok((current, batch))) = event else {
+            panic!("linked brightness should return fresh hardware reads");
+        };
+        assert_eq!(
+            (current[0].brightness, current[1].brightness),
+            (Some(90), Some(45))
+        );
+        assert_eq!(batch.applied_delta, Some(10));
+        assert_eq!(
+            batch
+                .results
+                .iter()
+                .map(|r| r.result.clone().unwrap())
+                .collect::<Vec<_>>(),
+            vec![100, 55]
+        );
+        assert_eq!(
+            *monitors::LOG.lock().unwrap(),
+            vec![
+                "write:A:Brightness:90",
+                "brightness-scan",
+                "write:A:Brightness:100",
+                "write:B:Brightness:55"
+            ]
+        );
+        assert_eq!(
+            monitors::SCANS.load(SeqCst),
+            0,
+            "must not refresh contrast/volume"
+        );
+        let writes = monitors::WRITES.load(SeqCst);
+        w.submit(Command::ShiftBrightness {
+            expected: vec![
+                ("A".into(), "DISPLAY1".into()),
+                ("B".into(), "DISPLAY2".into()),
+            ],
+            delta: 10,
+        });
+        let Event::LinkedBrightness(Ok((_, limited))) = await_event(&w, 3000, |event| {
+            matches!(event, Event::LinkedBrightness(_))
+        }) else {
+            panic!("linked group at upper bound should remain unchanged");
+        };
+        assert_eq!(limited.applied_delta, Some(0));
+        assert_eq!(
+            monitors::WRITES.load(SeqCst),
+            writes,
+            "zero common delta must not poll/write controls repeatedly"
+        );
+    }
+
+    #[test]
+    fn linked_brightness_rejects_new_inventory_and_preview_without_writes() {
+        let _f = Fixture::new();
+        let w = Worker::new(|| {});
+        let expected = vec![
+            ("A".into(), "DISPLAY1".into()),
+            ("B".into(), "DISPLAY2".into()),
+        ];
+        monitors::DEVICES.lock().unwrap()[1].device_name = "NEW-DISPLAY".into();
+        w.submit(Command::ShiftBrightness {
+            expected: expected.clone(),
+            delta: -10,
+        });
+        await_event(&w, 3000, |event| {
+            matches!(event, Event::LinkedBrightness(Err(_)))
+        });
+        assert_eq!(monitors::WRITES.load(SeqCst), 0);
+        assert_eq!(*monitors::LOG.lock().unwrap(), vec!["brightness-scan"]);
+        start(&w, arrange());
+        w.submit(Command::ShiftBrightness {
+            expected,
+            delta: -10,
+        });
+        await_event(&w, 3000, |event| {
+            matches!(event, Event::LinkedBrightness(Err(_)))
+        });
+        assert_eq!(monitors::WRITES.load(SeqCst), 0);
+        assert_eq!(*monitors::LOG.lock().unwrap(), vec!["brightness-scan"]);
+        w.submit(Command::RevertLayout);
+        await_event(&w, 3000, |event| {
+            matches!(event, Event::LayoutFinished(Ok(())))
+        });
+    }
+
+    #[test]
     fn color_preset_reads_only_affected_monitor_before_unlocking_controls() {
         let _f = Fixture::new();
         let w = Worker::new(|| {});
@@ -1137,6 +1292,41 @@ mod tests {
     }
 
     #[test]
+    fn incidental_refresh_audio_snapshot_cannot_complete_a_dedicated_read() {
+        let _f = Fixture::new();
+        let w = Worker::new(|| {});
+        // Let Refresh publish its older audio inventory, then deliberately
+        // block monitor enumeration before the newer ReadAudio is serviced.
+        let monitor_gate = monitors::DEVICES.lock().unwrap();
+        w.submit(Command::Refresh);
+        wait_until(|| monitors::SCANS.load(SeqCst) == 1);
+        w.submit(Command::ReadAudio);
+        let old = await_event(&w, 3000, |event| {
+            matches!(event, Event::Audio(_) | Event::AudioFromRefresh(_))
+        });
+        assert!(matches!(old, Event::AudioFromRefresh(Ok(ref devices))
+            if devices[0].volume == 50 && devices[0].is_default));
+        assert_eq!(audio::SCANS.load(SeqCst), 1);
+
+        // Model a Windows-side output/volume change while the dedicated
+        // request is still pending. Its completion must remain distinct.
+        {
+            let mut devices = audio::DEVICES.lock().unwrap();
+            devices[0].volume = 62;
+            devices[0].is_default = false;
+            devices[1].is_default = true;
+        }
+        drop(monitor_gate);
+        let current = await_event(&w, 3000, |event| {
+            matches!(event, Event::Audio(_) | Event::AudioFromRefresh(_))
+        });
+        assert!(matches!(current, Event::Audio(Ok(ref devices))
+            if devices[0].volume == 62 && !devices[0].is_default && devices[1].is_default));
+        assert_eq!(audio::SCANS.load(SeqCst), 2);
+        assert!(audio::MUTATIONS.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn one_worker_wake_per_undrained_burst_and_bounded_continuations_rearm() {
         let _f = Fixture::new();
         let wakes = std::sync::Arc::new(AtomicUsize::new(0));
@@ -1168,7 +1358,7 @@ mod tests {
         assert!(more);
         assert!(matches!(
             first.as_slice(),
-            [Event::Audio(Ok(_)), Event::DisplayMap(Ok(_))]
+            [Event::AudioFromRefresh(Ok(_)), Event::DisplayMap(Ok(_))]
         ));
         let (second, more) = w.take_events(2);
         assert!(more);
@@ -1273,6 +1463,8 @@ mod tests {
             }
         ));
         assert_eq!(peripheral_windows::SCANS.load(SeqCst), 2);
+        // Superseded inventory completed, but must not launch Logitech HID++.
+        assert_eq!(logitech_windows::SCANS.load(SeqCst), 1);
         w.submit(Command::ReadPeripherals { generation: 300 });
         w.submit(Command::ReadPeripherals { generation: 301 });
         let event = await_event(&w, 3000, |e| matches!(e, Event::Peripherals { .. }));
@@ -1445,6 +1637,8 @@ mod tests {
         ));
         assert_eq!(peripheral_windows::SCANS.load(SeqCst), 2);
         assert_eq!(peripheral_windows::FINISHED.load(SeqCst), 2);
+        // Generation reuse does not authorize the old scan's next provider.
+        assert_eq!(logitech_windows::SCANS.load(SeqCst), 1);
         peripheral_windows::FAIL.store(true, SeqCst);
         w.submit(Command::ReadPeripherals { generation: 3 });
         let event = await_event(&w, 3000, |e| matches!(e, Event::Peripherals { .. }));

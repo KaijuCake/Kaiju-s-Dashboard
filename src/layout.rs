@@ -1,6 +1,9 @@
-use std::{io, mem::size_of, ptr::null_mut};
+use std::{io, mem::size_of, ptr::null_mut, sync::atomic::AtomicBool, time::Instant};
 
 use crate::model::{DisplayPosition, DisplayTile};
+
+#[path = "layout_confirmation.rs"]
+mod confirmation;
 
 #[path = "layout_geometry.rs"]
 mod geometry;
@@ -133,7 +136,7 @@ impl Layout {
         })
     }
 
-    pub fn preview_map(&self) -> Result<Vec<DisplayTile>, String> {
+    pub fn preview_map(&mut self) -> Result<Vec<DisplayTile>, String> {
         if let Some(error) = &self.apply_error {
             // The existing DisplayMap error path leaves map_fresh false,
             // disables Keep, and displays our message with the countdown.
@@ -146,7 +149,20 @@ impl Layout {
         if !self.matches_trial(&current)? {
             return Err("Windows changed the arrangement during preview. The dashboard cannot safely save or restore an unrelated layout.".into());
         }
-        current.tiles()
+        if !current.matches_full(&current)? {
+            return Err(
+                "Windows did not report complete preview timings. The preview cannot be kept."
+                    .into(),
+            );
+        }
+        let tiles = current.tiles()?;
+        if let Some(change) = self.mode.as_mut() {
+            // An initially transient capture may have left only a predicted
+            // target table. Once a subsequent complete verified observation
+            // is available, pin its exact signals for Keep/Revert.
+            change.promote_observation(&current, &mut self.trial)?;
+        }
+        Ok(tiles)
     }
 
     fn matches_trial(&self, current: &Snapshot) -> Result<bool, String> {
@@ -204,15 +220,35 @@ impl Layout {
         }
     }
 
-    pub fn save_trial(&self) -> Result<(), String> {
+    pub fn save_trial(&self, deadline: Instant, stopping: &AtomicBool) -> Result<(), String> {
         self.check_persistable()?;
-        let current = Snapshot::capture()?;
-        if !self.matches_trial(&current)? {
-            return Err("The display arrangement changed during the trial. Open Windows Display settings to review it.".into());
-        }
-        current.set(
-            SDC_APPLY | SDC_SAVE_TO_DATABASE,
-            "save the display arrangement",
+        confirmation::commit_before(
+            deadline,
+            stopping,
+            Instant::now,
+            || {
+                let current = Snapshot::capture()?;
+                if !self.matches_trial(&current)? || !current.matches_full(&current)? {
+                    return Err("The display arrangement changed during the trial or its timings are incomplete. Open Windows Display settings to review it.".into());
+                }
+                // Revalidate the complete live configuration before saving.
+                // Keep may involve a slow native mode query, during which
+                // a hotplug or another app could change a selected signal.
+                current.set(
+                    SDC_VALIDATE,
+                    "validate the display arrangement before saving",
+                )?;
+                if !Snapshot::capture()?.matches_full(&current)? {
+                    return Err("Windows changed display modes during confirmation. The preview was not saved.".into());
+                }
+                Ok(current)
+            },
+            |current| {
+                current.set(
+                    SDC_APPLY | SDC_SAVE_TO_DATABASE,
+                    "save the display arrangement",
+                )
+            },
         )
     }
 }

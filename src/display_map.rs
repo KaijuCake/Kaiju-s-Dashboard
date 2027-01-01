@@ -289,7 +289,7 @@ impl State {
                 self.selection_caption(tile)
             );
         }
-        "Drag a display to move it. Tab to the map, then Space to choose; Ctrl+arrow moves to another edge.".into()
+        "Select a display to make it primary, or drag to arrange it. Space selects; Ctrl+arrow moves to another edge.".into()
     }
 }
 
