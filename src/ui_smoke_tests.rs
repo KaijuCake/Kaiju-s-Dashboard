@@ -12,6 +12,30 @@ use std::cell::{Cell, Ref, RefMut};
 use std::sync::mpsc::{Receiver, Sender};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SetActiveWindow, SetFocus};
 
+// CI desktop may be ~1024px wide. Allow this fixture HWND to extend
+// offscreen for real larger client geometry. Preserve production minimums;
+// no physical display, work area or other HWND is changed.
+unsafe extern "system" fn mock_wide_window(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    id: usize,
+    _data: usize,
+) -> LRESULT {
+    unsafe {
+        let result = DefSubclassProc(hwnd, msg, wparam, lparam);
+        if msg == WM_GETMINMAXINFO && lparam != 0 {
+            let info = &mut *(lparam as *mut MINMAXINFO);
+            info.ptMaxTrackSize.x = info.ptMaxTrackSize.x.max(4096);
+            info.ptMaxTrackSize.y = info.ptMaxTrackSize.y.max(4096);
+        } else if msg == WM_NCDESTROY {
+            RemoveWindowSubclass(hwnd, Some(mock_wide_window), id);
+        }
+        result
+    }
+}
+
 struct Fixture {
     hwnd: HWND,
     state: Box<RefCell<Dashboard>>,
@@ -96,6 +120,11 @@ impl Fixture {
                 hwnd,
                 GWLP_USERDATA,
                 (&*state as *const RefCell<Dashboard>) as isize,
+            );
+            assert_ne!(
+                SetWindowSubclass(hwnd, Some(mock_wide_window), 0x4b57, 0),
+                0,
+                "mock large-window test constraints"
             );
             {
                 let mut dashboard = state.borrow_mut();
@@ -398,6 +427,26 @@ fn verify_native_slider_keyboard(f: &Fixture, track: HWND, id: &str) {
 
     // Exercise the real common-control thumb hit rectangle and its native
     // window proc. These are messages to our own mock HWND, not global input.
+    // Re-reveal after the final readback, because a prior notification can
+    // reflow the canvas. The native thumb and channel must be fully inside
+    // the actual clipped viewport before exercising them.
+    f.dashboard_mut().reveal_focus(track);
+    f.pump();
+    assert_visible(track);
+    assert_ne!(unsafe { IsWindowEnabled(track) }, 0);
+    let view = f.dashboard().view;
+    let visible = relative_rect(track, view);
+    let viewport = client_rect(view);
+    let client = client_rect(track);
+    assert!(
+        visible.0 >= 0
+            && visible.1 >= 0
+            && visible.2 <= viewport.right
+            && visible.3 <= viewport.bottom,
+        "native drag fixture thumb is clipped: track {visible:?}, viewport {}x{}",
+        viewport.right,
+        viewport.bottom
+    );
     let mut thumb = RECT::default();
     let mut channel = RECT::default();
     unsafe {
@@ -416,21 +465,49 @@ fn verify_native_slider_keyboard(f: &Fixture, track: HWND, id: &str) {
     }
     assert!(thumb.right > thumb.left && thumb.bottom > thumb.top);
     assert!(channel.right > channel.left);
+    let thumb_tuple = (thumb.left, thumb.top, thumb.right, thumb.bottom);
+    let channel_tuple = (channel.left, channel.top, channel.right, channel.bottom);
+    assert!(
+        thumb.left >= 0
+            && thumb.top >= 0
+            && thumb.right <= client.right
+            && thumb.bottom <= client.bottom,
+        "native thumb rectangle outside track client: {thumb_tuple:?}, {}x{}",
+        client.right,
+        client.bottom
+    );
+    eprintln!(
+        "Native drag fixture: track {visible:?} viewport {}x{}, client {}x{}, thumb {thumb_tuple:?}, channel {channel_tuple:?}",
+        viewport.right, viewport.bottom, client.right, client.bottom
+    );
+
     let point =
         |x: i32, y: i32| -> isize { (x as u16 as usize | ((y as u16 as usize) << 16)) as isize };
     let y = (thumb.top + thumb.bottom) / 2;
     let start = point((thumb.left + thumb.right) / 2, y);
     let middle = point((channel.left + channel.right) / 2, y);
     f.drain_commands();
-    unsafe {
+    // Deliver this pointer gesture in one synchronous own-HWND transaction.
+    // A message queue pump *while the native thumb still holds capture* can
+    // dispatch unrelated desktop-origin mouse movement on a Windows runner
+    // and invalidate a synthetic pointer path. Query real control position
+    // and its synchronous parent notifications before releasing; then pump.
+    let (capture_down, capture_move, dragged) = unsafe {
         SendMessageW(track, WM_LBUTTONDOWN, 1, start);
+        let capture_down = GetCapture() == track;
         SendMessageW(track, WM_MOUSEMOVE, 1, middle);
-    }
-    f.pump();
-    let dragged = track_value(track);
+        (capture_down, GetCapture() == track, track_value(track))
+    };
+    eprintln!(
+        "Native drag fixture: captured on press {capture_down}, on move {capture_move}, immediate readback {dragged}"
+    );
+    assert!(
+        capture_down && capture_move,
+        "native thumb did not capture its own pointer gesture: down={capture_down}, move={capture_move}, thumb={thumb_tuple:?}, channel={channel_tuple:?}"
+    );
     assert!(
         (35..=65).contains(&dragged),
-        "native thumb did not drag to midpoint: {dragged}"
+        "native thumb did not drag to midpoint synchronously: {dragged}; thumb={thumb_tuple:?}, channel={channel_tuple:?}"
     );
     assert_eq!(
         full_control_text(f.dashboard().cards[0].sliders[0].value),
@@ -459,9 +536,18 @@ fn verify_native_slider_keyboard(f: &Fixture, track: HWND, id: &str) {
         .expect("drag did not target the selected mock brightness device");
     unsafe {
         SendMessageW(track, WM_LBUTTONUP, 0, middle);
+        assert_ne!(
+            GetCapture(),
+            track,
+            "native thumb did not release its pointer capture"
+        );
     }
     f.pump();
-    assert_eq!(track_value(track), dragged);
+    assert_eq!(
+        track_value(track),
+        dragged,
+        "released thumb readback changed after processing queued messages"
+    );
     assert!(
         !f.drain_commands()
             .iter()
@@ -1111,7 +1197,12 @@ fn native_dashboard_scroll_tabs_focus_and_mock_controls() {
     // Design-only checks run through the same real fixture and mocked worker.
     verify_device_page(&f);
     verify_batteryhub_page(&f);
+    verify_logitech_page(&f);
+    verify_native_device_selection(&f);
     verify_adaptive_design(&f);
+    verify_live_resize(&f);
+    verify_mock_taskbar_widget(&f);
+    verify_multi_widget_preview(&f);
     capture_design_previews(&f);
 
     // Escape/IDCANCEL is a hide operation, never the tray Quit command.
@@ -1398,7 +1489,13 @@ fn verify_fields(d: &Dashboard, dpi: u32) {
             }
         }
     }
-    for field in [d.devices.summary, d.devices.last_checked, d.devices.note] {
+    for field in [
+        d.devices.summary,
+        d.devices.last_checked,
+        d.devices.note,
+        d.devices.selection_status,
+        d.devices.widget_status,
+    ] {
         verify_wrapping_note(field, dpi);
     }
     for card in &d.devices.cards {
@@ -1406,16 +1503,30 @@ fn verify_fields(d: &Dashboard, dpi: u32) {
         verify_wrapping_note(card.battery, dpi);
         if unsafe { IsWindowVisible(card.frame) } != 0 {
             let frame = relative_rect(card.frame, d.content);
-            for handle in [Some(card.detail), Some(card.battery), card.bar]
-                .into_iter()
-                .flatten()
+            let mut rows = Vec::new();
+            for handle in [
+                Some(card.detail),
+                Some(card.battery),
+                card.bar,
+                Some(card.taskbar_toggle),
+            ]
+            .into_iter()
+            .flatten()
             {
                 let r = relative_rect(handle, d.content);
+                rows.push((handle, r));
                 assert!(
                     r.0 >= frame.0 && r.1 >= frame.1 && r.2 <= frame.2 && r.3 <= frame.3,
-                    "peripheral card label or progress outside its frame: {r:?} vs {frame:?}"
+                    "peripheral card label, progress or selection outside its frame: {r:?} vs {frame:?}"
                 );
             }
+            assert_no_overlap(&rows);
+            assert_visible(card.taskbar_toggle);
+            assert!(
+                msaa_name(card.taskbar_toggle)
+                    .to_lowercase()
+                    .contains("taskbar")
+            );
         }
     }
     if unsafe { IsWindowVisible(a.audio_track) } != 0
@@ -1796,6 +1907,514 @@ fn verify_batteryhub_page(f: &Fixture) {
     f.drain_commands();
 }
 
+fn mock_logitech_peripherals(
+    current: Option<u8>,
+    native: Option<u8>,
+) -> crate::peripherals::PeripheralSnapshot {
+    use crate::peripherals::{
+        BatterySource, ConnectionStatus, DeviceCategory, PeripheralDevice, PeripheralSnapshot,
+        Transport,
+    };
+    let metadata = PeripheralDevice {
+        id: "mock-hidpp-mouse-native".into(),
+        container_id: Some("mock-logitech-physical-a".into()),
+        name: "Mock Logitech G mouse".into(),
+        category: DeviceCategory::Mouse,
+        transport: Transport::Wireless,
+        connection: ConnectionStatus::Connected,
+        battery: native,
+        source: if native.is_some() {
+            BatterySource::WindowsDeviceProperty
+        } else {
+            BatterySource::Unknown
+        },
+        charging: None,
+    };
+    let mut rows = vec![
+        metadata.clone(),
+        PeripheralDevice {
+            id: "mock-hidpp-mouse-second-physical".into(),
+            container_id: Some("mock-logitech-physical-b".into()),
+            battery: None,
+            source: BatterySource::Unknown,
+            ..metadata.clone()
+        },
+    ];
+    if let Some(level) = current {
+        rows.push(PeripheralDevice {
+            id: "mock-hidpp-mouse-direct".into(),
+            battery: Some(level),
+            source: BatterySource::LogitechHidpp,
+            ..metadata
+        });
+    }
+    PeripheralSnapshot::ready(rows)
+}
+
+fn verify_logitech_page(f: &Fixture) {
+    use crate::peripherals::{BatterySource, PeripheralSnapshot, ScanState};
+    f.tab(Page::Displays);
+    f.drain_commands();
+    f.tab(Page::Devices);
+    let generation = pending_peripheral_read(f);
+    // Conflicting *current* OS reading is deliberately lower; exact verified
+    // direct report must win, while a different physical same-name device
+    // stays its own row, never merged by presentation text.
+    let ready = mock_logitech_peripherals(Some(76), Some(12));
+    assert_eq!(ready.devices.len(), 2);
+    assert_eq!(ready.lowest_connected().and_then(|d| d.battery), Some(76));
+    let direct = ready
+        .devices
+        .iter()
+        .find(|d| d.source == BatterySource::LogitechHidpp)
+        .expect("direct HID++ source was lost during normalization");
+    let physical_id = direct.identity();
+    assert_eq!(direct.battery, Some(76));
+    f.event(Event::Peripherals {
+        generation,
+        result: Ok(ready.clone()),
+    });
+    {
+        let d = f.dashboard();
+        assert_eq!(d.devices.snapshot, ready);
+        assert_eq!(d.devices.cards.len(), 2);
+        let (card, _) = d
+            .devices
+            .cards
+            .iter()
+            .zip(&d.devices.snapshot.devices)
+            .find(|(_, device)| device.identity() == physical_id)
+            .unwrap();
+        assert!(full_control_text(card.detail).contains("Logitech HID++"));
+        assert!(full_control_text(card.battery).contains("76%"));
+        assert!(msaa_name(card.battery).contains("76%"));
+        assert!(card.bar.is_some());
+        verify_fields(&d, d.dpi);
+    }
+    let generation = refresh_mock_peripheral_read(f);
+    let unknown = mock_logitech_peripherals(None, None);
+    assert_eq!(unknown.devices.len(), 2);
+    assert!(unknown.lowest_connected().is_none());
+    assert!(unknown.devices.iter().any(|d| d.identity() == physical_id));
+    f.event(Event::Peripherals {
+        generation,
+        result: Ok(unknown.clone()),
+    });
+    {
+        let d = f.dashboard();
+        assert_eq!(d.devices.snapshot, unknown);
+        assert!(
+            d.devices
+                .cards
+                .iter()
+                .all(|c| c.bar.is_none() && !full_control_text(c.battery).contains('%'))
+        );
+        assert!(!d.devices.snapshot.tooltip().contains('%'));
+    }
+    // A fresh Windows readback remains a legitimate fallback, not old HID++.
+    let generation = refresh_mock_peripheral_read(f);
+    let fallback = mock_logitech_peripherals(None, Some(64));
+    assert_eq!(fallback.devices.len(), 2);
+    assert_eq!(
+        fallback.lowest_connected().and_then(|d| d.battery),
+        Some(64)
+    );
+    f.event(Event::Peripherals {
+        generation,
+        result: Ok(fallback.clone()),
+    });
+    {
+        let d = f.dashboard();
+        let (card, device) = d
+            .devices
+            .cards
+            .iter()
+            .zip(&d.devices.snapshot.devices)
+            .find(|(_, device)| device.identity() == physical_id)
+            .unwrap();
+        assert_eq!(device.source, BatterySource::WindowsDeviceProperty);
+        assert!(full_control_text(card.detail).contains("Windows device property"));
+        assert!(full_control_text(card.battery).contains("64%"));
+        assert!(card.bar.is_some());
+    }
+    let generation = refresh_mock_peripheral_read(f);
+    f.event(Event::Peripherals {
+        generation,
+        result: Ok(ready.clone()),
+    });
+    let generation = refresh_mock_peripheral_read(f);
+    f.event(Event::Peripherals {
+        generation,
+        result: Err("Mock receiver timed out".into()),
+    });
+    {
+        let d = f.dashboard();
+        assert!(matches!(d.devices.snapshot.state, ScanState::Stale(_)));
+        assert_eq!(
+            d.devices.snapshot,
+            PeripheralSnapshot::failed(Some(&ready), "Mock receiver timed out")
+        );
+        assert!(d.devices.snapshot.lowest_connected().is_none());
+        assert!(!d.devices.snapshot.tooltip().contains('%'));
+        let card = d
+            .devices
+            .cards
+            .iter()
+            .zip(&d.devices.snapshot.devices)
+            .find(|(_, device)| device.identity() == physical_id)
+            .unwrap()
+            .0;
+        assert!(
+            full_control_text(card.battery)
+                .to_lowercase()
+                .contains("out of date")
+        );
+        assert!(card.bar.is_none());
+        verify_fields(&d, d.dpi);
+    }
+    f.tab(Page::Displays);
+    f.drain_commands();
+}
+
+fn mock_taskbar_devices() -> crate::peripherals::PeripheralSnapshot {
+    use crate::peripherals::{
+        BatterySource, ConnectionStatus, DeviceCategory, PeripheralDevice, PeripheralSnapshot,
+        Transport,
+    };
+    let device = |id: &str, name: &str, category, battery: Option<u8>| PeripheralDevice {
+        id: format!("mock-taskbar-{id}"),
+        container_id: None,
+        name: name.into(),
+        category,
+        transport: Transport::Bluetooth,
+        connection: ConnectionStatus::Connected,
+        battery,
+        source: if battery.is_some() {
+            BatterySource::WindowsDeviceProperty
+        } else {
+            BatterySource::Unknown
+        },
+        charging: None,
+    };
+    PeripheralSnapshot::ready(vec![
+        device(
+            "mouse",
+            "Mock wireless device",
+            DeviceCategory::Mouse,
+            Some(64),
+        ),
+        device(
+            "keyboard",
+            "Mock keyboard",
+            DeviceCategory::Keyboard,
+            Some(85),
+        ),
+        device(
+            "headset",
+            "Mock wireless device",
+            DeviceCategory::Headset,
+            Some(42),
+        ),
+        device(
+            "controller",
+            "Mock controller",
+            DeviceCategory::Controller,
+            None,
+        ),
+    ])
+}
+
+fn chosen_keys(selection: &crate::taskbar_selection::Selection) -> Vec<String> {
+    use crate::taskbar_selection::Selection;
+    match selection {
+        Selection::Auto => panic!("expected explicit custom picks, not Auto"),
+        Selection::Custom(picks) => picks.iter().map(|d| d.key.clone()).collect(),
+    }
+}
+
+fn click_device_pick(f: &Fixture, key: &str, expected_selected: bool) {
+    let (button, name) = {
+        let d = f.dashboard();
+        let card = d
+            .devices
+            .cards
+            .iter()
+            .find(|c| c.identity == key)
+            .expect("native pick row missing");
+        let dev = d
+            .devices
+            .snapshot
+            .devices
+            .iter()
+            .find(|x| x.identity() == key)
+            .unwrap();
+        (card.taskbar_toggle, dev.name.clone())
+    };
+    assert_eq!(
+        full_control_text(button),
+        if expected_selected {
+            "Hide device"
+        } else {
+            "Show device"
+        }
+    );
+    assert!(
+        msaa_name(button).contains(&name),
+        "row toggle lost actual device name"
+    );
+    assert!(msaa_name(button).to_lowercase().contains("taskbar"));
+    f.dashboard_mut().reveal_focus(button);
+    unsafe {
+        SetActiveWindow(f.hwnd);
+        SetFocus(button);
+    }
+    f.pump();
+    let view = f.dashboard().view;
+    let r = relative_rect(button, view);
+    assert!(
+        r.1 >= 0 && r.3 <= client_rect(view).bottom,
+        "device pick keyboard reveal failed: {r:?}"
+    );
+    assert_eq!(unsafe { GetFocus() }, button);
+    f.click(button);
+}
+
+fn verify_native_device_selection(f: &Fixture) {
+    use crate::peripherals::{DeviceCategory, PeripheralSnapshot};
+    use crate::taskbar_selection::Selection;
+    let old_dpi = f.dashboard().dpi;
+    let old = client_rect(f.hwnd);
+    dpi_proxy(f, 96, 480, 440);
+    f.tab(Page::Displays);
+    f.drain_commands();
+    f.tab(Page::Devices);
+    let generation = pending_peripheral_read(f);
+    let snapshot = mock_taskbar_devices();
+    let key = |category| {
+        snapshot
+            .devices
+            .iter()
+            .find(|d| d.category == category)
+            .unwrap()
+            .identity()
+    };
+    let mouse = key(DeviceCategory::Mouse);
+    let keyboard = key(DeviceCategory::Keyboard);
+    let headset = key(DeviceCategory::Headset);
+    let controller = key(DeviceCategory::Controller);
+    f.event(Event::Peripherals {
+        generation,
+        result: Ok(snapshot.clone()),
+    });
+    {
+        let d = f.dashboard();
+        assert_eq!(d.devices.selection, Selection::Auto);
+        assert!(
+            d.selection_store.is_none()
+                && d.battery_preference.is_none()
+                && d.taskbar_widget.is_none(),
+            "mock native selection fixture accessed production preferences/widget"
+        );
+        assert!(!d.mock_battery_enabled);
+        assert!(full_control_text(d.devices.selection_status).contains("Auto pick"));
+        assert_eq!(unsafe { IsWindowEnabled(d.devices.selection_auto) }, 0);
+        assert_eq!(
+            d.devices.selection.entries(&snapshot, true)[0].percent,
+            Some(42)
+        );
+        verify_fields(&d, 96);
+    }
+    // Adding a new item in Auto retains the previously visible lowest
+    // device. The two identical friendly names are different exact IDs.
+    click_device_pick(f, &mouse, false);
+    assert_eq!(
+        chosen_keys(&f.dashboard().devices.selection),
+        vec![headset.clone(), mouse.clone()]
+    );
+    click_device_pick(f, &headset, true);
+    assert_eq!(
+        chosen_keys(&f.dashboard().devices.selection),
+        vec![mouse.clone()]
+    );
+    click_device_pick(f, &keyboard, false);
+    click_device_pick(f, &controller, false);
+    let chosen = f.dashboard().devices.selection.clone();
+    assert_eq!(
+        chosen_keys(&chosen),
+        vec![mouse.clone(), keyboard.clone(), controller.clone()]
+    );
+    assert!(full_control_text(f.dashboard().devices.selection_status).contains("3 picks saved"));
+    let toggle = f.dashboard().devices.taskbar_toggle;
+    assert_eq!(full_control_text(toggle), "Show battery");
+    assert!(msaa_name(toggle).to_lowercase().contains("taskbar"));
+    f.click(toggle);
+    assert!(f.dashboard().mock_battery_enabled);
+    assert_eq!(full_control_text(toggle), "Hide battery");
+    assert!(
+        f.dashboard().taskbar_widget.is_none(),
+        "mock toggle constructed a real widget"
+    );
+    assert_eq!(f.dashboard().devices.selection, chosen);
+    f.click(toggle);
+    assert!(!f.dashboard().mock_battery_enabled);
+    assert_eq!(f.dashboard().devices.selection, chosen);
+
+    // Reject a queued command with an unrelated or null HWND; the actual
+    // row identity is routed by the current native control, not caption.
+    unsafe {
+        let unrelated = f.dashboard().devices.selection_auto;
+        let canvas = f.dashboard().content;
+        SendMessageW(
+            canvas,
+            WM_COMMAND,
+            DEVICE_TASKBAR_TOGGLE as usize,
+            unrelated as isize,
+        );
+        SendMessageW(canvas, WM_COMMAND, DEVICE_TASKBAR_TOGGLE as usize, 0);
+    }
+    f.pump();
+    assert_eq!(f.dashboard().devices.selection, chosen);
+
+    let generation = refresh_mock_peripheral_read(f);
+    let mut rediscovered = snapshot.devices.clone();
+    rediscovered.retain(|d| d.identity() != keyboard);
+    let renamed = rediscovered
+        .iter_mut()
+        .find(|d| d.identity() == mouse)
+        .unwrap();
+    renamed.name = "Mock renamed mouse".into();
+    renamed.battery = Some(71);
+    rediscovered.reverse();
+    let changed = PeripheralSnapshot::ready(rediscovered);
+    f.event(Event::Peripherals {
+        generation,
+        result: Ok(changed.clone()),
+    });
+    {
+        let d = f.dashboard();
+        assert_eq!(chosen_keys(&d.devices.selection), chosen_keys(&chosen));
+        assert!(full_control_text(d.devices.selection_status).contains("1 not in list"));
+        let entries = d.devices.selection.entries(&changed, true);
+        assert_eq!(entries[0].name, "Mock renamed mouse");
+        assert_eq!(entries[0].percent, Some(71));
+        assert_eq!(entries[1].name, "Mock keyboard");
+        assert_eq!(entries[1].percent, None);
+        assert_eq!(entries[2].percent, None);
+        let button = d
+            .devices
+            .cards
+            .iter()
+            .find(|c| c.identity == mouse)
+            .unwrap()
+            .taskbar_toggle;
+        assert_eq!(full_control_text(button), "Hide device");
+        assert!(msaa_name(button).contains("Mock renamed mouse"));
+        verify_fields(&d, 96);
+    }
+    let generation = refresh_mock_peripheral_read(f);
+    f.event(Event::Peripherals {
+        generation,
+        result: Err("Mock rediscovery failed".into()),
+    });
+    {
+        let d = f.dashboard();
+        assert_eq!(chosen_keys(&d.devices.selection), chosen_keys(&chosen));
+        assert!(
+            d.devices
+                .selection
+                .entries(&d.devices.snapshot, false)
+                .iter()
+                .all(|e| e.percent.is_none())
+        );
+        assert!(d.devices.cards.iter().all(|c| c.bar.is_none()));
+    }
+    let generation = refresh_mock_peripheral_read(f);
+    f.event(Event::Peripherals {
+        generation,
+        result: Ok(snapshot),
+    });
+    assert_eq!(
+        chosen_keys(&f.dashboard().devices.selection),
+        chosen_keys(&chosen)
+    );
+    assert!(full_control_text(f.dashboard().devices.selection_status).contains("0 not in list"));
+    click_device_pick(f, &keyboard, true);
+    assert_eq!(
+        chosen_keys(&f.dashboard().devices.selection),
+        vec![mouse, controller]
+    );
+    let clear = f.dashboard().devices.selection_clear;
+    assert!(msaa_name(clear).to_lowercase().contains("clear"));
+    f.click(clear);
+    assert_eq!(
+        f.dashboard().devices.selection,
+        Selection::Custom(Vec::new())
+    );
+    assert!(
+        full_control_text(f.dashboard().devices.selection_status).contains("No devices picked")
+    );
+    assert_eq!(unsafe { IsWindowEnabled(clear) }, 0);
+    // An explicit empty pick list is not Auto. Even when the global
+    // preference is enabled it must not poll in the background or create
+    // an empty placeholder widget in the native mock.
+    let toggle = f.dashboard().devices.taskbar_toggle;
+    f.click(toggle);
+    assert!(f.dashboard().mock_battery_enabled);
+    let canceled = refresh_mock_peripheral_read(f);
+    f.tab(Page::Displays);
+    assert!(
+        f.drain_commands()
+            .iter()
+            .any(|c| matches!(c, Command::CancelPeripherals))
+    );
+    f.event(Event::Peripherals {
+        generation: canceled,
+        result: Ok(mock_taskbar_devices()),
+    });
+    unsafe {
+        SendMessageW(f.hwnd, WM_TIMER, PERIPHERALS_TIMER, 0);
+    }
+    f.pump();
+    assert!(
+        !f.drain_commands()
+            .iter()
+            .any(|c| matches!(c, Command::ReadPeripherals { .. }))
+    );
+    assert_eq!(
+        f.dashboard().devices.selection,
+        Selection::Custom(Vec::new())
+    );
+    assert!(f.dashboard().taskbar_widget.is_none());
+    f.tab(Page::Devices);
+    let generation = pending_peripheral_read(f);
+    f.event(Event::Peripherals {
+        generation,
+        result: Ok(mock_taskbar_devices()),
+    });
+    let toggle = f.dashboard().devices.taskbar_toggle;
+    f.click(toggle);
+    assert!(!f.dashboard().mock_battery_enabled);
+    let auto = f.dashboard().devices.selection_auto;
+    assert!(msaa_name(auto).to_lowercase().contains("lowest battery"));
+    f.click(auto);
+    assert_eq!(f.dashboard().devices.selection, Selection::Auto);
+    assert!(!f.dashboard().mock_battery_enabled);
+    f.tab(Page::Displays);
+    assert!(
+        f.drain_commands().iter().all(|c| matches!(
+            c,
+            Command::ReadPeripherals { .. }
+                | Command::CancelPeripherals
+                | Command::Refresh
+                | Command::ReadAudio
+                | Command::ReadModes { .. }
+                | Command::ReadDdc { .. }
+        )),
+        "local taskbar display picks attempted a hardware operation"
+    );
+    dpi_proxy(f, old_dpi, old.right, old.bottom);
+}
+
 fn verify_device_page(f: &Fixture) {
     use crate::peripherals::{ConnectionStatus, PeripheralSnapshot, ScanState};
     let old = client_rect(f.hwnd);
@@ -2139,6 +2758,37 @@ fn verify_device_page(f: &Fixture) {
     dpi_proxy(f, old_dpi, old.right, old.bottom);
 }
 
+fn verify_navigation_geometry(d: &Dashboard, hwnd: HWND) {
+    let actual = client_rect(hwnd);
+    let dip = |v: i32| (v as i64 * d.dpi as i64 / 96) as i32;
+    let expected = actual.right >= dip(1100) && actual.bottom >= dip(560) && d.text_scale <= 150;
+    assert_eq!(
+        d.sidebar, expected,
+        "sidebar breakpoint differs from actual client {}×{} @{} DPI, {}% text",
+        actual.right, actual.bottom, d.dpi, d.text_scale
+    );
+    let view = relative_rect(d.view, hwnd);
+    for nav in d.advanced.nav {
+        assert_visible(nav);
+        let rect = relative_rect(nav, hwnd);
+        if d.sidebar {
+            assert!(
+                rect.2 <= view.0,
+                "sidebar segment overlaps content: {rect:?} vs {view:?}"
+            );
+        } else {
+            assert!(
+                rect.3 < view.1,
+                "header segment overlaps content: {rect:?} vs {view:?}"
+            );
+        }
+    }
+    assert!(
+        view.3 <= relative_rect(d.status, hwnd).1,
+        "navigation/content overlaps fixed status"
+    );
+}
+
 fn verify_adaptive_design(f: &Fixture) {
     let old_dpi = f.dashboard().dpi;
     let old_client = client_rect(f.hwnd);
@@ -2227,18 +2877,14 @@ fn verify_adaptive_design(f: &Fixture) {
                     );
                 }
             }
-            let viewport = relative_rect(d.view, f.hwnd);
-            assert!(
-                d.advanced
-                    .nav
-                    .iter()
-                    .all(|&nav| viewport.1 > relative_rect(nav, f.hwnd).3),
-                "header overlaps content"
-            );
-            assert!(
-                viewport.3 <= relative_rect(d.status, f.hwnd).1,
-                "footer overlaps content"
-            );
+            verify_navigation_geometry(&d, f.hwnd);
+            if logical_w == 1200 && d.sidebar {
+                eprintln!(
+                    "Native wide sidebar verified: {} client pixels @{} DPI",
+                    client_rect(f.hwnd).right,
+                    dpi
+                );
+            }
             cases += 1;
         }
     }
@@ -2270,6 +2916,7 @@ fn verify_adaptive_design(f: &Fixture) {
             controls += verify_visible_controls(f.hwnd, 96);
             controls += verify_visible_controls(d.content, 96);
             verify_fields(&d, 96);
+            verify_navigation_geometry(&d, f.hwnd);
             if page == Page::Monitors && scale == 225 {
                 verify_monitor_grid(&d, false);
             }
@@ -2388,6 +3035,587 @@ fn verify_adaptive_design(f: &Fixture) {
         "Native design geometry: {cases} page/width/DPI combinations, {controls} interactive-control size/containment/overlap checks, actual fonts and MSAA names verified"
     );
     dpi_proxy(f, old_dpi, old_client.right, old_client.bottom);
+}
+
+// Keep successful CI output compact, but report the exact matrix row on
+// any panic (including panics raised by nested GDI/MSAA helper assertions).
+struct CaseTrace(String);
+impl Drop for CaseTrace {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!("Native failing case: {}", self.0);
+        }
+    }
+}
+
+fn page_trace(page: Page) -> &'static str {
+    match page {
+        Page::Displays => "Displays",
+        Page::Monitors => "Monitors",
+        Page::Audio => "Audio",
+        Page::Devices => "Devices",
+    }
+}
+
+// Simulate the native resize loop by resizing only our own HWND. No global
+// pointer injection, system DPI settings, registry writes or desktop capture.
+fn verify_live_resize(f: &Fixture) {
+    let original_client = client_rect(f.hwnd);
+    let original_dpi = f.dashboard().dpi;
+    let original_scale = crate::theme::set_text_scale_for_test(100);
+    let mut cases = 0;
+    let mut controls = 0;
+    for (dpi, scale) in [(96, 100), (96, 225), (144, 100), (192, 100), (144, 225)] {
+        crate::theme::set_text_scale_for_test(scale);
+        let px = |dip| (dip * dpi / 96) as i32;
+        dpi_proxy(f, dpi, px(900), px(720));
+        assert!(f.dashboard().text_scale >= scale);
+        for page in [Page::Displays, Page::Monitors, Page::Audio, Page::Devices] {
+            f.resize_client(px(900), px(720));
+            f.tab(page);
+            match page {
+                Page::Audio => f.event(Event::Audio(Ok(audio_endpoints()))),
+                Page::Devices => publish_mock_peripherals(f),
+                _ => {}
+            }
+            let focus = {
+                let d = f.dashboard();
+                match page {
+                    Page::Displays => d.map.hwnd,
+                    Page::Monitors => d.cards[0].sliders[0].track,
+                    Page::Audio => d.advanced.audio_track,
+                    Page::Devices => d.devices.refresh,
+                }
+            };
+            assert_visible(focus);
+            assert_ne!(unsafe { IsWindowEnabled(focus) }, 0);
+            unsafe {
+                SetActiveWindow(f.hwnd);
+                SetFocus(focus);
+            }
+            f.pump();
+            assert_eq!(unsafe { GetFocus() }, focus);
+            f.drain_commands();
+            unsafe {
+                SendMessageW(f.hwnd, WM_ENTERSIZEMOVE, 0, 0);
+            }
+            for (width, height) in [
+                (360, 320),
+                (1200, 760),
+                (480, 360),
+                (900, 600),
+                (360, 500),
+                (768, 360),
+                (1200, 760),
+                (360, 320),
+            ] {
+                let _case = CaseTrace(format!(
+                    "live resize {}: requested {width}×{height} DIP, {dpi} DPI, text {scale}%",
+                    page_trace(page),
+                ));
+                f.resize_client(px(width), px(height));
+                {
+                    let actual = client_rect(f.hwnd);
+                    let _actual = CaseTrace(format!(
+                        "live resize actual client {}×{} px",
+                        actual.right, actual.bottom
+                    ));
+                    let d = f.dashboard();
+                    assert!(d.advanced.page == page, "drag resize changed selected page");
+                    controls += verify_visible_controls(f.hwnd, dpi);
+                    controls += verify_visible_controls(d.content, dpi);
+                    verify_fields(&d, dpi);
+                    for text in [
+                        d.title,
+                        d.subtitle,
+                        d.status,
+                        d.advanced.profile_note,
+                        d.advanced.hotkey_hint,
+                        d.advanced.mode_note,
+                        d.advanced.linked_note,
+                        d.advanced.preset_note,
+                        d.advanced.ddc_note,
+                        d.advanced.audio_note,
+                    ] {
+                        verify_wrapping_note(text, dpi);
+                    }
+                    let bounds = relative_rect(d.view, f.hwnd);
+                    let client = client_rect(d.view);
+                    assert!(
+                        client.right > 0 && client.bottom >= px(40),
+                        "resize starved content viewport: {bounds:?}, DPI {dpi}, text {scale}"
+                    );
+                    verify_navigation_geometry(&d, f.hwnd);
+                    assert!(d.scroll >= 0 && d.scroll <= max_scroll(&scroll_info(d.view)));
+                    assert_eq!(relative_rect(d.content, d.view).1, -d.scroll);
+                    if page == Page::Monitors && width == 360 {
+                        verify_monitor_grid(&d, false);
+                    }
+                    assert_visible(focus);
+                    assert_eq!(unsafe { GetFocus() }, focus, "resize lost keyboard focus");
+                }
+                // A focused native control must remain reachable after a
+                // breakpoint or short-window transition, even if scrolled.
+                f.dashboard_mut().reveal_focus(focus);
+                f.pump();
+                let view = f.dashboard().view;
+                let r = relative_rect(focus, view);
+                let h = client_rect(view).bottom;
+                assert!(
+                    r.3 > 0 && r.1 < h,
+                    "focused control not reachable after resize: {r:?}, viewport {h}"
+                );
+                if r.3 - r.1 <= h {
+                    assert!(
+                        r.1 >= 0 && r.3 <= h,
+                        "focus revelation clipped reachable widget: {r:?}"
+                    );
+                }
+                f.scroll_message(SB_BOTTOM);
+                assert_eq!(f.dashboard().scroll, max_scroll(&scroll_info(view)));
+                f.scroll_message(SB_TOP);
+                assert_eq!(f.dashboard().scroll, 0);
+                assert_eq!(unsafe { GetFocus() }, focus);
+                cases += 1;
+            }
+            unsafe {
+                SendMessageW(f.hwnd, WM_EXITSIZEMOVE, 0, 0);
+            }
+            f.pump();
+            assert!(
+                f.drain_commands().iter().all(|command| matches!(
+                    command,
+                    Command::Refresh
+                        | Command::ReadAudio
+                        | Command::ReadModes { .. }
+                        | Command::ReadDdc { .. }
+                        | Command::ReadPeripherals { .. }
+                        | Command::CancelPeripherals
+                )),
+                "resize or scroll submitted an unintended hardware write"
+            );
+        }
+    }
+    f.tab(Page::Displays);
+    crate::theme::set_text_scale_for_test(original_scale);
+    dpi_proxy(
+        f,
+        original_dpi,
+        original_client.right,
+        original_client.bottom,
+    );
+    eprintln!(
+        "Native live resize regression: {cases} alternating page/DPI/size transitions, {controls} geometric checks; focus and scroll preserved"
+    );
+}
+
+// Exercise the actual native widget class with a synthetic owner, no
+// anchor probing or shell manipulation. The pure anchor tests independently
+// validate safe vacant placement; these tests paint only our own window.
+fn verify_mock_taskbar_widget(f: &Fixture) {
+    use crate::peripherals::PeripheralSnapshot;
+    use crate::taskbar_widget::{HEIGHT_DIP, TaskbarWidget, WIDTH_DIP};
+    use crate::theme::{Palette, set_for_test};
+    const MOCK_OPEN: u32 = WM_APP + 0x1ab;
+    let old = crate::theme::current();
+    let old_scale = crate::theme::set_text_scale_for_test(100);
+    let screenshot_dir = std::env::var_os("KAJU_UI_SCREENSHOT_DIR").map(std::path::PathBuf::from);
+    if let Some(dir) = &screenshot_dir {
+        std::fs::create_dir_all(dir).expect("mock widget screenshot directory");
+    }
+    assert!(
+        f.dashboard().taskbar_widget.is_none(),
+        "mock dashboard inadvertently created widget"
+    );
+    assert!(
+        f.dashboard().battery_preference.is_none(),
+        "mock dashboard read real widget preference"
+    );
+    let ready = mock_logitech_peripherals(Some(76), None);
+    let unknown = mock_logitech_peripherals(None, None);
+    let stale = PeripheralSnapshot::failed(Some(&ready), "Mock receiver timed out");
+    let states = [
+        ("current", ready),
+        ("low", mock_logitech_peripherals(Some(12), None)),
+        ("empty", mock_logitech_peripherals(Some(0), None)),
+        ("full", mock_logitech_peripherals(Some(100), None)),
+        ("unknown", unknown),
+        ("stale", stale),
+    ];
+    let palettes = [
+        ("light", Palette::light()),
+        ("dark", Palette::dark()),
+        (
+            "high-contrast",
+            Palette::contrast_from_colors(
+                crate::theme::rgb(0, 0, 0),
+                crate::theme::rgb(255, 255, 0),
+                crate::theme::rgb(255, 255, 255),
+                crate::theme::rgb(0, 0, 0),
+            ),
+        ),
+    ];
+    let focus = f.dashboard().advanced.nav[0];
+    unsafe {
+        SetActiveWindow(f.hwnd);
+        SetFocus(focus);
+    }
+    f.pump();
+    assert_eq!(unsafe { GetFocus() }, focus);
+    let mut checks = 0;
+    for (theme_name, palette) in palettes {
+        set_for_test(palette);
+        for dpi in [96, 144, 192] {
+            for (state, snapshot) in &states {
+                let _case = CaseTrace(format!("widget {theme_name}: {state} at {dpi} DPI"));
+                let widget = TaskbarWidget::preview_for_test(f.hwnd, MOCK_OPEN, snapshot, dpi)
+                    .expect("could not create native widget mock");
+                let hwnd = widget.hwnd_for_test();
+                let button = widget.button_for_test();
+                assert!(!hwnd.is_null() && !button.is_null());
+                assert_eq!(unsafe { GetParent(button) }, hwnd);
+                let r = client_rect(hwnd);
+                assert_eq!(
+                    (r.right, r.bottom),
+                    (WIDTH_DIP * dpi as i32 / 96, HEIGHT_DIP * dpi as i32 / 96)
+                );
+                assert_eq!(relative_rect(button, hwnd), (0, 0, r.right, r.bottom));
+                use crate::taskbar_anchor::{AnchorFailure, Rect, layout_anchor};
+                let px = |d: i32| d * dpi as i32 / 96;
+                let rect = |l, t, r, b| Rect {
+                    left: px(l),
+                    top: px(t),
+                    right: px(r),
+                    bottom: px(b),
+                };
+                let monitor = rect(0, 0, 1920, 1080);
+                let bar = rect(0, 1032, 1920, 1080);
+                let caret = rect(1590, 1038, 1630, 1074);
+                let occupied = [
+                    rect(800, 1034, 1590 - 4 - WIDTH_DIP - 16, 1078),
+                    caret,
+                    rect(1640, 1034, 1900, 1078),
+                ];
+                let placed =
+                    layout_anchor(bar, monitor, caret, &occupied, r.right, r.bottom, px(4))
+                        .expect("synthetic verified vacant gap should fit widget");
+                assert_eq!(placed, rect(1590 - 4 - WIDTH_DIP, 1040, 1586, 1072));
+                assert!(
+                    bar.contains(placed) && occupied.iter().all(|item| !item.intersects(placed))
+                );
+                let blocked = [
+                    occupied[0],
+                    occupied[1],
+                    occupied[2],
+                    rect(1590 - 4 - WIDTH_DIP - 2, 1034, 1588, 1078),
+                ];
+                assert_eq!(
+                    layout_anchor(bar, monitor, caret, &blocked, r.right, r.bottom, px(4)),
+                    Err(AnchorFailure::NoAvailableGap)
+                );
+
+                // Show only our test popup at the owner's origin, never on
+                // the real taskbar. SWP_NOACTIVATE preserves dashboard focus.
+                let owner = screen_rect(f.hwnd);
+                unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        null_mut(),
+                        owner.left + 16,
+                        owner.top + 16,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    );
+                }
+                f.pump();
+                assert_visible(hwnd);
+                assert_visible(button);
+                assert!(class_name(button).eq_ignore_ascii_case("Button"));
+                assert_eq!(
+                    unsafe { GetFocus() },
+                    focus,
+                    "showing the widget stole dashboard focus"
+                );
+
+                let name = msaa_name(button).to_lowercase();
+                assert!(
+                    name.contains("open devices"),
+                    "widget accessible name lacks action: {name}"
+                );
+                assert!(
+                    name.contains(&snapshot.summary().to_lowercase()),
+                    "widget accessible name mismatched snapshot: {name}"
+                );
+                if let Some(level) = snapshot.lowest_connected().and_then(|dev| dev.battery) {
+                    assert!(name.contains(&format!("{level}%")));
+                } else {
+                    assert!(
+                        !name.contains('%'),
+                        "widget advertises expired or unknown numeric value: {name}"
+                    );
+                }
+                if let Some(dir) = &screenshot_dir {
+                    if *state == "current" || dpi == 96 {
+                        let path = dir.join(format!(
+                            "dashboard-widget-{state}-{dpi}dpi-{theme_name}.bmp"
+                        ));
+                        capture_client_bmp(hwnd, &path)
+                            .expect("native own-HWND widget preview unavailable");
+                        eprintln!("Native mock widget preview: {}", path.display());
+                    }
+                }
+                // Real Button BM_CLICK must route to the mock owner's private
+                // message, not activate any OS taskbar or other process.
+                unsafe {
+                    SendMessageW(button, BM_CLICK, 0, 0);
+                    let mut msg = MSG::default();
+                    assert_ne!(
+                        PeekMessageW(&mut msg, f.hwnd, MOCK_OPEN, MOCK_OPEN, PM_REMOVE),
+                        0,
+                        "native widget button did not post its Devices action"
+                    );
+                    assert_eq!(msg.message, MOCK_OPEN);
+                    assert_eq!(
+                        PeekMessageW(&mut msg, f.hwnd, MOCK_OPEN, MOCK_OPEN, PM_REMOVE),
+                        0,
+                        "widget click posted duplicate Devices actions"
+                    );
+                    // Native pointer messages to this test button only. A
+                    // canceled press does not open Devices; an intentional
+                    // press-release posts exactly one action without focus.
+                    let point = (r.right as usize / 2) | ((r.bottom as usize / 2) << 16);
+                    SendMessageW(button, WM_LBUTTONDOWN, 1, point as isize);
+                    SendMessageW(button, WM_MOUSELEAVE, 0, 0);
+                    SendMessageW(button, WM_LBUTTONUP, 0, point as isize);
+                    assert_eq!(
+                        PeekMessageW(&mut msg, f.hwnd, MOCK_OPEN, MOCK_OPEN, PM_REMOVE),
+                        0,
+                        "canceled widget press opened the dashboard"
+                    );
+                    SendMessageW(button, WM_LBUTTONDOWN, 1, point as isize);
+                    SendMessageW(button, WM_LBUTTONUP, 0, point as isize);
+                    assert_ne!(
+                        PeekMessageW(&mut msg, f.hwnd, MOCK_OPEN, MOCK_OPEN, PM_REMOVE),
+                        0,
+                        "intentional widget pointer release did not open Devices"
+                    );
+                    assert_eq!(
+                        PeekMessageW(&mut msg, f.hwnd, MOCK_OPEN, MOCK_OPEN, PM_REMOVE),
+                        0,
+                        "widget pointer release posted multiple actions"
+                    );
+                    assert_eq!(GetFocus(), focus, "widget pointer interaction stole focus");
+                }
+                drop(widget);
+                assert_eq!(
+                    unsafe { IsWindow(hwnd) },
+                    0,
+                    "widget leaked its mock window"
+                );
+                assert!(f.dashboard().taskbar_widget.is_none());
+                checks += 1;
+            }
+        }
+    }
+    set_for_test(old);
+    crate::theme::set_text_scale_for_test(old_scale);
+    f.dashboard().repaint_theme();
+    f.pump();
+    assert!(
+        !f.drain_commands().iter().any(|c| matches!(
+            c,
+            Command::Set { .. }
+                | Command::Arrange { .. }
+                | Command::SetDdc { .. }
+                | Command::SetAudioMute { .. }
+                | Command::ReadPeripherals { .. }
+        )),
+        "mock widget painting/activation submitted an actual device request"
+    );
+    eprintln!(
+        "Native mock widget checks: {checks} theme/state/DPI combinations; no shell or hardware access"
+    );
+}
+
+// Render the selected multi-slot strip itself, not another mock glyph
+// implementation. Only own HWND + fake data; no actual taskbar anchor.
+fn verify_multi_widget_preview(f: &Fixture) {
+    use crate::peripherals::{DeviceCategory, PeripheralSnapshot};
+    use crate::taskbar_selection::Selection;
+    use crate::taskbar_widget::{HEIGHT_DIP, MORE_DIP, TaskbarWidget, WIDTH_DIP};
+    use crate::theme::{Palette, set_for_test};
+    const MOCK_MULTI_OPEN: u32 = WM_APP + 0x1ac;
+    let old_theme = crate::theme::current();
+    let old_scale = crate::theme::set_text_scale_for_test(100);
+    let mut devices = mock_taskbar_devices().devices;
+    for device in &mut devices {
+        device.name = format!("Mock {}", device.category.label().to_lowercase());
+    }
+    let snapshot = PeripheralSnapshot::ready(devices);
+    let mut selection = Selection::Custom(Vec::new());
+    let mut selections = Vec::new();
+    for category in [
+        DeviceCategory::Mouse,
+        DeviceCategory::Keyboard,
+        DeviceCategory::Headset,
+        DeviceCategory::Controller,
+    ] {
+        let device = snapshot
+            .devices
+            .iter()
+            .find(|d| d.category == category)
+            .unwrap();
+        selection = selection
+            .toggled(&snapshot, device)
+            .expect("mock selection");
+        selections.push(selection.clone());
+    }
+    assert_eq!(selections[3].entries(&snapshot, true).len(), 4);
+    let mut cases = 0;
+    let screenshot_dir = std::env::var_os("KAJU_UI_SCREENSHOT_DIR").map(std::path::PathBuf::from);
+    if let Some(dir) = &screenshot_dir {
+        std::fs::create_dir_all(dir).expect("multi preview directory");
+    }
+    for (theme_name, palette) in [("light", Palette::light()), ("dark", Palette::dark())] {
+        set_for_test(palette);
+        for dpi in [96, 144, 192] {
+            let empty = TaskbarWidget::preview_for_test_selection(
+                f.hwnd,
+                MOCK_MULTI_OPEN,
+                &snapshot,
+                &Selection::Custom(Vec::new()),
+                dpi,
+            )
+            .expect("empty custom fixture");
+            assert_eq!(unsafe { IsWindowVisible(empty.hwnd_for_test()) }, 0);
+            assert_eq!(
+                client_rect(empty.hwnd_for_test()).right,
+                0,
+                "explicit empty picks must not render placeholder"
+            );
+            drop(empty);
+            let cases_iter = [(1, 1), (2, 2), (3, 3), (4, 4), (3, 2)];
+            for (total, visible) in cases_iter {
+                let _case = CaseTrace(format!(
+                    "custom widget {theme_name}: {visible} of {total} @ {dpi} DPI"
+                ));
+                let picks = &selections[total - 1];
+                let widget = TaskbarWidget::preview_for_test_selection_with_limit(
+                    f.hwnd,
+                    MOCK_MULTI_OPEN,
+                    &snapshot,
+                    picks,
+                    dpi,
+                    visible,
+                )
+                .expect("native chosen devices widget");
+                let hwnd = widget.hwnd_for_test();
+                let button = widget.button_for_test();
+                let r = client_rect(hwnd);
+                let width = (visible as i32 * WIDTH_DIP
+                    + if visible < total { MORE_DIP } else { 0 })
+                    * dpi as i32
+                    / 96;
+                assert_eq!((r.right, r.bottom), (width, HEIGHT_DIP * dpi as i32 / 96));
+                assert_eq!(relative_rect(button, hwnd), (0, 0, r.right, r.bottom));
+                assert_eq!(unsafe { GetParent(button) }, hwnd);
+                let owner = screen_rect(f.hwnd);
+                let focus = unsafe { GetFocus() };
+                unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        null_mut(),
+                        owner.left + 16,
+                        owner.top + 16,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    );
+                }
+                f.pump();
+                assert_visible(hwnd);
+                assert_visible(button);
+                assert_eq!(unsafe { GetFocus() }, focus);
+                let name = msaa_name(button).to_lowercase();
+                assert!(name.contains("open devices"));
+                for entry in picks.entries(&snapshot, true) {
+                    let label = format!(
+                        "{}: {}",
+                        entry.name.to_lowercase(),
+                        entry.percent.map_or("?".into(), |v| format!("{v}%"))
+                    );
+                    assert!(
+                        name.contains(&label),
+                        "custom strip lost selected device/name/value: {label:?} from {name:?}"
+                    );
+                }
+                if visible < total {
+                    assert!(
+                        name.contains(&format!("showing {visible} of {total}")),
+                        "partial strip failed to describe visibility: {name:?}"
+                    );
+                }
+                // Screenshot all categories together and one-, two-, three-
+                // slot views. Real ownerdraw paint, never an external UI.
+                if dpi == 96 || (dpi == 144 && total == 3 && visible == 3) {
+                    if let Some(dir) = &screenshot_dir {
+                        let path = dir.join(format!(
+                            "dashboard-widget-custom-{visible}-of-{total}-{dpi}dpi-{theme_name}.bmp"
+                        ));
+                        capture_client_bmp(hwnd, &path).expect("native multi widget capture");
+                        eprintln!("Native mock selected widget preview: {}", path.display());
+                    }
+                }
+                if total == 3 && visible == 3 && dpi == 96 {
+                    unsafe {
+                        SendMessageW(button, BM_CLICK, 0, 0);
+                        let mut msg = MSG::default();
+                        assert_ne!(
+                            PeekMessageW(
+                                &mut msg,
+                                f.hwnd,
+                                MOCK_MULTI_OPEN,
+                                MOCK_MULTI_OPEN,
+                                PM_REMOVE
+                            ),
+                            0,
+                            "multi-slot native button did not open Devices"
+                        );
+                        assert_eq!(
+                            PeekMessageW(
+                                &mut msg,
+                                f.hwnd,
+                                MOCK_MULTI_OPEN,
+                                MOCK_MULTI_OPEN,
+                                PM_REMOVE
+                            ),
+                            0,
+                            "multi-slot native button emitted duplicate actions"
+                        );
+                        assert_eq!(GetFocus(), focus);
+                    }
+                }
+                drop(widget);
+                assert_eq!(unsafe { IsWindow(hwnd) }, 0);
+                cases += 1;
+            }
+        }
+    }
+    set_for_test(old_theme);
+    crate::theme::set_text_scale_for_test(old_scale);
+    f.dashboard().repaint_theme();
+    f.pump();
+    assert!(!f.drain_commands().iter().any(|c| matches!(
+        c,
+        Command::ReadPeripherals { .. }
+            | Command::Set { .. }
+            | Command::SetDdc { .. }
+            | Command::Arrange { .. }
+    )));
+    eprintln!(
+        "Native selected multi widget regression: {cases} theme/DPI/count cases, empty suppressed, source values accessible"
+    );
 }
 
 // Own-HWND design proof only. All text and data in the screenshot fixture
@@ -2514,134 +3742,6 @@ fn capture_client_bmp(hwnd: HWND, path: &std::path::Path) -> Result<(), String> 
     }
 }
 
-// Real Windows HICON decode + DrawIconEx, entirely in a memory DIB.
-// This is not a screenshot of the user's notification area, and never
-// invokes Shell_NotifyIconW. Columns are mock values, rows actual pixel sizes.
-fn capture_battery_icon_sheet(path: &std::path::Path) -> Result<(), String> {
-    let (width, height) = (440i32, 320i32);
-    unsafe {
-        let dc = CreateCompatibleDC(null_mut());
-        if dc.is_null() {
-            return Err("could not create icon preview DC".into());
-        }
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: width,
-                biHeight: height,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits = null_mut();
-        let bitmap = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
-        if bitmap.is_null() || bits.is_null() {
-            if !bitmap.is_null() {
-                DeleteObject(bitmap.cast());
-            }
-            DeleteDC(dc);
-            return Err("could not create icon preview bitmap".into());
-        }
-        let old = SelectObject(dc, bitmap.cast());
-        let output = (|| -> Result<(), String> {
-            let p = crate::theme::current();
-            let rect = RECT {
-                left: 0,
-                top: 0,
-                right: width,
-                bottom: height,
-            };
-            let bg = CreateSolidBrush(p.background);
-            if bg.is_null() {
-                return Err("could not create icon preview background".into());
-            }
-            let filled = FillRect(dc, &rect, bg);
-            DeleteObject(bg.cast());
-            if filled == 0 {
-                return Err("could not fill icon preview".into());
-            }
-            SetBkMode(dc, TRANSPARENT as i32);
-            SetTextColor(dc, p.text);
-            let font = GetStockObject(DEFAULT_GUI_FONT);
-            let previous_font = SelectObject(dc, font);
-            let title = |x: i32, y: i32, text: &str| {
-                let utf16: Vec<u16> = text.encode_utf16().collect();
-                TextOutW(dc, x, y, utf16.as_ptr(), utf16.len() as i32);
-            };
-            let values = [
-                (Some(100), "100%"),
-                (Some(74), "74%"),
-                (Some(12), "12%"),
-                (Some(0), "0%"),
-                (None, "Unknown"),
-            ];
-            title(12, 8, "Mock tray battery icons — native sizes");
-            for (i, &(_, text)) in values.iter().enumerate() {
-                title(70 + i as i32 * 72, 32, text);
-            }
-            for (row, size) in [16, 24, 32, 64].into_iter().enumerate() {
-                let y = 52 + row as i32 * 65;
-                title(12, y + 8, &format!("{size}px"));
-                for (col, &(percent, _)) in values.iter().enumerate() {
-                    let icon = crate::peripheral_tray::preview_icon(percent, size);
-                    if icon.is_null() {
-                        return Err(format!(
-                            "native HICON creation failed: {size}px {percent:?}"
-                        ));
-                    }
-                    let drawn = DrawIconEx(
-                        dc,
-                        70 + col as i32 * 72,
-                        y,
-                        icon,
-                        size,
-                        size,
-                        0,
-                        null_mut(),
-                        DI_NORMAL,
-                    );
-                    DestroyIcon(icon);
-                    if drawn == 0 {
-                        return Err(format!("DrawIconEx failed: {size}px {percent:?}"));
-                    }
-                }
-            }
-            SelectObject(dc, previous_font);
-            GdiFlush();
-            let row_bytes = (width as usize * 3 + 3) & !3;
-            let image_bytes = row_bytes * height as usize;
-            let mut data = Vec::with_capacity(54 + image_bytes);
-            data.extend(b"BM");
-            data.extend(((54 + image_bytes) as u32).to_le_bytes());
-            data.extend(0u32.to_le_bytes());
-            data.extend(54u32.to_le_bytes());
-            data.extend(40u32.to_le_bytes());
-            data.extend(width.to_le_bytes());
-            data.extend(height.to_le_bytes());
-            data.extend(1u16.to_le_bytes());
-            data.extend(24u16.to_le_bytes());
-            data.extend(0u32.to_le_bytes());
-            data.extend((image_bytes as u32).to_le_bytes());
-            data.extend([0u8; 16]);
-            let raw = std::slice::from_raw_parts(bits.cast::<u32>(), (width * height) as usize);
-            for row in raw.chunks_exact(width as usize) {
-                for &pixel in row {
-                    data.extend([pixel as u8, (pixel >> 8) as u8, (pixel >> 16) as u8]);
-                }
-                data.resize(data.len() + row_bytes - width as usize * 3, 0);
-            }
-            std::fs::write(path, data).map_err(|e| format!("write battery icon preview: {e}"))
-        })();
-        SelectObject(dc, old);
-        DeleteObject(bitmap.cast());
-        DeleteDC(dc);
-        output
-    }
-}
-
 fn save_mock_preview(
     f: &Fixture,
     directory: &std::path::Path,
@@ -2739,6 +3839,11 @@ fn capture_design_previews(f: &Fixture) {
             (Page::Audio, "wide", 1200, 760),
             (Page::Devices, "compact", 480, 600),
             (Page::Devices, "wide", 1200, 760),
+            (Page::Displays, "wide", 1200, 760),
+            (Page::Displays, "short", 360, 320),
+            (Page::Monitors, "short", 360, 320),
+            (Page::Audio, "short", 360, 320),
+            (Page::Devices, "short", 360, 320),
         ] {
             dpi_proxy(f, 96, width, height);
             f.tab(page);
@@ -2753,6 +3858,16 @@ fn capture_design_previews(f: &Fixture) {
             verify_visible_controls(f.hwnd, 96);
             verify_visible_controls(d.content, 96);
             verify_fields(&d, 96);
+            verify_navigation_geometry(&d, f.hwnd);
+            if layout == "wide" {
+                eprintln!(
+                    "Mock wide capture {}: actual client {}×{}, sidebar={}",
+                    page_trace(page),
+                    client_rect(f.hwnd).right,
+                    client_rect(f.hwnd).bottom,
+                    d.sidebar
+                );
+            }
             let track = match page {
                 Page::Monitors => Some(d.cards[0].sliders[0].track),
                 Page::Audio => Some(d.advanced.audio_track),
@@ -2837,6 +3952,29 @@ fn capture_design_previews(f: &Fixture) {
                 }
                 if page == Page::Devices && layout == "wide" {
                     let generation = refresh_mock_peripheral_read(f);
+                    let selection_snapshot = mock_taskbar_devices();
+                    f.event(Event::Peripherals {
+                        generation,
+                        result: Ok(selection_snapshot.clone()),
+                    });
+                    let mouse_key = selection_snapshot
+                        .devices
+                        .iter()
+                        .find(|d| d.category == crate::peripherals::DeviceCategory::Mouse)
+                        .unwrap()
+                        .identity();
+                    click_device_pick(f, &mouse_key, false);
+                    f.scroll_message(SB_TOP);
+                    save_mock_preview(
+                        f,
+                        dir,
+                        &format!("dashboard-devices-custom-picks-{mode}.bmp"),
+                        &mut captured,
+                        &mut unsupported,
+                    );
+                    let auto = f.dashboard().devices.selection_auto;
+                    f.click(auto);
+                    let generation = refresh_mock_peripheral_read(f);
                     f.event(Event::Peripherals {
                         generation,
                         result: Ok(mock_batteryhub_peripherals()),
@@ -2890,12 +4028,6 @@ fn capture_design_previews(f: &Fixture) {
                     }
                 }
             }
-        }
-        if let Some(dir) = &screenshot_dir {
-            let path = dir.join(format!("dashboard-tray-battery-icons-{mode}.bmp"));
-            capture_battery_icon_sheet(&path).expect("native battery icon paint preview");
-            captured += 1;
-            eprintln!("Native mock battery icon sheet: {}", path.display());
         }
         // Deliberately expose the controls below the first viewport. These
         // mock replies are identical to worker replies; no hardware calls.

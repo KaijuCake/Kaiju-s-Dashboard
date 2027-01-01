@@ -30,8 +30,7 @@ use crate::theme::{self, Appearance, Palette};
 // the actual rectangle returned by Windows is the final authority on size.
 const NATIVE_THUMB_LENGTH: i32 = dt::CONTROL_MIN;
 const VISUAL_THUMB_SIZE: i32 = dt::SECTION_GAP;
-const INNER_DOT_SIZE: i32 = dt::RELATED;
-const TRACK_HEIGHT: i32 = dt::RELATED;
+const TRACK_HEIGHT: i32 = dt::MICRO;
 // windows-sys does not export this Win32 trackbar message (WM_USER).
 const TBM_GETPOS: u32 = WM_USER;
 
@@ -211,36 +210,39 @@ fn draw_slider(
 
     let diameter = g.knob.width();
     if state.enabled {
-        // A surface-colored separator makes the solid thumb easy to locate
-        // against both track segments. Its accent disk and contrasting core
-        // give it a stronger silhouette than the previous skinny outline.
-        // Every layer stays inside the actual native hit rectangle.
+        // Calm, neutral raised thumb, rather than an accent-colored bullseye.
+        // One optical border of surface separates the thumb from either rail;
+        // this preserves a legible silhouette even when the neutral border
+        // and accent happen to have similar luminance in the dark palette.
         let gap = border.min((diameter / 5).max(1));
         rounded(dc, g.knob.into(), diameter, p.surface, p.surface, gap);
         let disk_size = diameter.saturating_sub(gap * 2);
-        if disk_size >= 2 {
-            let disk = g.knob.centered_square(disk_size);
-            rounded(dc, disk.into(), disk.width(), active, active, border);
-            let dot_size = px(INNER_DOT_SIZE, dpi).min(disk_size.saturating_sub(border * 4));
-            if dot_size >= 2 {
-                let dot = g.knob.centered_square(dot_size);
-                let core = if high_contrast {
-                    p.surface
-                } else {
-                    p.on_accent
-                };
-                rounded(
-                    dc,
-                    dot.into(),
-                    dot.width(),
-                    core,
-                    core,
-                    border.min(dot.width() / 2),
-                );
-            }
+        let disk = if disk_size >= 2 {
+            g.knob.centered_square(disk_size)
         } else {
-            rounded(dc, g.knob.into(), diameter, active, active, border);
-        }
+            g.knob
+        };
+        // Use only existing semantic palette roles. No tinted decoration,
+        // gradient or fake shadow; hover and press yield a restrained neutral
+        // change while the active rail shows the existing accent state.
+        let face = if high_contrast {
+            p.surface
+        } else if state.pressed {
+            p.pressed
+        } else if state.hovered {
+            p.hover
+        } else {
+            p.raised
+        };
+        let outline = if high_contrast { p.text } else { p.border };
+        rounded(
+            dc,
+            disk.into(),
+            disk.width(),
+            face,
+            outline,
+            if high_contrast { ring } else { border }.min((disk.width() / 3).max(1)),
+        );
     } else {
         // A hollow neutral knob is a shape change as well as a color change;
         // the native enabled state remains exposed to accessibility tools.
@@ -415,7 +417,17 @@ mod tests {
             right: 132,
             bottom: 44,
         };
-        let geometry = layout(bounds, channel, thumb, 50, 0, 100, 8, 24).unwrap();
+        let geometry = layout(
+            bounds,
+            channel,
+            thumb,
+            50,
+            0,
+            100,
+            TRACK_HEIGHT,
+            VISUAL_THUMB_SIZE,
+        )
+        .unwrap();
 
         let normal = AppearanceState {
             enabled: true,
@@ -424,23 +436,27 @@ mod tests {
             pressed: false,
         };
         for p in [Palette::light(), Palette::dark()] {
+            for adjacent in [p.surface, p.raised, p.hover, p.pressed, p.control] {
+                assert!(
+                    theme::contrast_ratio(p.border, adjacent) >= 3.0,
+                    "thumb and track boundary remains recognizable"
+                );
+            }
             draw_slider(dib.dc, bounds, geometry, 96, p, normal);
+            assert_eq!(geometry.track.height(), dt::MICRO);
             assert_eq!(dib.pixel(40, 24), p.accent);
-            assert_eq!(dib.pixel(40, 21), p.accent, "active pill is thick");
-            assert_eq!(dib.pixel(40, 26), p.accent);
-            assert_eq!(
-                dib.pixel(40, 19),
-                p.surface,
-                "track does not extend outside its 8 DIP geometry"
-            );
+            assert_eq!(dib.pixel(40, 22), p.accent, "filled active pill");
+            assert_eq!(dib.pixel(40, 25), p.accent);
+            assert_eq!(dib.pixel(40, 21), p.surface, "track is slim");
+            assert_eq!(dib.pixel(40, 26), p.surface, "track is slim");
             assert_eq!(dib.pixel(200, 24), p.border, "solid inactive pill");
-            assert_eq!(dib.pixel(200, 21), p.border);
-            assert_eq!(dib.pixel(200, 26), p.border);
-            assert_eq!(dib.pixel(120, 24), p.on_accent, "contrasting center core");
-            assert_eq!(
-                dib.pixel(120, 17),
-                p.accent,
-                "solid accent disk around core"
+            assert_eq!(dib.pixel(200, 22), p.border);
+            assert_eq!(dib.pixel(200, 25), p.border);
+            assert_eq!(dib.pixel(120, 24), p.raised, "neutral raised thumb");
+            assert_eq!(dib.pixel(120, 17), p.raised, "continuous neutral face");
+            assert!(
+                (13..=15).any(|y| dib.pixel(120, y) == p.border),
+                "thumb has a semantic contrast boundary"
             );
             assert_eq!(dib.pixel(0, 0), p.surface);
 
@@ -456,6 +472,7 @@ mod tests {
                 },
             );
             assert_eq!(dib.pixel(40, 24), p.accent_hover);
+            assert_eq!(dib.pixel(120, 24), p.hover, "neutral hover face");
             draw_slider(
                 dib.dc,
                 bounds,
@@ -468,6 +485,7 @@ mod tests {
                 },
             );
             assert_eq!(dib.pixel(40, 24), p.accent_pressed);
+            assert_eq!(dib.pixel(120, 24), p.pressed, "neutral pressed face");
             draw_slider(
                 dib.dc,
                 bounds,
@@ -504,5 +522,6 @@ mod tests {
         assert_eq!(dib.pixel(40, 24), contrast.text);
         assert_eq!(dib.pixel(200, 24), contrast.control);
         assert_eq!(dib.pixel(120, 24), contrast.surface);
+        assert!((13..=16).any(|y| dib.pixel(120, y) == contrast.text));
     }
 }

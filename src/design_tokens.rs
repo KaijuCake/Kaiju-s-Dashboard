@@ -19,8 +19,8 @@ pub const CONTENT_MAX: i32 = 240 * UNIT;
 pub const CONTROL_MIN: i32 = 10 * UNIT;
 pub const SLIDER_MIN: i32 = 11 * UNIT;
 pub const SLIDER_COMFORT: i32 = 12 * UNIT;
-pub const CONTROL_RADIUS: i32 = RELATED;
-pub const CARD_RADIUS: i32 = ROW_GAP;
+pub const CONTROL_RADIUS: i32 = ROW_GAP;
+pub const CARD_RADIUS: i32 = PANEL_INSET;
 pub const BORDER: i32 = 1;
 pub const FOCUS_BORDER: i32 = 2;
 
@@ -35,8 +35,8 @@ pub struct TypeMetric {
 }
 
 pub const TITLE: TypeMetric = TypeMetric {
-    size: 24,
-    line: 32,
+    size: 28,
+    line: 36,
     semibold: true,
 };
 pub const HEADING: TypeMetric = TypeMetric {
@@ -96,7 +96,7 @@ mod tests {
     #[test]
     fn component_metrics_preserve_hit_targets_and_focus() {
         assert_eq!([CONTROL_MIN, SLIDER_MIN, SLIDER_COMFORT], [40, 44, 48]);
-        assert_eq!([CONTROL_RADIUS, CARD_RADIUS], [8, 12]);
+        assert_eq!([CONTROL_RADIUS, CARD_RADIUS], [12, 16]);
         assert_eq!([BORDER, FOCUS_BORDER], [1, 2]);
         assert_eq!(CONTENT_MAX, 960);
     }
@@ -105,11 +105,11 @@ mod tests {
     fn type_metrics_preserve_hierarchy_and_line_rhythm() {
         assert_eq!(
             [TITLE.size, HEADING.size, BODY.size, META.size],
-            [24, 20, 16, 14]
+            [28, 20, 16, 14]
         );
         assert_eq!(
             [TITLE.line, HEADING.line, BODY.line, META.line],
-            [32, 24, 24, 20]
+            [36, 24, 24, 20]
         );
         assert_eq!(VALUE.size, BODY.size);
         assert_eq!(VALUE.line, BODY.line);

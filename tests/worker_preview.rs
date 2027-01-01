@@ -36,12 +36,36 @@ mod batteryhub {
         READS.store(0, SeqCst);
     }
 }
+mod logitech_windows {
+    use crate::peripherals::PeripheralDevice;
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    };
+    pub static SCANS: AtomicUsize = AtomicUsize::new(0);
+    pub static DEVICES: Mutex<Vec<PeripheralDevice>> = Mutex::new(Vec::new());
+    pub static ERROR: Mutex<Option<String>> = Mutex::new(None);
+    pub fn reset() {
+        SCANS.store(0, SeqCst);
+        DEVICES.lock().unwrap().clear();
+        *ERROR.lock().unwrap() = None;
+    }
+    pub fn scan(_: &[PeripheralDevice]) -> Result<Vec<PeripheralDevice>, String> {
+        SCANS.fetch_add(1, SeqCst);
+        if let Some(error) = ERROR.lock().unwrap().clone() {
+            Err(error)
+        } else {
+            Ok(DEVICES.lock().unwrap().clone())
+        }
+    }
+}
 mod peripheral_windows {
     use crate::peripherals::PeripheralDevice;
     use std::sync::{
         Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
     };
+    pub static DEVICES: Mutex<Vec<PeripheralDevice>> = Mutex::new(Vec::new());
     pub static SCANS: AtomicUsize = AtomicUsize::new(0);
     pub static FINISHED: AtomicUsize = AtomicUsize::new(0);
     pub static FAIL: AtomicBool = AtomicBool::new(false);
@@ -53,6 +77,7 @@ mod peripheral_windows {
         FINISHED.store(0, SeqCst);
         FAIL.store(false, SeqCst);
         FAIL_SCAN.store(0, SeqCst);
+        DEVICES.lock().unwrap().clear();
     }
     pub fn scan() -> Result<Vec<PeripheralDevice>, String> {
         let scan = SCANS.fetch_add(1, SeqCst) + 1;
@@ -60,7 +85,7 @@ mod peripheral_windows {
         let result = if FAIL.load(SeqCst) || FAIL_SCAN.load(SeqCst) == scan {
             Err("mock scan failed".into())
         } else {
-            Ok(Vec::new())
+            Ok(DEVICES.lock().unwrap().clone())
         };
         FINISHED.fetch_add(1, SeqCst);
         result
@@ -448,6 +473,7 @@ mod tests {
             monitors::reset();
             audio::reset();
             peripheral_windows::reset();
+            logitech_windows::reset();
             batteryhub::reset();
             Self { _lock: lock, path }
         }
@@ -1028,6 +1054,11 @@ mod tests {
             "fresh companion data must not initiate extra Windows reads"
         );
         assert_eq!(batteryhub::READS.load(SeqCst), 1);
+        assert_eq!(
+            logitech_windows::SCANS.load(SeqCst),
+            0,
+            "companion avoids direct hardware queries"
+        );
         // None models the companion adapter rejecting stale, unreadable or
         // invalid snapshots. Empty and all-invalid identities also fall back.
         let invalid = PeripheralDevice {
@@ -1046,6 +1077,47 @@ mod tests {
         }
         assert_eq!(peripheral_windows::SCANS.load(SeqCst), 3);
         assert_eq!(batteryhub::READS.load(SeqCst), 4);
+    }
+
+    #[test]
+    fn logitech_fallback_isolated_preserves_windows_and_fresh_exact_identity() {
+        use peripherals::{
+            BatterySource, ConnectionStatus, DeviceCategory, PeripheralDevice, Transport,
+        };
+        let _f = Fixture::new();
+        let w = Worker::new(|| {});
+        let native = PeripheralDevice {
+            id: "native-mouse".into(),
+            container_id: Some("12345678-1234-1234-1234-123456789abc".into()),
+            name: "Fixture mouse".into(),
+            category: DeviceCategory::Mouse,
+            transport: Transport::Usb,
+            connection: ConnectionStatus::Connected,
+            battery: Some(12),
+            source: BatterySource::WindowsDeviceProperty,
+            charging: None,
+        };
+        *peripheral_windows::DEVICES.lock().unwrap() = vec![native.clone()];
+        let direct = PeripheralDevice {
+            id: "hidpp-mouse".into(),
+            battery: Some(76),
+            source: BatterySource::LogitechHidpp,
+            ..native.clone()
+        };
+        *logitech_windows::DEVICES.lock().unwrap() = vec![direct];
+        w.submit(Command::ReadPeripherals { generation: 1 });
+        let event = await_event(&w, 3000, |e| matches!(e, Event::Peripherals { .. }));
+        assert!(
+            matches!(event, Event::Peripherals { generation:1, result:Ok(ref snapshot) } if snapshot.devices.len()==1 && snapshot.devices[0].battery==Some(76) && snapshot.devices[0].source==BatterySource::LogitechHidpp)
+        );
+        // A failure of the supplementary reader never erases valid Windows data.
+        *logitech_windows::ERROR.lock().unwrap() = Some("mock receiver busy".into());
+        w.submit(Command::ReadPeripherals { generation: 2 });
+        let event = await_event(&w, 3000, |e| matches!(e, Event::Peripherals { .. }));
+        assert!(
+            matches!(event, Event::Peripherals { generation:2, result:Ok(ref snapshot) } if snapshot.devices.len()==1 && snapshot.devices[0].battery==Some(12) && snapshot.provider_note.as_deref().is_some_and(|n| n.contains("mock receiver busy")))
+        );
+        assert_eq!(logitech_windows::SCANS.load(SeqCst), 2);
     }
 
     #[test]

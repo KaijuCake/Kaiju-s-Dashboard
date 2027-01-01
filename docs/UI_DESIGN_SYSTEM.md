@@ -58,8 +58,8 @@ to snap them to the grid.
 | CONTROL_MIN | 40 |
 | SLIDER_MIN | 44 |
 | SLIDER_COMFORT | 48 |
-| CONTROL_RADIUS | 8 |
-| CARD_RADIUS | 12 |
+| CONTROL_RADIUS | 12 |
+| CARD_RADIUS | 16 |
 | BORDER | 1 |
 | FOCUS_BORDER | 2 |
 
@@ -108,7 +108,7 @@ rendering instructions or a clipping box.
 
 | Role | Size / line | Weight | Purpose |
 | --- | --- | --- | --- |
-| TITLE | 24 / 32 | Semibold | Window content title |
+| TITLE | 28 / 36 | Semibold | Window content title |
 | HEADING | 20 / 24 | Semibold | Group and card hierarchy |
 | BODY | 16 / 24 | Regular | Control labels, buttons, descriptive content |
 | META | 14 / 20 | Regular | Secondary descriptions and nonessential metadata |
@@ -125,7 +125,22 @@ Keep existing separate DPI and Windows text-scale handling (including
 high-scale content and bounded fixed chrome). Test multiline text,
 long device names, mnemonics, compact windows and 225% text scale.
 
+## Apple-inspired desktop refinement
+
+The interface should feel thoughtfully designed like a first-party desktop settings utility: a strong editorial title, a calm desktop navigation hierarchy, rounded opaque panels with quiet boundaries, clear direct actions, and quiet functional metadata. When the client is at least 1100×560 DIP and system text is no larger than 150%, use an inset left sidebar of at least 208 DIP with original symbolic page icons and clear selected state; compact or large-text windows use a measured segmented page control, retaining icons only where they fit alongside readable labels. Navigation stays fixed and disjoint from the scroll canvas in both modes. Use Segoe UI, Windows window chrome, actual native accessibility semantics and Windows system colors for contrast themes; no borrowed Apple assets, fake titlebar controls, translucent screenshot tricks or runtime effects that hurt responsiveness. On every resize, measure the available width/height and font sizes; reflow cards, fields and navigation from the same 24-span grid rather than scale a fixed screenshot. The original single scrolling content canvas, safe display map, physical sizes, and keyboard focus remain authoritative. In ordinary themes, decorative outlines and secondary actions should not compete with the content, but interactive boundaries, focus, selected states, and high-contrast system colors remain legible and semantically distinct. The taskbar battery widget uses simple original category glyphs, semantic battery states and exact text readbacks, with measured multi-device widths and safe overflow behavior; Devices selection controls follow the same native control, spacing, focus, and responsive layout rules.
+
 ## Color, borders and states
+
+The current private-label palette uses neutral porcelain and graphite surfaces with an ocean accent. Example role values (not Apple’s colors):
+
+| Role | Light | Dark |
+| --- | --- | --- |
+| Canvas | #F2F3F5 | #17191D |
+| Surface | #FFFFFF | #23262B |
+| Control | #EBEDF0 | #2C3138 |
+| Text | #20262F | #F1F3F6 |
+| Secondary | #535D69 | #B8C2CD |
+| Accent | #006D77 | #73D8DF |
 
 `src/theme.rs` remains the source of truth for semantic palette roles,
 Windows appearance detection and contrast theme behavior. The map maintains
@@ -159,14 +174,15 @@ native control semantics and keyboard interaction.
   round knob may use [Fluent shapes](https://fluent2.microsoft.design/shapes/)
   with paint-only [native custom draw](https://learn.microsoft.com/en-us/windows/win32/controls/nm-customdraw-trackbar)
   while preserving the real native trackbar rectangle and accessibility. The
-  track is 8 DIP, the native thumb requests 40 DIP length, and the visible
-  thumb is up to 24 DIP within Windows-reported hit geometry. The value
+  track is a slim 4 DIP, the native thumb requests 40 DIP length, and the visible
+  neutral raised thumb is up to 24 DIP within Windows-reported hit geometry,
+  with a semantic outline and distinct focus/disabled states. The value
   stays adjacent to the track; mute is a distinct action. Use standard
   keyboard adjustment behavior, including Home/End and practical
   incremental steps, native accessibility values, and pointer/wheel
   isolation. Distinguish requested pending state from confirmed hardware
   value; confirm no unexpected writes when the user scrolls.
-- Peripheral battery readings are read-only status, not sliders. Show a clear exact percentage or explicit unavailable/disconnected/stale state, a noninteractive semantic gauge only for current known values, persistent device/category labels, and keyboard-accessible manual refresh. The optional notification-area battery mark must be legible at small native icon sizes; it summarizes only confirmed connected readings and distinguishes unknown by shape/text. Use the Windows shell for placement. See [Peripheral battery reporting](PERIPHERAL_BATTERY.md).
+- Peripheral battery readings are read-only status, not sliders. Show a clear exact percentage or explicit unavailable/disconnected/stale state, a noninteractive semantic gauge only for current known values, persistent device/category labels, and keyboard-accessible manual refresh. The optional visible taskbar battery widget must be compact and legible at native sizes; its per-device category glyphs and selected entries show only confirmed current readings or explicit unknown by shape/text. Users can choose and clear devices without changing hardware. Use verified taskbar/overflow accessibility geometry, never private shell pinning, and hide when safe space or the shown taskbar cannot be established. See [Peripheral battery reporting](PERIPHERAL_BATTERY.md).
 - Bring focused controls into view. Preserve logical Tab and Shift+Tab,
   mnemonics and popup scrolling. Do not let dragging or a clipped child
   steal unrelated page scroll. Keep viewport/header/footer stable.
