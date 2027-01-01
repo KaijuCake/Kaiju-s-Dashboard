@@ -166,6 +166,7 @@ struct AdvancedUi {
     page: Page,
     nav: [HWND; 3],
     layout_frame: HWND,
+    profile_name_label: HWND,
     profile_name: HWND,
     profile_choice: HWND,
     profile_save: HWND,
@@ -174,6 +175,7 @@ struct AdvancedUi {
     profile_note: HWND,
     hotkey_hint: HWND,
     hotkey_action: HWND,
+    hotkey_chord_label: HWND,
     hotkey_chord: HWND,
     hotkey_save: HWND,
     bindings: Option<HotkeyBindings>,
@@ -194,6 +196,7 @@ struct AdvancedUi {
     preset_frame: HWND,
     linked_frame: HWND,
     linked_note: HWND,
+    preset_name_label: HWND,
     preset_name: HWND,
     preset_pick: HWND,
     preset_save: HWND,
@@ -243,6 +246,7 @@ impl AdvancedUi {
                 button(hwnd, "Audio", TAB_AUDIO),
             ],
             layout_frame: group(view, "Saved arrangements"),
+            profile_name_label: label(view, "Layout name"),
             profile_name: edit(view, PROFILE_NAME),
             profile_choice: combo(view, PROFILE_CHOICE),
             profile_save: button(view, "Save layout", PROFILE_SAVE),
@@ -254,6 +258,7 @@ impl AdvancedUi {
             ),
             hotkey_hint: label(view, hotkey_note),
             hotkey_action: combo(view, HOTKEY_ACTION),
+            hotkey_chord_label: label(view, "Shortcut (blank disables)"),
             hotkey_chord: edit(view, HOTKEY_CHORD),
             hotkey_save: button(view, "Save shortcut", HOTKEY_SAVE),
             bindings: None,
@@ -277,6 +282,7 @@ impl AdvancedUi {
                 view,
                 "Adjust supported displays together while preserving brightness differences.",
             ),
+            preset_name_label: label(view, "Preset name"),
             preset_name: edit(view, PRESET_NAME),
             preset_pick: combo(view, PRESET_PICK),
             preset_save: button(view, "Save preset", PRESET_SAVE),
@@ -332,18 +338,6 @@ impl AdvancedUi {
             Some(0),
         );
         unsafe {
-            SendMessageW(
-                result.hotkey_chord,
-                0x1501,
-                1,
-                w!("Ctrl+Shift+F2 or blank to disable") as isize,
-            );
-            SendMessageW(
-                result.profile_name,
-                0x1501,
-                1,
-                w!("Name (e.g. Desk, Travel)") as isize,
-            );
             SendMessageW(result.audio_track, TBM_SETRANGEMAX, 0, 100);
         }
         if result.handles().iter().any(|h| h.is_null()) {
@@ -376,6 +370,7 @@ impl AdvancedUi {
         vec![
             self.layout_frame,
             self.shortcut_frame,
+            self.profile_name_label,
             self.profile_name,
             self.profile_choice,
             self.profile_save,
@@ -384,6 +379,7 @@ impl AdvancedUi {
             self.profile_note,
             self.hotkey_hint,
             self.hotkey_action,
+            self.hotkey_chord_label,
             self.hotkey_chord,
             self.hotkey_save,
             self.mode_frame,
@@ -400,6 +396,7 @@ impl AdvancedUi {
             self.preset_frame,
             self.linked_frame,
             self.linked_note,
+            self.preset_name_label,
             self.preset_name,
             self.preset_pick,
             self.preset_save,
@@ -2813,6 +2810,8 @@ impl Dashboard {
         let a = &self.advanced;
         let row = self.v(36);
         let mut y = top + self.v(44);
+        l.place(a.profile_name_label, inside, y, w, self.v(24));
+        y += self.v(28);
         y = self.field_row(l, a.profile_name, a.profile_save, inside, y, w, false);
         y = self.field_row(l, a.profile_choice, a.profile_restore, inside, y, w, true);
         l.place(
@@ -2832,6 +2831,8 @@ impl Dashboard {
         y += self.v(44);
         l.place(a.hotkey_action, inside, y + self.v(2), w, self.v(230));
         y += row + self.v(10);
+        l.place(a.hotkey_chord_label, inside, y, w, self.v(24));
+        y += self.v(28);
         y = self.field_row(l, a.hotkey_chord, a.hotkey_save, inside, y, w, false);
         let note_h = self.note_height(54, w);
         l.place(a.hotkey_hint, inside, y, w, note_h);
@@ -2902,6 +2903,8 @@ impl Dashboard {
         let a = &self.advanced;
         let row = self.v(36);
         let mut y = top + self.v(44);
+        l.place(a.preset_name_label, inside, y, w, self.v(24));
+        y += self.v(28);
         y = self.field_row(l, a.preset_name, a.preset_save, inside, y, w, false);
         y = self.field_row(l, a.preset_pick, a.preset_apply, inside, y, w, true);
         l.place(
@@ -5140,7 +5143,6 @@ fn edit(parent: HWND, id: u16) -> HWND {
     );
     unsafe {
         SendMessageW(handle, EM_SETLIMITTEXT, 80, 0);
-        SendMessageW(handle, 0x1501, 1, w!("Type a preset name…") as isize);
     }
     handle
 }
