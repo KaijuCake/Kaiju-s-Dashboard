@@ -303,7 +303,7 @@ impl AdvancedUi {
             mode_pick: combo(view, MODE_PICK),
             mode_preview: button(view, "Preview mode", MODE_PREVIEW),
             make_primary: button(view, "Make primary", MAKE_PRIMARY),
-            mode_note: label(view, "Choose a display and read Windows-supported modes."),
+            mode_note: label(view, "Choose a display, then read modes from Windows."),
             modes: None,
             modes_loading: false,
             tiles: Vec::new(),
@@ -2195,11 +2195,11 @@ impl Dashboard {
                 let remaining = duration.as_secs() + u64::from(duration.subsec_nanos() > 0);
                 if self.map_fresh {
                     self.set_status(&format!(
-                        "Keep this display configuration? Auto-revert in {remaining} seconds."
+                        "Keep this display setup? Reverts in {remaining} seconds."
                     ));
                 } else {
                     self.set_status(&format!(
-                        "Display configuration not yet verified. Auto-revert in {remaining} seconds."
+                        "Display setup not verified yet. Reverts in {remaining} seconds."
                     ));
                 }
             }
@@ -3129,7 +3129,7 @@ impl Dashboard {
         reset_combo(self.advanced.ddc_color, &[], None);
         set_text(
             self.advanced.mode_note,
-            "Choose a display and read Windows-supported modes.",
+            "Choose a display, then read modes from Windows.",
         );
         set_text(
             self.advanced.ddc_note,
@@ -4643,7 +4643,7 @@ impl Dashboard {
                     reset_combo(self.advanced.mode_pick, &[], None);
                     set_text(
                         self.advanced.mode_note,
-                        "Read Windows-supported modes for the selected display.",
+                        "Read modes from Windows for this display.",
                     );
                 }
                 DDC_DISPLAY => {
@@ -4846,7 +4846,7 @@ impl Dashboard {
                 {
                     self.advanced.ddc_busy = true;
                     self.advanced.ddc = None;
-                    set_text(self.advanced.ddc_note, "Reading monitor-reported controls…");
+                    set_text(self.advanced.ddc_note, "Reading controls from the monitor…");
                     self.worker.submit(Command::ReadDdc { id });
                     self.update_arrangement();
                 }

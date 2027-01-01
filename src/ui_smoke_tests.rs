@@ -2619,6 +2619,26 @@ fn verify_adaptive_design(f: &Fixture) {
     dpi_proxy(f, old_dpi, old_client.right, old_client.bottom);
 }
 
+// Keep successful CI output compact, but report the exact matrix row on
+// any panic (including panics raised by nested GDI/MSAA helper assertions).
+struct CaseTrace(String);
+impl Drop for CaseTrace {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!("Native failing case: {}", self.0);
+        }
+    }
+}
+
+fn page_trace(page: Page) -> &'static str {
+    match page {
+        Page::Displays => "Displays",
+        Page::Monitors => "Monitors",
+        Page::Audio => "Audio",
+        Page::Devices => "Devices",
+    }
+}
+
 // Simulate the native resize loop by resizing only our own HWND. No global
 // pointer injection, system DPI settings, registry writes or desktop capture.
 fn verify_live_resize(f: &Fixture) {
@@ -2671,8 +2691,17 @@ fn verify_live_resize(f: &Fixture) {
                 (1200, 760),
                 (360, 320),
             ] {
+                let _case = CaseTrace(format!(
+                    "live resize {}: requested {width}×{height} DIP, {dpi} DPI, text {scale}%",
+                    page_trace(page),
+                ));
                 f.resize_client(px(width), px(height));
                 {
+                    let actual = client_rect(f.hwnd);
+                    let _actual = CaseTrace(format!(
+                        "live resize actual client {}×{} px",
+                        actual.right, actual.bottom
+                    ));
                     let d = f.dashboard();
                     assert!(d.advanced.page == page, "drag resize changed selected page");
                     controls += verify_visible_controls(f.hwnd, dpi);
@@ -2831,6 +2860,7 @@ fn verify_mock_taskbar_widget(f: &Fixture) {
         set_for_test(palette);
         for dpi in [96, 144, 192] {
             for (state, snapshot) in &states {
+                let _case = CaseTrace(format!("widget {theme_name}: {state} at {dpi} DPI"));
                 let widget = TaskbarWidget::preview_for_test(f.hwnd, MOCK_OPEN, snapshot, dpi)
                     .expect("could not create native widget mock");
                 let hwnd = widget.hwnd_for_test();
