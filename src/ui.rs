@@ -34,10 +34,12 @@ use crate::display_map::{DisplayMap, MAP_CHANGED, fill, rounded, text};
 use crate::icon::AppIcon;
 use crate::layout::DisplayModes;
 use crate::model::{DisplayTile, Monitor, Setting};
+use crate::nav_glyphs::{self, NavGlyph};
 use crate::peripheral_tray::Preference;
 use crate::peripherals::{BatterySource, PeripheralSnapshot, ScanState};
 use crate::profiles::{HotkeyAction, HotkeyBindings, HotkeyChord, Hotkeys, LayoutProfile};
 use crate::slider_design;
+use crate::taskbar_selection::{Selection, SelectionStore};
 use crate::taskbar_widget::TaskbarWidget;
 use crate::theme::{self, Appearance};
 use crate::worker::Worker;
@@ -97,6 +99,10 @@ const HOTKEY_ACTION: u16 = 156;
 const HOTKEY_CHORD: u16 = 157;
 const HOTKEY_SAVE: u16 = 158;
 const DEVICES_READ: u16 = 159;
+const DEVICES_TASKBAR: u16 = 160;
+const DEVICES_AUTO: u16 = 161;
+const DEVICES_CLEAR: u16 = 162;
+const DEVICE_TASKBAR_TOGGLE: u16 = 163;
 
 const WINDOW_STYLE: u32 = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
 const WINDOW_EX_STYLE: u32 = WS_EX_APPWINDOW | WS_EX_CONTROLPARENT;
@@ -501,10 +507,11 @@ impl AdvancedUi {
     }
 }
 
-// The device list is read-only. Native STATIC controls expose actual text
-// (no pretend sliders) and a painted, noninteractive gauge represents only
-// a fresh battery percentage reported by Windows.
+// Battery levels are read-only; device selection is a local display preference.
+// Native STATIC controls expose actual text and fresh percentages only.
 struct DeviceCard {
+    identity: String,
+    taskbar_toggle: HWND,
     frame: HWND,
     detail: HWND,
     battery: HWND,
@@ -513,7 +520,7 @@ struct DeviceCard {
 
 impl DeviceCard {
     fn handles(&self) -> impl Iterator<Item = HWND> + '_ {
-        [self.frame, self.detail, self.battery]
+        [self.frame, self.detail, self.battery, self.taskbar_toggle]
             .into_iter()
             .chain(self.bar)
     }
@@ -526,6 +533,11 @@ struct DevicesUi {
     last_checked: HWND,
     note: HWND,
     widget_status: HWND,
+    taskbar_toggle: HWND,
+    selection_auto: HWND,
+    selection_clear: HWND,
+    selection_status: HWND,
+    selection: Selection,
     cards: Vec<DeviceCard>,
     snapshot: PeripheralSnapshot,
     pending: Option<u64>,
@@ -545,6 +557,11 @@ impl DevicesUi {
             last_checked: label(content, "Last checked: never"),
             note: label(content, PERIPHERAL_SOURCE_NOTE),
             widget_status: label(content, "Taskbar battery: Off"),
+            taskbar_toggle: button(content, "Show battery", DEVICES_TASKBAR),
+            selection_auto: button(content, "Auto pick", DEVICES_AUTO),
+            selection_clear: button(content, "Clear picks", DEVICES_CLEAR),
+            selection_status: label(content, "Auto pick: lowest battery"),
+            selection: Selection::default(),
             cards: Vec::new(),
             snapshot: PeripheralSnapshot::default(),
             pending: None,
@@ -571,6 +588,7 @@ impl DevicesUi {
         mark_label(result.last_checked, false, true);
         mark_label(result.note, false, true);
         mark_label(result.widget_status, false, true);
+        mark_label(result.selection_status, false, true);
         Ok(result)
     }
     fn handles(&self) -> impl Iterator<Item = HWND> + '_ {
@@ -581,6 +599,10 @@ impl DevicesUi {
             self.last_checked,
             self.note,
             self.widget_status,
+            self.taskbar_toggle,
+            self.selection_auto,
+            self.selection_clear,
+            self.selection_status,
         ]
         .into_iter()
         .chain(self.cards.iter().flat_map(DeviceCard::handles))
@@ -620,8 +642,13 @@ struct Dashboard {
     advanced: AdvancedUi,
     devices: DevicesUi,
     battery_preference: Option<Preference>,
+    selection_store: Option<SelectionStore>,
+    #[cfg(test)]
+    mock_battery_enabled: bool,
     taskbar_widget: Option<TaskbarWidget>,
     widget_timer_running: bool,
+    widget_reading_fresh: bool,
+    sidebar: bool,
     accessible: Option<IAccPropServices>,
     cards: Vec<MonitorCard>,
     dpi: u32,
@@ -792,6 +819,14 @@ impl Dashboard {
             Ok(pref) => dashboard.battery_preference = Some(pref),
             Err(e) => dashboard.set_status(&e),
         }
+        match SelectionStore::load_default() {
+            Ok(store) => {
+                dashboard.devices.selection = store.current().clone();
+                dashboard.selection_store = Some(store);
+            }
+            Err(e) => dashboard.set_status(&e),
+        }
+        dashboard.update_selection_controls();
         match TaskbarWidget::new(hwnd, SHOW_DEVICES_FROM_WIDGET) {
             Ok(widget) => dashboard.taskbar_widget = Some(widget),
             Err(e) => dashboard.set_status(&e),
@@ -920,8 +955,13 @@ impl Dashboard {
             advanced: AdvancedUi::new(hwnd, content)?,
             devices: DevicesUi::new(content)?,
             battery_preference: None,
+            selection_store: None,
+            #[cfg(test)]
+            mock_battery_enabled: false,
             taskbar_widget: None,
             widget_timer_running: false,
+            widget_reading_fresh: false,
+            sidebar: false,
             accessible,
             cards: Vec::new(),
             dpi: unsafe { GetDpiForWindow(hwnd) }.max(96),
@@ -1188,6 +1228,7 @@ impl Dashboard {
                 self.devices.last_checked,
                 self.devices.note,
                 self.devices.widget_status,
+                self.devices.selection_status,
             ] {
                 SendMessageW(h, WM_SETFONT, meta_font as usize, 1);
             }
@@ -2294,10 +2335,20 @@ impl Dashboard {
                 GetSystemMetricsForDpi(SM_CXVSCROLL, GetDpiForWindow(self.view).max(96))
             }
         };
+        // Wide windows gain a true fixed navigation rail, separate from the
+        // scroll canvas. Compact windows keep the single segmented control.
+        let sidebar =
+            r.right >= self.px(1100) && r.bottom >= self.px(560) && self.text_scale <= 150;
+        let changed_sidebar = self.sidebar != sidebar;
+        self.sidebar = sidebar;
         let shell = Grid::content_width(
             (r.right - scrollbar).max(0),
             self.px(dt::WINDOW_PAD),
-            self.px(dt::CONTENT_MAX),
+            if sidebar {
+                r.right
+            } else {
+                self.px(dt::CONTENT_MAX)
+            },
         );
         let padding = shell.x;
         let shell_w = shell.width;
@@ -2313,8 +2364,26 @@ impl Dashboard {
         let tab_h = self.chrome_px(dt::CONTROL_MIN);
         let tab_gap = self.px(dt::MICRO);
         let nav_pad = self.px(dt::MICRO);
-        let nav_width = shell_w.min(self.px(600).max(self.chrome_px(440)));
-        let nav_x = padding + (shell_w - nav_width).max(0) / 2;
+        let tab_icon_space = self.px(24 + dt::RELATED);
+        let nav_width = if sidebar {
+            self.px(208).max(
+                self.advanced
+                    .nav
+                    .iter()
+                    .map(|&h| self.button_width(h, 0))
+                    .max()
+                    .unwrap_or(0)
+                    + tab_icon_space
+                    + 2 * nav_pad,
+            )
+        } else {
+            shell_w.min(self.px(600).max(self.chrome_px(440)))
+        };
+        let nav_x = if sidebar {
+            padding
+        } else {
+            padding + (shell_w - nav_width).max(0) / 2
+        };
         let nav_inside_w = (nav_width - 2 * nav_pad).max(0);
         let tab_min = self
             .advanced
@@ -2323,15 +2392,31 @@ impl Dashboard {
             .map(|h| self.button_width(h, 0))
             .max()
             .unwrap_or(0);
-        let tab_cols = if nav_inside_w >= 4 * tab_min + 3 * tab_gap {
+        let tab_cols = if sidebar {
+            1
+        } else if nav_inside_w >= 4 * tab_min + 3 * tab_gap {
             4
         } else {
             2
         };
         let tab_rows = 4 / tab_cols;
-        let nav_height = tab_rows * tab_h + (tab_rows - 1) * tab_gap + 2 * nav_pad;
-        let header = tabs_y + nav_height + self.px(dt::RELATED);
+        let natural_nav_height = tab_rows * tab_h + (tab_rows - 1) * tab_gap + 2 * nav_pad;
         let footer = 2 * self.chrome_px(dt::META.line) + self.px(dt::RELATED);
+        let header = if sidebar {
+            tabs_y
+        } else {
+            tabs_y + natural_nav_height + self.px(dt::RELATED)
+        };
+        let view_x = if sidebar {
+            nav_x + nav_width + self.px(dt::RELATED)
+        } else {
+            0
+        };
+        let nav_height = if sidebar {
+            (r.bottom - footer - tabs_y - self.px(dt::RELATED)).max(natural_nav_height)
+        } else {
+            natural_nav_height
+        };
         let mut layout = PositionBatch::new(self.hwnd);
         let refresh_w = self.chrome_px(112).min(shell_w.max(0) / 3);
         let available_title = (shell_w - refresh_w - self.px(dt::RELATED)).max(0);
@@ -2365,6 +2450,16 @@ impl Dashboard {
         );
         let tabs_w = (nav_inside_w - (tab_cols - 1) * tab_gap).max(0);
         for (i, h) in self.advanced.nav.into_iter().enumerate() {
+            unsafe {
+                if sidebar {
+                    SetPropW(h, w!("KaijuSidebarTab"), 1usize as _);
+                } else {
+                    RemovePropW(h, w!("KaijuSidebarTab"));
+                }
+                if changed_sidebar {
+                    InvalidateRect(h, null(), 0);
+                }
+            }
             let col = i as i32 % tab_cols;
             let row = i as i32 / tab_cols;
             let left = tabs_w * col / tab_cols;
@@ -2379,9 +2474,9 @@ impl Dashboard {
         }
         layout.place(
             self.view,
-            0,
+            view_x,
             header,
-            r.right,
+            (r.right - view_x).max(0),
             (r.bottom - header - footer).max(0),
         );
         layout.place(
@@ -3211,6 +3306,7 @@ impl Dashboard {
         );
 
         let idle = self.layout_state == LayoutState::Idle;
+        self.update_selection_controls();
         let stable = idle
             && !self.refreshing
             && !self.display_dirty
@@ -3663,7 +3759,9 @@ impl Dashboard {
             l.place(bar, inside, y, w, self.px(dt::ROW_GAP));
             y += self.px(dt::ROW_GAP);
         }
-        y + self.px(dt::PANEL_INSET)
+        y += self.px(dt::RELATED);
+        l.place(card.taskbar_toggle, inside, y, w, self.v(dt::CONTROL_MIN));
+        y + self.v(dt::CONTROL_MIN) + self.px(dt::PANEL_INSET)
     }
 
     fn peripheral_summary_height(&self, w: i32) -> i32 {
@@ -3759,7 +3857,54 @@ impl Dashboard {
                 .cy,
             );
         l.place(d.widget_status, inside, y, w, widget_h);
-        y += widget_h + self.px(dt::PANEL_INSET);
+        y += widget_h + self.px(dt::RELATED);
+        // Three explicit local preference actions, with measured compact
+        // stacking rather than truncating captions at large system text.
+        let selection_buttons = [d.taskbar_toggle, d.selection_auto, d.selection_clear];
+        let button_min = self
+            .text_size(d.taskbar_toggle, "Show battery", None)
+            .cx
+            .max(self.text_size(d.taskbar_toggle, "Hide battery", None).cx)
+            + self.px(dt::PANEL_INSET);
+        let button_min = button_min.max(
+            selection_buttons
+                .iter()
+                .map(|&h| self.button_width(h, self.px(112)))
+                .max()
+                .unwrap_or(0),
+        );
+        if w >= button_min.saturating_mul(3) + gap.saturating_mul(2) {
+            for (i, h) in selection_buttons.into_iter().enumerate() {
+                let col = Grid::new(w, gap).span(i as u8 * 8, 8);
+                l.place(h, inside + col.x, y, col.width, row);
+            }
+            y += row + self.px(dt::RELATED);
+        } else {
+            for h in selection_buttons {
+                l.place(h, inside, y, w, row);
+                y += row + self.px(dt::RELATED);
+            }
+        }
+        let selection_h = self
+            .v(dt::META.line)
+            .max(
+                self.text_size(
+                    d.selection_status,
+                    "12 picks saved · 12 not in list",
+                    Some(w),
+                )
+                .cy,
+            )
+            .max(
+                self.text_size(
+                    d.selection_status,
+                    &read_control_caption(d.selection_status),
+                    Some(w),
+                )
+                .cy,
+            );
+        l.place(d.selection_status, inside, y, w, selection_h);
+        y += selection_h + self.px(dt::PANEL_INSET);
         l.place(d.frame, x, top, width, y - top);
         y += self.px(dt::SECTION_GAP);
         let columns = if width >= self.px(840) {
@@ -3799,18 +3944,195 @@ impl Dashboard {
     }
 
     fn battery_tray_enabled(&self) -> bool {
+        #[cfg(test)]
+        if self.battery_preference.is_none() {
+            return self.mock_battery_enabled;
+        }
         self.battery_preference
             .as_ref()
             .is_some_and(Preference::enabled)
     }
 
     fn widget_enabled(&self) -> bool {
-        self.battery_tray_enabled() && self.taskbar_widget.is_some()
+        self.battery_tray_enabled()
+            && self.taskbar_widget.is_some()
+            && !matches!(&self.devices.selection, Selection::Custom(picks) if picks.is_empty())
+    }
+
+    fn update_selection_controls(&self) {
+        let d = &self.devices;
+        let editable = self.layout_state == LayoutState::Idle;
+        let have_store = self.selection_store.is_some() || cfg!(test);
+        let can_toggle = self.battery_preference.is_some() || cfg!(test);
+        set_text(
+            d.taskbar_toggle,
+            if self.battery_tray_enabled() {
+                "Hide battery"
+            } else {
+                "Show battery"
+            },
+        );
+        self.annotate(
+            d.taskbar_toggle,
+            if self.battery_tray_enabled() {
+                "Hide battery on taskbar"
+            } else {
+                "Show battery on taskbar"
+            },
+        );
+        self.annotate(
+            d.selection_auto,
+            "Automatically show the device with the lowest battery",
+        );
+        self.annotate(d.selection_clear, "Clear saved taskbar device picks");
+        enable(d.taskbar_toggle, editable && can_toggle);
+        enable(
+            d.selection_auto,
+            editable && have_store && !d.selection.is_auto(),
+        );
+        let status = match &d.selection {
+            Selection::Auto => "Auto pick: lowest battery".to_owned(),
+            Selection::Custom(picks) => {
+                let present = d
+                    .snapshot
+                    .devices
+                    .iter()
+                    .filter(|device| d.selection.includes(&d.snapshot, device))
+                    .count();
+                if picks.is_empty() {
+                    "No devices picked".to_owned()
+                } else {
+                    format!(
+                        "{} picks saved · {} not in list",
+                        picks.len(),
+                        picks.len().saturating_sub(present)
+                    )
+                }
+            }
+        };
+        enable(
+            d.selection_clear,
+            editable
+                && have_store
+                && !matches!(&d.selection, Selection::Custom(picks) if picks.is_empty()),
+        );
+        set_text(d.selection_status, &status);
+        for card in &d.cards {
+            if let Some(device) = d
+                .snapshot
+                .devices
+                .iter()
+                .find(|device| device.identity() == card.identity)
+            {
+                let included = d.selection.includes(&d.snapshot, device);
+                set_text(
+                    card.taskbar_toggle,
+                    if included {
+                        "Hide device"
+                    } else {
+                        "Show device"
+                    },
+                );
+                self.annotate(
+                    card.taskbar_toggle,
+                    &format!(
+                        "{} {} {}",
+                        if included { "Hide" } else { "Show" },
+                        device.name,
+                        if included {
+                            "from taskbar"
+                        } else {
+                            "on taskbar"
+                        }
+                    ),
+                );
+                enable(card.taskbar_toggle, editable && have_store);
+            } else {
+                enable(card.taskbar_toggle, false);
+            }
+        }
+    }
+
+    fn change_taskbar_selection(&mut self, next: Selection) {
+        if self.devices.selection == next {
+            return;
+        }
+        let result = match self.selection_store.as_mut() {
+            Some(store) => store.set(next.clone()),
+            #[cfg(test)]
+            None => Ok(()),
+            #[cfg(not(test))]
+            None => {
+                Err("Taskbar picks could not be loaded. Restart the dashboard to retry.".into())
+            }
+        };
+        if let Err(e) = result {
+            self.set_status(&e);
+            return;
+        }
+        self.devices.selection = next;
+        self.update_selection_controls();
+        self.update_taskbar_widget();
+        self.sync_widget_timer();
+        self.sync_peripheral_polling();
+        if self.advanced.page == Page::Devices {
+            self.reflow();
+        }
+    }
+
+    fn device_selection_command(&mut self, wparam: WPARAM, source: HWND) {
+        if (wparam >> 16) as u16 != BN_CLICKED as u16
+            || self.layout_state != LayoutState::Idle
+            || self.advanced.page != Page::Devices
+            || source.is_null()
+            || unsafe { IsWindowEnabled(source) == 0 || IsWindowVisible(source) == 0 }
+        {
+            return;
+        }
+        let next = match wparam as u16 {
+            DEVICES_TASKBAR if source == self.devices.taskbar_toggle => {
+                self.toggle_peripheral_tray();
+                return;
+            }
+            DEVICES_AUTO if source == self.devices.selection_auto => Ok(Selection::Auto),
+            DEVICES_CLEAR if source == self.devices.selection_clear => {
+                Ok(Selection::Custom(Vec::new()))
+            }
+            DEVICE_TASKBAR_TOGGLE => {
+                let Some(card) = self
+                    .devices
+                    .cards
+                    .iter()
+                    .find(|card| card.taskbar_toggle == source)
+                else {
+                    return;
+                };
+                let Some(device) = self
+                    .devices
+                    .snapshot
+                    .devices
+                    .iter()
+                    .find(|device| device.identity() == card.identity)
+                else {
+                    return;
+                };
+                self.devices
+                    .selection
+                    .toggled(&self.devices.snapshot, device)
+            }
+            _ => return,
+        };
+        match next {
+            Ok(next) => self.change_taskbar_selection(next),
+            Err(e) => self.set_status(&e),
+        }
     }
 
     fn update_widget_status(&self) {
         let text = if !self.battery_tray_enabled() {
             "Taskbar battery: Off"
+        } else if matches!(&self.devices.selection, Selection::Custom(picks) if picks.is_empty()) {
+            "Taskbar battery: no devices picked"
         } else if let Some(widget) = self.taskbar_widget.as_ref() {
             widget.availability()
         } else {
@@ -3936,15 +4258,56 @@ impl Dashboard {
         set_text(d.note, &note);
     }
 
+    fn expire_peripheral_readings(&mut self) {
+        if self.peripheral_reading_fresh() {
+            return;
+        }
+        if self.widget_reading_fresh {
+            self.update_taskbar_widget();
+        }
+        if self.advanced.page != Page::Devices
+            || !self.devices.rendered_fresh
+            || unsafe { IsWindowVisible(self.hwnd) == 0 || IsIconic(self.hwnd) != 0 }
+        {
+            return;
+        }
+        // A stalled scan must not leave a gauge implying a current value.
+        // Rebuild once at the freshness transition, retaining the focused
+        // device action by its stable key instead of a transient HWND.
+        let focus = unsafe { GetFocus() };
+        let focused = self
+            .devices
+            .cards
+            .iter()
+            .find(|card| card.taskbar_toggle == focus)
+            .map(|card| card.identity.clone());
+        self.update_peripheral_text();
+        self.rebuild_peripheral_cards();
+        self.reflow();
+        if let Some(identity) = focused {
+            if let Some(target) = self
+                .devices
+                .cards
+                .iter()
+                .find(|card| card.identity == identity)
+                .map(|card| card.taskbar_toggle)
+            {
+                if unsafe { IsWindowEnabled(target) != 0 } {
+                    unsafe {
+                        SetFocus(target);
+                    }
+                    self.reveal_focus(target);
+                }
+            }
+        }
+    }
+
     fn update_taskbar_widget(&mut self) {
         let fresh = self.peripheral_reading_fresh();
         if let Some(widget) = self.taskbar_widget.as_mut() {
-            if fresh || !matches!(self.devices.snapshot.state, ScanState::Ready) {
-                widget.update(&self.devices.snapshot);
-            } else {
-                widget.invalidate_reading();
-            }
+            widget.update_selection(&self.devices.snapshot, &self.devices.selection, fresh);
             widget.refresh_theme();
+            self.widget_reading_fresh = fresh;
         }
         self.update_widget_status();
     }
@@ -3953,6 +4316,9 @@ impl Dashboard {
         let enabled = !self.battery_tray_enabled();
         let result = match self.battery_preference.as_mut() {
             Some(pref) => pref.set(enabled),
+            #[cfg(test)]
+            None => { self.mock_battery_enabled = enabled; Ok(()) },
+            #[cfg(not(test))]
             None => Err("The taskbar battery preference could not be loaded. Restart the dashboard to retry.".into()),
         };
         if let Err(e) = result {
@@ -3962,6 +4328,10 @@ impl Dashboard {
         self.update_taskbar_widget();
         self.sync_widget_timer();
         self.sync_peripheral_polling();
+        self.update_selection_controls();
+        if self.advanced.page == Page::Devices {
+            self.reflow();
+        }
         if enabled && self.taskbar_widget.is_none() {
             self.set_status("Taskbar battery is unavailable on this Windows session.");
         } else if enabled {
@@ -4083,6 +4453,8 @@ impl Dashboard {
                     h
                 });
             let card = DeviceCard {
+                identity: device.identity(),
+                taskbar_toggle: button(self.content, "Show device", DEVICE_TASKBAR_TOGGLE),
                 frame,
                 detail,
                 battery,
@@ -4093,6 +4465,7 @@ impl Dashboard {
                 SendMessageW(frame, WM_SETFONT, self.section_font as usize, 1);
                 SendMessageW(detail, WM_SETFONT, self.meta_font as usize, 1);
                 SendMessageW(battery, WM_SETFONT, self.value_font as usize, 1);
+                SendMessageW(card.taskbar_toggle, WM_SETFONT, self.font as usize, 1);
                 SetWindowPos(
                     frame,
                     HWND_BOTTOM,
@@ -4108,6 +4481,8 @@ impl Dashboard {
         self.devices.cards = cards;
         self.devices.rendered_fresh = fresh;
         self.devices.dirty = false;
+        self.update_selection_controls();
+        self.order_tab_controls();
         self.page_visibility();
     }
 
@@ -5011,7 +5386,11 @@ impl Dashboard {
             self.advanced.audio_track,
             self.advanced.audio_mute,
             self.devices.refresh,
+            self.devices.taskbar_toggle,
+            self.devices.selection_auto,
+            self.devices.selection_clear,
         ]);
+        body.extend(self.devices.cards.iter().map(|card| card.taskbar_toggle));
         unsafe {
             for handle in header.into_iter().rev().chain(body.into_iter().rev()) {
                 if !handle.is_null() {
@@ -5371,6 +5750,7 @@ unsafe extern "system" fn focus_subclass(
                     w!("KaijuHovered"),
                     w!("KaijuLabelRole"),
                     w!("KaijuNavBackdrop"),
+                    w!("KaijuSidebarTab"),
                     w!("KaijuBatteryLevel"),
                 ] {
                     RemovePropW(hwnd, prop);
@@ -5516,11 +5896,16 @@ unsafe extern "system" fn window_proc(
                 }
             }
             WM_TIMER if wparam == WIDGET_TIMER => {
+                // Selection changes do not constitute another device scan.
+                // Age is measured from the real result, even if a new scan
+                // remains pending or the selection was just changed.
+                dashboard.expire_peripheral_readings();
                 dashboard.sync_widget_timer();
             }
             WM_TIMER if wparam == PERIPHERALS_TIMER => {
                 dashboard.sync_peripheral_polling();
                 if dashboard.peripheral_interest() {
+                    dashboard.expire_peripheral_readings();
                     dashboard.update_peripheral_text();
                     dashboard.request_peripherals();
                 }
@@ -5620,6 +6005,9 @@ unsafe extern "system" fn window_proc(
                 ShowWindow(hwnd, SW_HIDE);
                 dashboard.revert_hidden_preview();
                 dashboard.sync_peripheral_polling();
+            }
+            WM_COMMAND if (DEVICES_TASKBAR..=DEVICE_TASKBAR_TOGGLE).contains(&(wparam as u16)) => {
+                dashboard.device_selection_command(wparam, lparam as HWND);
             }
             WM_COMMAND => dashboard.command(wparam),
             WM_HSCROLL if lparam != 0 => dashboard.slider_changed(lparam as HWND),
@@ -5791,9 +6179,13 @@ fn draw_item(lparam: LPARAM) -> LRESULT {
             rounded(
                 item.hDC,
                 track,
-                px(dt::CARD_RADIUS),
+                px(2 * dt::CONTROL_RADIUS),
                 p.control,
-                p.border,
+                if p.appearance == Appearance::HighContrast {
+                    p.border
+                } else {
+                    p.control
+                },
                 px(dt::BORDER).max(1),
             );
         } else if item.CtlType == ODT_STATIC
@@ -5844,7 +6236,11 @@ fn draw_item(lparam: LPARAM) -> LRESULT {
                 frame,
                 px(dt::CARD_RADIUS),
                 p.surface,
-                p.separator,
+                if p.appearance == Appearance::HighContrast {
+                    p.border
+                } else {
+                    p.surface
+                },
                 px(dt::BORDER).max(1),
             );
             let header = RECT {
@@ -5864,6 +6260,8 @@ fn draw_item(lparam: LPARAM) -> LRESULT {
             let id = item.CtlID as u16;
             let nav = [TAB_DISPLAYS, TAB_MONITORS, TAB_AUDIO, TAB_DEVICES].contains(&id);
             let header = nav || id == REFRESH;
+            let rail = nav && !GetPropW(item.hwndItem, w!("KaijuSidebarTab")).is_null();
+            let high_contrast = p.appearance == Appearance::HighContrast;
             let active = nav && !GetPropW(item.hwndItem, w!("KaijuCurrentTab")).is_null();
             let hover = !GetPropW(item.hwndItem, w!("KaijuHovered")).is_null();
             let disabled = item.itemState & ODS_DISABLED != 0;
@@ -5883,7 +6281,7 @@ fn draw_item(lparam: LPARAM) -> LRESULT {
                 } else if active {
                     (
                         p.raised,
-                        p.accent,
+                        p.raised,
                         if disabled {
                             p.disabled_text
                         } else {
@@ -5893,9 +6291,17 @@ fn draw_item(lparam: LPARAM) -> LRESULT {
                 } else if disabled {
                     (p.control, p.control, p.disabled_text)
                 } else if pressed {
-                    (p.pressed, p.border, p.text)
+                    (
+                        p.pressed,
+                        if high_contrast { p.border } else { p.pressed },
+                        p.text,
+                    )
                 } else if hover {
-                    (p.hover, p.border, p.text)
+                    (
+                        p.hover,
+                        if high_contrast { p.border } else { p.hover },
+                        p.text,
+                    )
                 } else {
                     (p.control, p.control, p.secondary)
                 }
@@ -5912,7 +6318,11 @@ fn draw_item(lparam: LPARAM) -> LRESULT {
                     p.on_accent,
                 )
             } else if disabled {
-                (p.control, p.separator, p.disabled_text)
+                (
+                    p.control,
+                    if high_contrast { p.border } else { p.control },
+                    p.disabled_text,
+                )
             } else {
                 (
                     if pressed {
@@ -5922,7 +6332,13 @@ fn draw_item(lparam: LPARAM) -> LRESULT {
                     } else {
                         p.control
                     },
-                    p.border,
+                    if high_contrast || [REVERT, DDC_INPUT_SET, SWAP].contains(&id) {
+                        p.border
+                    } else if pressed || hover {
+                        p.separator
+                    } else {
+                        p.control
+                    },
                     p.text,
                 )
             };
@@ -5946,16 +6362,79 @@ fn draw_item(lparam: LPARAM) -> LRESULT {
                     .max(1),
                 );
             }
+            let caption = read_control_caption(item.hwndItem);
+            let mut label_rect = RECT {
+                left: rect.left + px(dt::RELATED),
+                right: rect.right - px(dt::RELATED),
+                ..rect
+            };
+            let mut align = DT_CENTER;
+            if nav {
+                let glyph = match id {
+                    TAB_DISPLAYS => NavGlyph::Displays,
+                    TAB_MONITORS => NavGlyph::Monitors,
+                    TAB_AUDIO => NavGlyph::Audio,
+                    _ => NavGlyph::Devices,
+                };
+                let chars = caption.encode_utf16().collect::<Vec<_>>();
+                let mut size = SIZE::default();
+                GetTextExtentPoint32W(item.hDC, chars.as_ptr(), chars.len() as i32, &mut size);
+                let glyph_size = px(20).min((rect.bottom - rect.top - px(dt::RELATED)).max(1));
+                let glyph_gap = px(dt::RELATED);
+                let together = size.cx + glyph_size + glyph_gap;
+                if together <= label_rect.right - label_rect.left {
+                    let left = if rail {
+                        label_rect.left + px(dt::MICRO)
+                    } else {
+                        label_rect.left + (label_rect.right - label_rect.left - together) / 2
+                    };
+                    let top = rect.top + (rect.bottom - rect.top - glyph_size) / 2;
+                    nav_glyphs::draw(
+                        item.hDC,
+                        glyph,
+                        RECT {
+                            left,
+                            top,
+                            right: left + glyph_size,
+                            bottom: top + glyph_size,
+                        },
+                        fg,
+                        bg,
+                    );
+                    label_rect.left = left + glyph_size + glyph_gap;
+                    align = DT_LEFT;
+                } else if rail {
+                    align = DT_LEFT;
+                }
+                // Shape as well as colour marks the selection; the raised
+                // native segment and small indicator remain visible with
+                // hover, and Windows exposes the current tab by name.
+                if active && !high_contrast {
+                    let marker = if rail {
+                        RECT {
+                            left: rect.left + px(dt::MICRO),
+                            right: rect.left + px(dt::MICRO) + px(2),
+                            top: rect.top + px(dt::RELATED),
+                            bottom: rect.bottom - px(dt::RELATED),
+                        }
+                    } else {
+                        let cx = (rect.left + rect.right) / 2;
+                        RECT {
+                            left: cx - px(dt::RELATED),
+                            right: cx + px(dt::RELATED),
+                            top: rect.bottom - px(dt::MICRO),
+                            bottom: rect.bottom - px(2),
+                        }
+                    };
+                    fill(item.hDC, marker, p.accent);
+                }
+            }
             text(
                 item.hDC,
-                RECT {
-                    left: rect.left + px(dt::RELATED),
-                    right: rect.right - px(dt::RELATED),
-                    ..rect
-                },
-                &read_control_caption(item.hwndItem),
+                label_rect,
+                &caption,
                 fg,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                align | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
             );
             if item.itemState & ODS_FOCUS != 0 {
                 focus_outline(

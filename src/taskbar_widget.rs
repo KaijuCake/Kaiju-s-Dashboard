@@ -4,15 +4,55 @@
 use crate::design_tokens as dt;
 use std::time::Duration;
 
-pub const WIDTH_DIP: i32 = 22 * dt::UNIT;
+pub const WIDTH_DIP: i32 = 28 * dt::UNIT;
+pub const MAX_VISIBLE: usize = 4;
+pub const MORE_DIP: i32 = 10 * dt::UNIT;
 pub const HEIGHT_DIP: i32 = 8 * dt::UNIT;
 const READING_MAX_AGE: Duration = Duration::from_secs(180);
 const ANCHOR_MAX_AGE: Duration = Duration::from_millis(2500);
 
-fn desired_size(text_scale: u32) -> (i32, i32) {
-    let scale = i32::try_from(text_scale.clamp(100, 225)).unwrap();
-    let scale_up = |dip| ((dip * scale + 100 * dt::UNIT - 1) / (100 * dt::UNIT)) * dt::UNIT;
-    (scale_up(WIDTH_DIP), scale_up(HEIGHT_DIP))
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct StripLayout {
+    visible: usize,
+    show_more: bool,
+    width: i32,
+    height: i32,
+}
+fn scaled_dip(dip: i32, text_scale: u32) -> i32 {
+    let scale = text_scale.clamp(100, 225) as i32;
+    ((dip * scale + 100 * dt::UNIT - 1) / (100 * dt::UNIT)) * dt::UNIT
+}
+// Candidates are descending width, at most 8. Prefer more devices, then
+// explicit overflow count. A narrower no-marker fallback still exposes the
+// number hidden in the accessible caption and Devices availability label.
+fn strip_options(total: usize, text_scale: u32) -> Vec<StripLayout> {
+    let mut choices = Vec::new();
+    for visible in (1..=total.min(MAX_VISIBLE)).rev() {
+        for show_more in [true, false] {
+            if show_more && visible == total {
+                continue;
+            }
+            let width = visible as i32 * WIDTH_DIP + if show_more { MORE_DIP } else { 0 };
+            choices.push(StripLayout {
+                visible,
+                show_more,
+                width: scaled_dip(width, text_scale),
+                height: scaled_dip(HEIGHT_DIP, text_scale),
+            });
+        }
+    }
+    choices
+}
+fn strip_status(visible: usize, total: usize) -> String {
+    if total == 0 {
+        "No devices selected for the taskbar.".into()
+    } else if visible < total && visible == MAX_VISIBLE {
+        format!("Showing {visible} of {total} selected; widget displays up to {MAX_VISIBLE}.")
+    } else if visible < total {
+        format!("Showing {visible} of {total} selected; not enough taskbar space.")
+    } else {
+        "Taskbar battery visible.".into()
+    }
 }
 fn current_percent(p: Option<u8>, age: Option<Duration>) -> Option<u8> {
     p.filter(|n| *n <= 100 && age.is_some_and(|age| age < READING_MAX_AGE))
@@ -29,8 +69,9 @@ fn exact_label(p: Option<u8>) -> String {
 mod native {
     use super::*;
     use crate::display_map::{fill, rounded, text};
-    use crate::peripherals::PeripheralSnapshot;
+    use crate::peripherals::{DeviceCategory, PeripheralSnapshot};
     use crate::taskbar_anchor::{self, Anchor, AnchorFailure};
+    use crate::taskbar_selection::{Selection, WidgetEntry};
     use crate::theme;
     use std::cell::{Cell, RefCell};
     use std::ptr::{null, null_mut};
@@ -56,18 +97,32 @@ mod native {
     const WS_EX: u32 = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
 
     struct Reading {
-        percent: Option<u8>,
+        entries: Vec<WidgetEntry>,
         scanned: Option<Instant>,
         summary: String,
     }
     impl Default for Reading {
         fn default() -> Self {
             Self {
-                percent: None,
+                entries: vec![WidgetEntry {
+                    name: "Peripheral battery".into(),
+                    category: DeviceCategory::Other,
+                    percent: None,
+                }],
                 scanned: None,
                 summary: "Peripheral batteries not checked".into(),
             }
         }
+    }
+    fn selected_summary(entries: &[WidgetEntry]) -> String {
+        if entries.is_empty() {
+            return "No devices selected for the taskbar".into();
+        }
+        entries
+            .iter()
+            .map(|entry| format!("{}: {}", entry.name, exact_label(entry.percent)))
+            .collect::<Vec<_>>()
+            .join("; ")
     }
     struct State {
         owner: HWND,
@@ -77,6 +132,8 @@ mod native {
         text_scale: Cell<u32>,
         reading: RefCell<Reading>,
         font: Cell<HFONT>,
+        visible: Cell<usize>,
+        show_more: Cell<bool>,
     }
     impl State {
         fn font(&self) {
@@ -118,19 +175,24 @@ mod native {
             }
         }
         fn caption(&self) {
-            let wide: Vec<u16> = format!("Open Devices: {}", self.reading.borrow().summary)
+            let reading = self.reading.borrow();
+            let total = reading.entries.len();
+            let visible = self.visible.get().min(total);
+            let suffix = if visible < total {
+                format!(". {}", strip_status(visible, total))
+            } else {
+                String::new()
+            };
+            let wide: Vec<u16> = format!("Open Devices: {}{suffix}", reading.summary)
                 .encode_utf16()
                 .filter(|c| *c != 0)
                 .chain([0])
                 .collect();
+            drop(reading);
             unsafe {
                 SetWindowTextW(self.button.get(), wide.as_ptr());
                 InvalidateRect(self.button.get(), null(), 0);
             }
-        }
-        fn percent(&self) -> Option<u8> {
-            let reading = self.reading.borrow();
-            current_percent(reading.percent, reading.scanned.map(|t| t.elapsed()))
         }
     }
     impl Drop for State {
@@ -143,16 +205,14 @@ mod native {
         }
     }
 
-    #[derive(Clone, Copy)]
     struct Request {
         epoch: u64,
-        width: i32,
-        height: i32,
+        options: Vec<StripLayout>,
     }
     struct Observation {
         epoch: u64,
         at: Instant,
-        anchor: Result<Anchor, AnchorFailure>,
+        anchor: Result<(Anchor, StripLayout), AnchorFailure>,
     }
     struct Probe {
         tx: SyncSender<Request>,
@@ -166,7 +226,15 @@ mod native {
             // Drop never joins a potentially blocked shell/UIA provider.
             thread::spawn(move || {
                 while let Ok(r) = requests.recv() {
-                    let anchor = taskbar_anchor::find_anchor(r.width, r.height);
+                    let sizes: Vec<_> = r.options.iter().map(|o| (o.width, o.height)).collect();
+                    let anchor =
+                        taskbar_anchor::find_anchor_options(&sizes).and_then(|(anchor, index)| {
+                            r.options
+                                .get(index)
+                                .copied()
+                                .map(|layout| (anchor, layout))
+                                .ok_or(AnchorFailure::InvalidGeometry)
+                        });
                     if observed
                         .send(Observation {
                             epoch: r.epoch,
@@ -190,7 +258,7 @@ mod native {
         inflight: bool,
         enabled: bool,
         epoch: u64,
-        observation: Option<(Anchor, Instant)>,
+        observation: Option<(Anchor, StripLayout, Instant)>,
         placed: Option<(i32, i32, i32, i32, u32, usize)>,
         status: String,
     }
@@ -215,6 +283,8 @@ mod native {
                 text_scale: Cell::new(theme::text_scale_percent().clamp(100, 225)),
                 reading: RefCell::new(Reading::default()),
                 font: Cell::new(null_mut()),
+                visible: Cell::new(1),
+                show_more: Cell::new(false),
             });
             let hwnd = unsafe {
                 CreateWindowExW(
@@ -259,20 +329,60 @@ mod native {
             })
         }
 
+        #[cfg_attr(not(test), allow(dead_code))]
         pub fn update(&mut self, snapshot: &PeripheralSnapshot) {
+            self.update_selection(snapshot, &Selection::default(), true);
+        }
+        pub fn update_selection(
+            &mut self,
+            snapshot: &PeripheralSnapshot,
+            selection: &Selection,
+            fresh: bool,
+        ) {
+            let entries = selection.entries(snapshot, fresh);
+            let count = entries.len();
+            let old_count = self.state.reading.borrow().entries.len();
+            let summary = if matches!(selection, Selection::Auto) && fresh {
+                snapshot.summary()
+            } else {
+                selected_summary(&entries)
+            };
             self.state.reading.replace(Reading {
-                percent: snapshot.lowest_connected().and_then(|d| d.battery),
-                scanned: Some(Instant::now()),
-                summary: snapshot.summary(),
+                entries,
+                scanned: fresh.then(Instant::now),
+                summary,
             });
+            if old_count != count {
+                self.taskbar_created();
+                self.state.visible.set(count.min(MAX_VISIBLE));
+                self.state.show_more.set(count > MAX_VISIBLE);
+            }
+            if count == 0 {
+                self.withdraw();
+                self.status = strip_status(0, 0);
+            }
             self.state.caption();
         }
 
         pub fn invalidate_reading(&mut self) {
-            self.state.reading.replace(Reading {
-                summary: "Peripheral batteries: refresh needed".into(),
-                ..Reading::default()
-            });
+            let mut reading = self.state.reading.borrow_mut();
+            // The UI timer uses the authoritative checked_at freshness. Once
+            // all displayed readings have been invalidated, a later tick
+            // must not send WM_SETTEXT/InvalidateRect again.
+            if reading.scanned.is_none()
+                && reading.entries.iter().all(|entry| entry.percent.is_none())
+            {
+                return;
+            }
+            reading.scanned = None;
+            for entry in &mut reading.entries {
+                entry.percent = None;
+            }
+            reading.summary = format!(
+                "Peripheral batteries: refresh needed. {}",
+                selected_summary(&reading.entries)
+            );
+            drop(reading);
             self.state.caption();
         }
 
@@ -324,7 +434,21 @@ mod native {
                 self.epoch = self.epoch.wrapping_add(1);
                 self.status = "Waiting for a safe taskbar slot.".into();
             }
-            if self.state.reading.borrow().percent.is_some() && self.state.percent().is_none() {
+            let (count, expired) = {
+                let reading = self.state.reading.borrow();
+                (
+                    reading.entries.len(),
+                    reading
+                        .scanned
+                        .is_some_and(|t| t.elapsed() >= READING_MAX_AGE),
+                )
+            };
+            if count == 0 {
+                self.withdraw();
+                self.status = strip_status(0, 0);
+                return;
+            }
+            if expired {
                 self.invalidate_reading();
             }
             let scale = theme::text_scale_percent().clamp(100, 225);
@@ -361,9 +485,9 @@ mod native {
                 result.filter(|r| observation_is_fresh(r.epoch, self.epoch, r.at.elapsed()))
             {
                 match observation.anchor {
-                    Ok(anchor) => {
-                        self.observation = Some((anchor, observation.at));
-                        self.status = "Taskbar battery visible.".into();
+                    Ok((anchor, layout)) => {
+                        self.observation = Some((anchor, layout, observation.at));
+                        self.status = strip_status(layout.visible, count);
                     }
                     Err(failure) => {
                         self.observation = None;
@@ -371,10 +495,10 @@ mod native {
                     }
                 }
             }
-            let valid = self.observation.as_ref().filter(|(a, at)| {
+            let valid = self.observation.as_ref().filter(|(a, _, at)| {
                 at.elapsed() < ANCHOR_MAX_AGE && taskbar_anchor::anchor_still_safe(*a)
             });
-            let place = valid.map(|(a, _)| {
+            let place = valid.map(|(a, _, _)| {
                 (
                     a.rect.left,
                     a.rect.top,
@@ -385,7 +509,15 @@ mod native {
                 )
             });
             if let Some(place) = place.filter(|p| p.2 > 0 && p.3 > 0) {
-                let changed = self.placed != Some(place);
+                let layout = valid.expect("verified placement").1;
+                let layout_changed = self.state.visible.get() != layout.visible
+                    || self.state.show_more.get() != layout.show_more;
+                let changed = self.placed != Some(place) || layout_changed;
+                if layout_changed {
+                    self.state.visible.set(layout.visible);
+                    self.state.show_more.set(layout.show_more);
+                    self.state.caption();
+                }
                 if changed || unsafe { IsWindowVisible(self.hwnd) } == 0 {
                     let (x, y, w, h, dpi, _) = place;
                     if self.state.dpi.get() != dpi {
@@ -421,14 +553,13 @@ mod native {
                 self.withdraw();
             }
             if !self.inflight {
-                let (width, height) = desired_size(self.state.text_scale.get());
+                let options = strip_options(count, self.state.text_scale.get());
                 if let Some(probe) = &self.probe {
                     self.inflight = probe
                         .tx
                         .try_send(Request {
                             epoch: self.epoch,
-                            width,
-                            height,
+                            options,
                         })
                         .is_ok();
                 }
@@ -442,13 +573,58 @@ mod native {
             snapshot: &PeripheralSnapshot,
             dpi: u32,
         ) -> Result<Self, String> {
+            Self::preview_for_test_selection(
+                owner,
+                open_message,
+                snapshot,
+                &Selection::default(),
+                dpi,
+            )
+        }
+        #[cfg(test)]
+        pub(crate) fn preview_for_test_selection(
+            owner: HWND,
+            open_message: u32,
+            snapshot: &PeripheralSnapshot,
+            selection: &Selection,
+            dpi: u32,
+        ) -> Result<Self, String> {
+            Self::preview_for_test_selection_with_limit(
+                owner,
+                open_message,
+                snapshot,
+                selection,
+                dpi,
+                MAX_VISIBLE,
+            )
+        }
+        #[cfg(test)]
+        pub(crate) fn preview_for_test_selection_with_limit(
+            owner: HWND,
+            open_message: u32,
+            snapshot: &PeripheralSnapshot,
+            selection: &Selection,
+            dpi: u32,
+            max_visible: usize,
+        ) -> Result<Self, String> {
             let mut widget = Self::new(owner, open_message)?;
             widget.state.dpi.set(dpi.max(96));
             widget.state.text_scale.set(100);
             widget.state.font();
-            widget.update(snapshot);
-            let w = px(WIDTH_DIP, widget.state.dpi.get());
-            let h = px(HEIGHT_DIP, widget.state.dpi.get());
+            widget.update_selection(snapshot, selection, true);
+            let count = widget.state.reading.borrow().entries.len();
+            let Some(layout) = strip_options(count, 100)
+                .into_iter()
+                .find(|o| o.visible <= max_visible)
+            else {
+                return Ok(widget);
+            };
+            widget.state.visible.set(layout.visible);
+            widget.state.show_more.set(layout.show_more);
+            widget.state.caption();
+            widget.status = strip_status(layout.visible, count);
+            let w = px(layout.width, widget.state.dpi.get());
+            let h = px(layout.height, widget.state.dpi.get());
             unsafe {
                 SetWindowPos(
                     widget.hwnd,
@@ -490,7 +666,6 @@ mod native {
     fn draw(state: &State, dc: HDC, bounds: RECT, pressed: bool) {
         let palette = theme::current();
         let p = |dip| px(dip, state.dpi.get());
-        let percent = state.percent();
         let saved = unsafe { SaveDC(dc) };
         if saved == 0 {
             return;
@@ -516,87 +691,226 @@ mod native {
             palette.border,
             stroke,
         );
-        // Battery outline and terminal are optical glyph geometry, not a
-        // secondary spacing grid. Exact value remains visible alongside.
-        let icon_w = p(dt::SECTION_GAP);
-        let icon_h = p(dt::ROW_GAP);
-        let left = card.left + p(dt::RELATED);
-        let top = card.top + (card.bottom - card.top - icon_h) / 2;
-        let battery = RECT {
-            left,
-            top,
-            right: left + icon_w,
-            bottom: top + icon_h,
-        };
-        rounded(dc, battery, p(dt::MICRO), surface, palette.text, stroke);
-        fill(
-            dc,
-            RECT {
-                left: battery.right,
-                top: top + p(dt::MICRO),
-                right: battery.right + p(dt::FOCUS_BORDER),
-                bottom: battery.bottom - p(dt::MICRO),
-            },
-            palette.text,
-        );
-        if let Some(n) = percent {
-            let inset = stroke * 2;
-            let width = ((icon_w - 2 * inset).max(0) * i32::from(n)) / 100;
-            if width > 0 {
-                let meter = if n <= 20 {
-                    palette.danger
-                } else {
-                    palette.accent_text
-                };
-                fill(
-                    dc,
-                    RECT {
-                        left: left + inset,
-                        top: top + inset,
-                        right: left + inset + width,
-                        bottom: top + icon_h - inset,
-                    },
-                    meter,
-                );
+        let reading = state.reading.borrow();
+        let visible = state.visible.get().min(reading.entries.len());
+        if visible == 0 {
+            unsafe {
+                RestoreDC(dc, saved);
             }
-        } else {
-            // A diagonal slash marks unavailable; question mark carries full
-            // text meaning even without recognizing the battery pictogram.
-            let pen = unsafe { CreatePen(PS_SOLID, stroke, palette.text) };
-            if !pen.is_null() {
-                unsafe {
-                    let old = SelectObject(dc, pen);
-                    MoveToEx(
-                        dc,
-                        left + p(dt::MICRO),
-                        battery.bottom - stroke * 2,
-                        null_mut(),
-                    );
-                    LineTo(dc, battery.right - p(dt::MICRO), top + stroke * 2);
-                    SelectObject(dc, old);
-                    DeleteObject(pen);
-                }
-            }
+            return;
         }
+        let more_width = if state.show_more.get() {
+            p(scaled_dip(MORE_DIP, state.text_scale.get()))
+        } else {
+            0
+        };
+        let usable = (card.right - card.left - more_width).max(0);
         unsafe {
             if !state.font.get().is_null() {
                 SelectObject(dc, state.font.get());
             }
         }
-        text(
-            dc,
-            RECT {
-                left: battery.right + p(dt::RELATED),
-                right: card.right - p(dt::MICRO),
-                top: card.top,
-                bottom: card.bottom,
-            },
-            &exact_label(percent),
-            palette.text,
-            DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX,
-        );
+        for (index, entry) in reading.entries.iter().take(visible).enumerate() {
+            let left = card.left + usable * index as i32 / visible as i32;
+            let right = card.left + usable * (index + 1) as i32 / visible as i32;
+            if index > 0 {
+                fill(
+                    dc,
+                    RECT {
+                        left,
+                        right: left + stroke,
+                        top: card.top + p(dt::RELATED),
+                        bottom: card.bottom - p(dt::RELATED),
+                    },
+                    palette.separator,
+                );
+            }
+            let percent = current_percent(entry.percent, reading.scanned.map(|t| t.elapsed()));
+            let glyph_x = left + p(dt::RELATED);
+            let glyph_y = card.top + (card.bottom - card.top - p(dt::PANEL_INSET)) / 2;
+            draw_category(
+                dc,
+                entry.category,
+                glyph_x,
+                glyph_y,
+                state.dpi.get(),
+                surface,
+                palette.text,
+            );
+            let icon_w = p(dt::SECTION_GAP);
+            let icon_h = p(dt::ROW_GAP);
+            let battery_left = glyph_x + p(dt::PANEL_INSET + dt::MICRO);
+            let top = card.top + (card.bottom - card.top - icon_h) / 2;
+            let battery = RECT {
+                left: battery_left,
+                top,
+                right: battery_left + icon_w,
+                bottom: top + icon_h,
+            };
+            rounded(dc, battery, p(dt::MICRO), surface, palette.text, stroke);
+            fill(
+                dc,
+                RECT {
+                    left: battery.right,
+                    top: top + p(dt::MICRO),
+                    right: battery.right + p(dt::FOCUS_BORDER),
+                    bottom: battery.bottom - p(dt::MICRO),
+                },
+                palette.text,
+            );
+            if let Some(n) = percent {
+                let inset = stroke * 2;
+                let w = ((icon_w - 2 * inset).max(0) * i32::from(n)) / 100;
+                if w > 0 {
+                    let meter = if n <= 20 {
+                        palette.danger
+                    } else {
+                        palette.accent_text
+                    };
+                    fill(
+                        dc,
+                        RECT {
+                            left: battery_left + inset,
+                            top: top + inset,
+                            right: battery_left + inset + w,
+                            bottom: top + icon_h - inset,
+                        },
+                        meter,
+                    );
+                }
+            } else {
+                line(
+                    dc,
+                    battery_left + p(dt::MICRO),
+                    battery.bottom - stroke * 2,
+                    battery.right - p(dt::MICRO),
+                    top + stroke * 2,
+                    palette.text,
+                    stroke,
+                );
+            }
+            text(
+                dc,
+                RECT {
+                    left: battery.right + p(dt::RELATED),
+                    right: right - p(dt::MICRO),
+                    top: card.top,
+                    bottom: card.bottom,
+                },
+                &exact_label(percent),
+                palette.text,
+                DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX,
+            );
+        }
+        if more_width > 0 {
+            let left = card.right - more_width;
+            fill(
+                dc,
+                RECT {
+                    left,
+                    right: left + stroke,
+                    top: card.top + p(dt::RELATED),
+                    bottom: card.bottom - p(dt::RELATED),
+                },
+                palette.separator,
+            );
+            text(
+                dc,
+                RECT {
+                    left: left + p(dt::MICRO),
+                    right: card.right - p(dt::MICRO),
+                    top: card.top,
+                    bottom: card.bottom,
+                },
+                &format!("+{}", reading.entries.len().saturating_sub(visible)),
+                palette.text,
+                DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX,
+            );
+        }
         unsafe {
             RestoreDC(dc, saved);
+        }
+    }
+    fn line(dc: HDC, x: i32, y: i32, x2: i32, y2: i32, color: u32, stroke: i32) {
+        let pen = unsafe { CreatePen(PS_SOLID, stroke.max(1), color) };
+        if !pen.is_null() {
+            unsafe {
+                let old = SelectObject(dc, pen);
+                MoveToEx(dc, x, y, null_mut());
+                LineTo(dc, x2, y2);
+                SelectObject(dc, old);
+                DeleteObject(pen);
+            }
+        }
+    }
+    // Original monochrome device pictograms use the same 16-DIP slot.
+    // Sub-grid strokes/key dots are intentional optical glyph detail.
+    fn draw_category(
+        dc: HDC,
+        category: DeviceCategory,
+        left: i32,
+        top: i32,
+        dpi: u32,
+        surface: u32,
+        ink: u32,
+    ) {
+        let p = |n| px(n, dpi);
+        let r = |x, y, w, h| RECT {
+            left: left + p(x),
+            top: top + p(y),
+            right: left + p(x + w),
+            bottom: top + p(y + h),
+        };
+        let stroke = p(dt::BORDER).max(1);
+        let draw_line = |x, y, x2, y2| {
+            line(
+                dc,
+                left + p(x),
+                top + p(y),
+                left + p(x2),
+                top + p(y2),
+                ink,
+                stroke,
+            )
+        };
+        match category {
+            DeviceCategory::Mouse => {
+                rounded(dc, r(3, 0, 10, 16), p(5), surface, ink, stroke);
+                draw_line(3, 6, 13, 6);
+                draw_line(8, 1, 8, 6);
+                fill(dc, r(7, 2, 2, 3), ink);
+            }
+            DeviceCategory::Keyboard => {
+                rounded(dc, r(0, 3, 16, 11), p(2), surface, ink, stroke);
+                for y in [5, 8] {
+                    for x in [2, 5, 8, 11, 14] {
+                        fill(dc, r(x, y, 1, 1), ink);
+                    }
+                }
+                fill(dc, r(4, 11, 8, 1), ink);
+            }
+            DeviceCategory::Headset => {
+                // Open-bottom band and two earcups, unlike closed mouse outline.
+                draw_line(2, 10, 2, 5);
+                draw_line(2, 5, 5, 2);
+                draw_line(5, 2, 11, 2);
+                draw_line(11, 2, 14, 5);
+                draw_line(14, 5, 14, 10);
+                rounded(dc, r(0, 8, 5, 7), p(2), surface, ink, stroke);
+                rounded(dc, r(11, 8, 5, 7), p(2), surface, ink, stroke);
+                draw_line(12, 15, 9, 15);
+            }
+            DeviceCategory::Controller => {
+                rounded(dc, r(0, 4, 16, 10), p(4), surface, ink, stroke);
+                fill(dc, r(3, 6, 2, 6), ink);
+                fill(dc, r(1, 8, 6, 2), ink);
+                fill(dc, r(10, 6, 2, 2), ink);
+                fill(dc, r(13, 9, 2, 2), ink);
+            }
+            DeviceCategory::Other => {
+                rounded(dc, r(2, 2, 12, 12), p(3), surface, ink, stroke);
+                rounded(dc, r(6, 6, 4, 4), p(1), ink, ink, stroke);
+            }
         }
     }
 
@@ -645,6 +959,91 @@ mod native {
                 _ => {}
             }
             DefSubclassProc(hwnd, msg, wp, lp)
+        }
+    }
+
+    // Measure the actual system message font on a memory DC only. At large
+    // accessibility scale the anchor may be unavailable (correctly hidden),
+    // but the rendered candidate must still accommodate all text if it fits.
+    #[cfg(test)]
+    #[test]
+    fn measured_widget_badge_and_percentage_fit_at_dpi_and_text_scale() {
+        use windows_sys::Win32::Foundation::SIZE;
+        for dpi in [96, 144, 192] {
+            for scale in [100, 225] {
+                let state = State {
+                    owner: null_mut(),
+                    open_message: 0,
+                    button: Cell::new(null_mut()),
+                    dpi: Cell::new(dpi),
+                    text_scale: Cell::new(scale),
+                    reading: RefCell::new(Reading::default()),
+                    font: Cell::new(null_mut()),
+                    visible: Cell::new(1),
+                    show_more: Cell::new(false),
+                };
+                state.font();
+                assert!(
+                    !state.font.get().is_null(),
+                    "system widget font unavailable"
+                );
+                unsafe {
+                    let dc = CreateCompatibleDC(null_mut());
+                    assert!(!dc.is_null(), "GDI memory DC unavailable");
+                    let old = SelectObject(dc, state.font.get());
+                    assert!(!old.is_null() && old as isize != -1);
+                    let measure = |text: &str| {
+                        let chars: Vec<u16> = text.encode_utf16().collect();
+                        let mut size = SIZE::default();
+                        assert_ne!(
+                            GetTextExtentPoint32W(
+                                dc,
+                                chars.as_ptr(),
+                                chars.len() as i32,
+                                &mut size
+                            ),
+                            0
+                        );
+                        size
+                    };
+                    let percent = measure("100%");
+                    let badge = measure("+11");
+                    SelectObject(dc, old);
+                    DeleteDC(dc);
+                    for layout in strip_options(12, scale) {
+                        let stroke = px(dt::BORDER, dpi).max(1);
+                        let card_width = px(layout.width, dpi) - 2 * stroke;
+                        let card_height = px(layout.height, dpi) - 2 * stroke;
+                        let more_width = if layout.show_more {
+                            px(scaled_dip(MORE_DIP, scale), dpi)
+                        } else {
+                            0
+                        };
+                        let slot = (card_width - more_width) / layout.visible as i32;
+                        let content_width = slot
+                            - px(dt::RELATED, dpi)
+                            - px(dt::PANEL_INSET + dt::MICRO, dpi)
+                            - px(dt::SECTION_GAP, dpi)
+                            - px(dt::RELATED, dpi)
+                            - px(dt::MICRO, dpi);
+                        assert!(
+                            percent.cx <= content_width && percent.cy <= card_height,
+                            "100% does not fit: {dpi} DPI/{scale}% measured {}x{}, available {content_width}x{card_height}",
+                            percent.cx,
+                            percent.cy
+                        );
+                        if layout.show_more {
+                            let badge_width = more_width - 2 * px(dt::MICRO, dpi);
+                            assert!(
+                                badge.cx <= badge_width && badge.cy <= card_height,
+                                "+11 does not fit: {dpi} DPI/{scale}% measured {}x{}, available {badge_width}x{card_height}",
+                                badge.cx,
+                                badge.cy
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -756,12 +1155,44 @@ mod tests {
     }
 
     #[test]
+    fn bounded_fallbacks_preserve_order_and_disclose_partial() {
+        assert!(strip_options(0, 100).is_empty());
+        let one = strip_options(1, 100);
+        assert_eq!(one.len(), 1);
+        assert!(!one[0].show_more);
+        let many = strip_options(12, 100);
+        assert_eq!(many.len(), 8);
+        assert_eq!(many[0].visible, MAX_VISIBLE);
+        assert!(many[0].show_more);
+        assert_eq!(many.last().unwrap().visible, 1);
+        assert!(!many.last().unwrap().show_more);
+        assert!(many.windows(2).all(|pair| pair[0].width > pair[1].width));
+        assert_eq!(
+            strip_status(2, 5),
+            "Showing 2 of 5 selected; not enough taskbar space."
+        );
+        assert_eq!(
+            strip_status(4, 6),
+            "Showing 4 of 6 selected; widget displays up to 4."
+        );
+        assert!(strip_status(0, 0).contains("No devices"));
+    }
+
+    #[test]
     fn taskbar_widget_remains_on_shared_grid_at_text_scale() {
-        assert_eq!(desired_size(100), (88, 32));
+        assert_eq!(
+            (
+                strip_options(1, 100)[0].width,
+                strip_options(1, 100)[0].height
+            ),
+            (112, 32)
+        );
         for scale in [100, 125, 150, 175, 200, 225] {
-            let (w, h) = desired_size(scale);
+            let layout = strip_options(1, scale)[0];
+            let (w, h) = (layout.width, layout.height);
             assert!(w >= WIDTH_DIP && h >= HEIGHT_DIP && w % dt::UNIT == 0 && h % dt::UNIT == 0);
         }
-        assert_eq!(desired_size(225), (200, 72));
+        let layout = strip_options(1, 225)[0];
+        assert_eq!((layout.width, layout.height), (252, 72));
     }
 }

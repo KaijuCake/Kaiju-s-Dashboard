@@ -185,6 +185,36 @@ pub fn layout_anchor(
     Ok(result)
 }
 
+/// The chosen candidate is the first in the caller's preference order.
+/// Dimensions are already physical pixels. All validation is performed
+/// against one confirmed taskbar observation and its occupied rectangles.
+/// Only insufficient available space permits trying a smaller alternative.
+pub const MAX_ANCHOR_OPTIONS: usize = 8;
+
+pub fn layout_anchor_options(
+    taskbar: Rect,
+    monitor: Rect,
+    target: Rect,
+    occupied: &[Rect],
+    sizes_px: &[(i32, i32)],
+    gap_px: i32,
+) -> Result<(Rect, usize), AnchorFailure> {
+    if sizes_px.is_empty()
+        || sizes_px.len() > MAX_ANCHOR_OPTIONS
+        || sizes_px.iter().any(|&(w, h)| w <= 0 || h <= 0)
+    {
+        return Err(AnchorFailure::InvalidGeometry);
+    }
+    for (index, &(width, height)) in sizes_px.iter().enumerate() {
+        match layout_anchor(taskbar, monitor, target, occupied, width, height, gap_px) {
+            Ok(rect) => return Ok((rect, index)),
+            Err(AnchorFailure::NoAvailableGap) => continue,
+            Err(other) => return Err(other),
+        }
+    }
+    Err(AnchorFailure::NoAvailableGap)
+}
+
 /// Match only known class/automation identities or an exact English
 /// accessibility name on a verified shell button. The names are not a
 /// public Shell contract, so unsupported/localized providers can use the
@@ -634,7 +664,19 @@ mod native {
         desired_width_dip: i32,
         desired_height_dip: i32,
     ) -> Result<Anchor, AnchorFailure> {
-        if !(1..=512).contains(&desired_width_dip) || !(1..=512).contains(&desired_height_dip) {
+        find_anchor_options(&[(desired_width_dip, desired_height_dip)]).map(|(anchor, _)| anchor)
+    }
+
+    /// Try ordered size alternatives against one cached UIA snapshot, not
+    /// multiple potentially inconsistent queries. The caller controls
+    /// preference order (normally largest device strip to smallest).
+    pub fn find_anchor_options(sizes: &[(i32, i32)]) -> Result<(Anchor, usize), AnchorFailure> {
+        if sizes.is_empty()
+            || sizes.len() > MAX_ANCHOR_OPTIONS
+            || sizes
+                .iter()
+                .any(|&(w, h)| !(1..=2048).contains(&w) || !(1..=512).contains(&h))
+        {
             return Err(AnchorFailure::InvalidGeometry);
         }
         let start = Instant::now();
@@ -659,13 +701,16 @@ mod native {
             return Err(AnchorFailure::AmbiguousTarget);
         }
         let target = choose_target(bar.rect, &carets, fallback, &occupied)?;
-        let rect = layout_anchor(
+        let sizes_px: Vec<_> = sizes
+            .iter()
+            .map(|&(w, h)| (dpi_px(w, bar.dpi), dpi_px(h, bar.dpi)))
+            .collect();
+        let (rect, index) = layout_anchor_options(
             bar.rect,
             bar.monitor,
             target,
             &occupied,
-            dpi_px(desired_width_dip, bar.dpi),
-            dpi_px(desired_height_dip, bar.dpi),
+            &sizes_px,
             dpi_px(design_tokens::MICRO, bar.dpi),
         )?;
         // Invalidate results if Explorer, monitor, DPI, appbar or foreground
@@ -673,16 +718,19 @@ mod native {
         if taskbar()? != bar || start.elapsed() > MAX_QUERY_AGE {
             return Err(AnchorFailure::InvalidGeometry);
         }
-        Ok(Anchor {
-            rect,
-            dpi: bar.dpi,
-            taskbar_hwnd: bar.hwnd as usize,
-        })
+        Ok((
+            Anchor {
+                rect,
+                dpi: bar.dpi,
+                taskbar_hwnd: bar.hwnd as usize,
+            },
+            index,
+        ))
     }
 }
 
 #[cfg(windows)]
-pub use native::{anchor_still_safe, find_anchor};
+pub use native::{anchor_still_safe, find_anchor, find_anchor_options};
 
 #[cfg(test)]
 mod tests {
@@ -738,6 +786,77 @@ mod tests {
         assert_eq!(
             layout_anchor(BAR, MON, moved, &occupied, 88, 32, 4),
             Ok(r(1618, 1040, 1706, 1072))
+        );
+    }
+
+    #[test]
+    fn one_observation_prefers_first_fitting_device_strip() {
+        let caret = r(1590, 1038, 1630, 1074);
+        let occupied = [r(800, 1034, 1480, 1078), caret];
+        // Only 106 pixels immediately left of the verified caret fit,
+        // including both clearances. The first alternative fits exactly.
+        assert_eq!(
+            layout_anchor_options(
+                BAR,
+                MON,
+                caret,
+                &occupied,
+                &[(240, 32), (102, 32), (88, 32)],
+                4
+            ),
+            Ok((r(1484, 1040, 1586, 1072), 1))
+        );
+        assert_eq!(
+            layout_anchor_options(BAR, MON, caret, &occupied, &[(88, 64), (88, 32)], 4),
+            Ok((r(1498, 1040, 1586, 1072), 1))
+        );
+        assert_eq!(
+            layout_anchor_options(BAR, MON, caret, &occupied, &[(88, 32), (102, 32)], 4),
+            Ok((r(1498, 1040, 1586, 1072), 0))
+        );
+        assert_eq!(
+            layout_anchor_options(BAR, MON, caret, &occupied, &[(240, 32), (120, 32)], 4),
+            Err(AnchorFailure::NoAvailableGap)
+        );
+    }
+
+    #[test]
+    fn smaller_sizes_cannot_bypass_invalid_or_incomplete_evidence() {
+        let caret = r(1590, 1038, 1630, 1074);
+        let occupied = [r(800, 1034, 1480, 1078), caret];
+        assert_eq!(
+            layout_anchor_options(BAR, MON, caret, &[caret], &[(240, 32), (88, 32)], 4),
+            Err(AnchorFailure::IncompleteEvidence)
+        );
+        assert_eq!(
+            layout_anchor_options(
+                BAR,
+                MON,
+                r(1900, 1038, 1930, 1074),
+                &occupied,
+                &[(240, 32), (88, 32)],
+                4
+            ),
+            Err(AnchorFailure::InvalidGeometry)
+        );
+        assert_eq!(
+            layout_anchor_options(BAR, MON, caret, &occupied, &[(88, 32), (-1, 32)], 4),
+            Err(AnchorFailure::InvalidGeometry)
+        );
+        assert_eq!(
+            layout_anchor_options(
+                BAR,
+                MON,
+                caret,
+                &occupied,
+                &[(88, 32); MAX_ANCHOR_OPTIONS + 1],
+                4
+            ),
+            Err(AnchorFailure::InvalidGeometry)
+        );
+        assert_eq!(
+            layout_anchor_options(BAR, MON, caret, &occupied, &[], 4),
+            Err(AnchorFailure::InvalidGeometry)
         );
     }
 

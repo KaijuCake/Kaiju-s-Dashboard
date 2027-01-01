@@ -27,6 +27,8 @@ mod model;
 #[cfg(windows)]
 mod monitors;
 #[cfg(windows)]
+mod nav_glyphs;
+#[cfg(windows)]
 mod peripheral_tray;
 #[cfg(windows)]
 mod peripheral_windows;
@@ -40,6 +42,8 @@ mod profiles;
 mod slider_design;
 #[cfg(windows)]
 mod taskbar_anchor;
+#[cfg(any(windows, test))]
+mod taskbar_selection;
 #[cfg(windows)]
 mod taskbar_widget;
 #[cfg(windows)]
