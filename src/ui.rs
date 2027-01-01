@@ -8,7 +8,7 @@ use windows::Win32::Foundation::HWND as AccessibleHwnd;
 use windows::Win32::System::Com::CoCreateInstance;
 use windows::Win32::UI::Accessibility::{CLSID_AccPropServices, IAccPropServices, PROPID_ACC_NAME};
 use windows::core::PCWSTR as AccessibleText;
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
@@ -676,7 +676,7 @@ impl Dashboard {
         let first = combo(content, FIRST);
         let second = combo(content, SECOND);
         let swap = button(content, "&Swap", SWAP);
-        let settings = button(content, "Windows sett&ings", SETTINGS);
+        let settings = button(content, "Display sett&ings", SETTINGS);
         let keep = button(content, "&Keep changes", KEEP);
         let revert = button(content, "Re&vert", REVERT);
         let section = label(content, "Monitor settings");
@@ -2233,6 +2233,30 @@ impl Dashboard {
         (layout, y)
     }
 
+    // Measure actual system-font captions only during reflow (never on
+    // scroll or paint). Reserve the same inset that owner-drawing uses.
+    fn button_width(&self, hwnd: HWND, nominal: i32) -> i32 {
+        let caption = read_control_caption(hwnd)
+            .replace("&&", "\u{1}")
+            .replace('&', "")
+            .replace('\u{1}', "&");
+        let chars: Vec<u16> = caption.encode_utf16().collect();
+        let mut size = SIZE::default();
+        unsafe {
+            let dc = CreateCompatibleDC(null_mut());
+            if !dc.is_null() {
+                let font = SendMessageW(hwnd, WM_GETFONT, 0, 0) as HFONT;
+                if !font.is_null() {
+                    let old = SelectObject(dc, font);
+                    GetTextExtentPoint32W(dc, chars.as_ptr(), chars.len() as i32, &mut size);
+                    SelectObject(dc, old);
+                }
+                DeleteDC(dc);
+            }
+        }
+        nominal.max(size.cx + self.px(14))
+    }
+
     // A common native field/action row; at large accessibility text sizes or
     // constrained widths, stack instead of clipping the action.
     fn field_row(
@@ -2247,7 +2271,7 @@ impl Dashboard {
     ) -> i32 {
         let row = self.v(36);
         let gap = self.px(10);
-        let button_w = self.v(144);
+        let button_w = self.button_width(action, self.v(144));
         let field_h = if dropdown { self.v(230) } else { self.v(32) };
         let collapsed_offset = self.v(2);
         if w >= button_w + self.v(168) + gap {
@@ -2299,9 +2323,18 @@ impl Dashboard {
         y += note_h + self.v(8);
         let row = self.v(36);
         let gap = self.px(8);
-        if w >= self.v(360) {
-            let first = (w - 2 * gap).max(0) / 3;
-            let second = first;
+        let primary_w = self
+            .button_width(self.preview, self.v(100))
+            .max(self.button_width(self.keep, 0));
+        let reset_w = self
+            .button_width(self.reset_map, self.v(88))
+            .max(self.button_width(self.revert, 0));
+        let settings_w = self.button_width(self.settings, self.v(140));
+        let total = primary_w + reset_w + settings_w + 2 * gap;
+        if w >= total {
+            let extra = (w - total) / 3;
+            let first = primary_w + extra;
+            let second = reset_w + extra;
             let third = w - first - second - 2 * gap;
             for h in [self.preview, self.keep] {
                 l.place(h, inside, y, first, row);
@@ -2322,16 +2355,24 @@ impl Dashboard {
                 l.place(h, inside, y, w, row);
             }
             y += row + self.v(8);
-            let half = (w - gap).max(0) / 2;
-            for h in [self.reset_map, self.revert] {
-                l.place(h, inside, y, half, row);
+            if w >= reset_w + settings_w + gap {
+                let reset = reset_w + (w - reset_w - settings_w - gap) / 2;
+                for h in [self.reset_map, self.revert] {
+                    l.place(h, inside, y, reset, row);
+                }
+                l.place(self.settings, inside + reset + gap, y, w - reset - gap, row);
+                y += row + self.v(10);
+            } else {
+                for h in [self.reset_map, self.revert] {
+                    l.place(h, inside, y, w, row);
+                }
+                y += row + self.v(8);
+                l.place(self.settings, inside, y, w, row);
+                y += row + self.v(10);
             }
-            y += row + self.v(8);
-            l.place(self.settings, inside, y, w, row);
-            y += row + self.v(10);
         }
         if self.cards.len() >= 2 {
-            let bw = self.v(88);
+            let bw = self.button_width(self.swap, self.v(88));
             if w >= 2 * self.v(124) + bw + 2 * gap {
                 let fw = (w - bw - 2 * gap) / 2;
                 l.place(self.first, inside, y + self.v(2), fw, self.v(230));
@@ -2774,7 +2815,13 @@ impl Dashboard {
         let mut y = top + self.v(44);
         y = self.field_row(l, a.profile_name, a.profile_save, inside, y, w, false);
         y = self.field_row(l, a.profile_choice, a.profile_restore, inside, y, w, true);
-        l.place(a.profile_remove, inside, y, self.v(110).min(w), row);
+        l.place(
+            a.profile_remove,
+            inside,
+            y,
+            self.button_width(a.profile_remove, self.v(110)).min(w),
+            row,
+        );
         y += row + self.v(8);
         let note_h = self.note_height(46, w);
         l.place(a.profile_note, inside, y, w, note_h);
@@ -2795,7 +2842,13 @@ impl Dashboard {
         y += self.v(44);
         y = self.field_row(l, a.mode_display, a.mode_read, inside, y, w, true);
         y = self.field_row(l, a.mode_pick, a.mode_preview, inside, y, w, true);
-        l.place(a.make_primary, inside, y, self.v(150).min(w), row);
+        l.place(
+            a.make_primary,
+            inside,
+            y,
+            self.button_width(a.make_primary, self.v(150)).min(w),
+            row,
+        );
         y += row + self.v(8);
         let note_h = self.note_height(58, w);
         l.place(a.mode_note, inside, y, w, note_h);
@@ -2817,10 +2870,12 @@ impl Dashboard {
         let row = self.v(36);
         let gap = self.px(10);
         let mut y = top + self.v(44);
-        if w >= self.v(250) {
-            let half = (w - gap).max(0) / 2;
-            l.place(a.dim_all, inside, y, half, row);
-            l.place(a.brighten_all, inside + half + gap, y, w - half - gap, row);
+        let dim_w = self.button_width(a.dim_all, self.v(120));
+        let bright_w = self.button_width(a.brighten_all, self.v(120));
+        if w >= dim_w + bright_w + gap {
+            let left = dim_w + (w - dim_w - bright_w - gap) / 2;
+            l.place(a.dim_all, inside, y, left, row);
+            l.place(a.brighten_all, inside + left + gap, y, w - left - gap, row);
             y += row + self.v(8);
         } else {
             l.place(a.dim_all, inside, y, w, row);
@@ -2849,7 +2904,13 @@ impl Dashboard {
         let mut y = top + self.v(44);
         y = self.field_row(l, a.preset_name, a.preset_save, inside, y, w, false);
         y = self.field_row(l, a.preset_pick, a.preset_apply, inside, y, w, true);
-        l.place(a.preset_remove, inside, y, self.v(110).min(w), row);
+        l.place(
+            a.preset_remove,
+            inside,
+            y,
+            self.button_width(a.preset_remove, self.v(110)).min(w),
+            row,
+        );
         y += row + self.v(8);
         let note_h = self.note_height(54, w);
         l.place(a.preset_note, inside, y, w, note_h);
@@ -2896,8 +2957,8 @@ impl Dashboard {
         l.place(a.audio_label, inside, y, w, self.v(24));
         y += self.v(28);
         let value_w = self.v(62).min(w / 4);
-        let mute_w = self.v(112);
-        if w >= self.v(300) {
+        let mute_w = self.button_width(a.audio_mute, self.v(112));
+        if w >= (mute_w + value_w + 2 * gap + self.v(126)).max(self.v(300)) {
             let track_w = (w - value_w - mute_w - 2 * gap).max(0);
             l.place(a.audio_track, inside, y, track_w, row);
             l.place(
