@@ -3401,6 +3401,41 @@ fn verify_peripheral_hotplug_and_resume(f: &Fixture) {
             .any(|card| card.bar.is_some())
     );
     f.tab(Page::Displays);
+
+    // DBT_DEVNODES_CHANGED also invalidates the display topology. Drive
+    // the real refresh request and mock its reply, just as a real worker
+    // would. Otherwise the remaining layout/resize checks would correctly
+    // see a disabled map after our deliberately simulated hotplug. A burst
+    // arriving during a refresh may schedule one follow-up.
+    let (map, monitors) = {
+        let d = f.dashboard();
+        (
+            d.advanced.tiles.clone(),
+            d.cards
+                .iter()
+                .map(|card| card.monitor.clone())
+                .collect::<Vec<_>>(),
+        )
+    };
+    assert!(!map.is_empty() && !monitors.is_empty());
+    for _ in 0..3 {
+        if f.dashboard().display_dirty && !f.dashboard().refreshing {
+            unsafe { SendMessageW(f.hwnd, WM_TIMER, DISPLAY_REFRESH_TIMER, 0) };
+        }
+        if f.dashboard().refreshing {
+            f.events([
+                Event::DisplayMap(Ok(map.clone())),
+                Event::Monitors(monitors.clone()),
+            ]);
+        }
+        if !f.dashboard().display_dirty && !f.dashboard().refreshing {
+            break;
+        }
+    }
+    assert!(
+        f.dashboard().map_fresh && !f.dashboard().display_dirty && !f.dashboard().refreshing,
+        "mock topology refresh after peripheral hotplug never settled"
+    );
     f.drain_commands();
 }
 
@@ -3734,7 +3769,12 @@ fn verify_live_resize(f: &Fixture) {
                 }
             };
             assert_visible(focus);
-            assert_ne!(unsafe { IsWindowEnabled(focus) }, 0);
+            assert_ne!(
+                unsafe { IsWindowEnabled(focus) },
+                0,
+                "live resize {}: disabled fixture control at {dpi} DPI, text {scale}%",
+                page_trace(page)
+            );
             unsafe {
                 SetActiveWindow(f.hwnd);
                 SetFocus(focus);
