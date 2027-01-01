@@ -41,7 +41,7 @@ Use the shortcut controls in the Displays section to reassign or disable binding
 
 The dashboard has a taskbar button when open and a notification-area icon for background access. Minimize to retain its taskbar button; close to hide in the tray. Right-click the tray icon and choose **Quit** to exit completely.
 
-A calmer, system-aware display deck uses a readable physical setup map, consistent native typography, explicitly selected pages, and semantic light/dark/contrast-theme colors. Scrolling uses a clipped native content panel and moves the content as a group rather than relaying out every control on every wheel or thumb movement. The tab bar and status remain visible, and monitor changes stay on the hardware worker.
+A calmer, system-aware display deck uses a readable physical setup map, consistent native typography, explicitly selected pages, and semantic light/dark/contrast-theme colors. The [dashboard design system](docs/UI_DESIGN_SYSTEM.md) defines the shared four-DIP spacing foundation, responsive grid, hierarchy, accessibility and control-state rules. Scrolling uses a clipped native content panel and moves the content as a group rather than relaying out every control on every wheel or thumb movement. The tab bar and status remain visible, and monitor changes stay on the hardware worker.
 
 Support depends on monitor firmware, GPU, driver and connection. Enable DDC/CI in the monitor's own menu if available. Windows audio and arrangement controls do not depend on DDC/CI. Slow monitor operations run off the UI thread; slider changes are coalesced to reduce hardware requests. Settings presets and layout profiles are stored locally under `%LOCALAPPDATA%\KaijusDashboard` with no cloud sync.
 

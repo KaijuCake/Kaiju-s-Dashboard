@@ -14,6 +14,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{PCWSTR, w};
 
+use crate::design_tokens as tokens;
 use crate::layout::snap_move;
 use crate::model::{DisplayPosition, DisplayTile};
 use crate::theme::{self, Palette};
@@ -496,7 +497,7 @@ fn notify(hwnd: HWND, state: &mut State) {
 }
 
 fn transform_for(tiles: &[DisplayTile], rect: RECT, dpi: i32) -> Transform {
-    let pad = ((dpi * 24 + 48) / 96).max(12);
+    let pad = dip(tokens::SECTION_GAP, dpi).max(tokens::ROW_GAP);
     Transform::fit(tiles, rect.right - rect.left, rect.bottom - rect.top, pad)
 }
 
@@ -823,12 +824,12 @@ fn draw_background(dc: HDC, rect: RECT, clip: RECT, dpi: i32, palette: Palette) 
     fill(dc, rect, palette.map_bg);
     // The quiet grid makes alignment intuitive without taking attention away
     // from the actual monitor outlines. It is cached by size, DPI and palette.
-    let step = dip(24, dpi).max(1);
+    let step = dip(tokens::SECTION_GAP, dpi).max(1);
     if palette.map_grid == palette.map_bg {
         return;
     }
-    let top = first_dot(dip(8, dpi), step, clip.top.max(rect.top));
-    let left = first_dot(dip(8, dpi), step, clip.left.max(rect.left));
+    let top = first_dot(dip(tokens::RELATED, dpi), step, clip.top.max(rect.top));
+    let left = first_dot(dip(tokens::RELATED, dpi), step, clip.left.max(rect.left));
     unsafe {
         for y in (top..clip.bottom.min(rect.bottom)).step_by(step as usize) {
             for x in (left..clip.right.min(rect.right)).step_by(step as usize) {
@@ -836,6 +837,22 @@ fn draw_background(dc: HDC, rect: RECT, clip: RECT, dpi: i32, palette: Palette) 
             }
         }
     }
+}
+
+/// Visual seams only. Preserve the raw proportional rectangle for hit-testing,
+/// coordinates and inverse drag transforms. Scale the complete 4-DIP seam
+/// once, then split it, so e.g. a 125%-DPI seam is exactly 5 pixels instead of
+/// two independently rounded 3-pixel halves. Very small tiles retain room.
+fn painted_tile_rect(mut raw: RECT, dpi: i32) -> RECT {
+    let seam = dip(tokens::MICRO, dpi).max(0);
+    let limit = ((raw.right - raw.left).min(raw.bottom - raw.top) / 5).max(0);
+    let lead = (seam / 2).min(limit);
+    let trail = (seam - seam / 2).min(limit);
+    raw.left += lead;
+    raw.top += lead;
+    raw.right -= trail;
+    raw.bottom -= trail;
+    raw
 }
 
 fn draw_scene(dc: HDC, state: &State, rect: RECT, dpi: i32, focused: bool, palette: Palette) {
@@ -862,7 +879,7 @@ fn draw_contents(dc: HDC, state: &State, rect: RECT, dpi: i32, focused: bool, pa
             DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
         );
         if focused {
-            draw_focus(dc, rect);
+            draw_focus(dc, rect, dpi, palette.focus);
         }
         return;
     }
@@ -898,12 +915,7 @@ fn draw_contents(dc: HDC, state: &State, rect: RECT, dpi: i32, focused: bool, pa
         }
     }
     for tile in &tiles {
-        let mut r = tx.rect(tile);
-        let inset = dip(2, dpi).min(((r.right - r.left).min(r.bottom - r.top) / 5).max(0));
-        r.left += inset;
-        r.top += inset;
-        r.right -= inset;
-        r.bottom -= inset;
+        let r = painted_tile_rect(tx.rect(tile), dpi);
         if r.right <= r.left || r.bottom <= r.top {
             continue;
         }
@@ -938,15 +950,46 @@ fn draw_contents(dc: HDC, state: &State, rect: RECT, dpi: i32, focused: bool, pa
         }
     }
     if focused {
-        draw_focus(dc, rect);
+        draw_focus(dc, rect, dpi, palette.focus);
     }
 }
 
-fn draw_focus(dc: HDC, mut rect: RECT) {
+fn draw_focus(dc: HDC, mut rect: RECT, dpi: i32, color: u32) {
+    // Match the dashboard's semantic 2-DIP focus outline, rather than
+    // XOR-drawing a theme-dependent one-pixel dotted rectangle.
+    let thickness = dip(tokens::FOCUS_BORDER, dpi).max(1);
+    let inset = dip(tokens::MICRO, dpi).max(thickness + 1);
     unsafe {
-        InflateRect(&mut rect, -2, -2);
-        if rect.right > rect.left && rect.bottom > rect.top {
-            DrawFocusRect(dc, &rect);
+        InflateRect(&mut rect, -inset, -inset);
+        if rect.right <= rect.left || rect.bottom <= rect.top {
+            return;
+        }
+        let pen = CreatePen(PS_SOLID, thickness, color);
+        let brush = GetStockObject(NULL_BRUSH);
+        if valid_gdi(pen) && valid_gdi(brush) {
+            let old_pen = SelectObject(dc, pen);
+            let old_brush = SelectObject(dc, brush);
+            if valid_gdi(old_pen) && valid_gdi(old_brush) {
+                let radius = dip(tokens::CONTROL_RADIUS, dpi).max(1);
+                RoundRect(
+                    dc,
+                    rect.left,
+                    rect.top,
+                    rect.right,
+                    rect.bottom,
+                    radius,
+                    radius,
+                );
+            }
+            if valid_gdi(old_brush) {
+                SelectObject(dc, old_brush);
+            }
+            if valid_gdi(old_pen) {
+                SelectObject(dc, old_pen);
+            }
+        }
+        if valid_gdi(pen) {
+            DeleteObject(pen);
         }
     }
 }
@@ -955,10 +998,10 @@ fn line_height(dc: HDC, dpi: i32) -> i32 {
     let mut metrics = TEXTMETRICW::default();
     unsafe {
         if GetTextMetricsW(dc, &mut metrics) != 0 {
-            return metrics.tmHeight.max(dip(14, dpi));
+            return metrics.tmHeight.max(dip(tokens::BODY.size, dpi));
         }
     }
-    dip(17, dpi).max(1)
+    dip(tokens::BODY.line, dpi).max(1)
 }
 
 fn text_width(dc: HDC, value: &str) -> i32 {
@@ -1021,32 +1064,54 @@ fn draw_tile(
     rounded(
         dc,
         r,
-        px(9).min(w.min(h) / 2).max(1),
+        px(tokens::CONTROL_RADIUS).min(w.min(h) / 2).max(1),
         base,
         border,
-        if selected { px(2).max(2) } else { px(1).max(1) },
+        if selected {
+            px(tokens::FOCUS_BORDER).max(2)
+        } else {
+            px(tokens::BORDER).max(1)
+        },
     );
 
     // A small top rail distinguishes the primary monitor by shape, even when
     // the tile is too tiny for the full word. Larger tiles name it explicitly.
-    if tile.primary && w >= px(10) && h >= px(8) {
-        let rail = px(28).min(w - px(8)).max(1);
+    if tile.primary && w >= px(tokens::ROW_GAP) && h >= px(tokens::RELATED) {
+        let rail = px(tokens::SECTION_GAP).min(w - px(tokens::RELATED)).max(1);
         let x = r.left + (w - rail) / 2;
         fill(
             dc,
             RECT {
                 left: x,
-                top: r.top + px(3),
+                top: r.top + px(tokens::MICRO),
                 right: x + rail,
-                bottom: r.top + px(3) + px(2).max(1),
+                bottom: r.top + px(tokens::MICRO) + px(tokens::FOCUS_BORDER).max(1),
             },
             p.map_primary,
         );
     }
 
-    let horizontal_pad = px(7).min(w / 5);
-    let top_pad = px(if tile.primary { 9 } else { 6 }).min(h / 4);
-    let bottom_pad = px(6).min(h / 4);
+    // A map tile is proportional to desktop geometry, not an ordinary
+    // UI card. Switch to MICRO padding on small tiles before reducing the
+    // amount of annotation; never shrink text or snap real display edges.
+    let roomy = w.min(h) >= px(tokens::LARGE * 2);
+    let pad = px(if roomy {
+        tokens::RELATED
+    } else {
+        tokens::MICRO
+    });
+    let horizontal_pad = pad.min(w / 5);
+    let top_pad = if tile.primary {
+        px(if roomy {
+            tokens::ROW_GAP
+        } else {
+            tokens::RELATED
+        })
+    } else {
+        pad
+    }
+    .min(h / 4);
+    let bottom_pad = pad.min(h / 4);
     let content = RECT {
         left: r.left + horizontal_pad,
         top: r.top + top_pad,
@@ -1060,19 +1125,19 @@ fn draw_tile(
     }
     let number = state.number(tile).to_string();
     let body_h = line_height(dc, dpi);
-    let gap = px(2).max(1);
+    let gap = px(tokens::MICRO).max(1);
     let number_h = use_font(dc, state.number_font, || line_height(dc, dpi)).max(body_h);
     let number_w = text_width(dc, &number);
     let heading_w = use_font(dc, state.number_font, || text_width(dc, &number));
     let resolution = format!("{} × {}", tile.width, tile.height);
     let primary_w = if tile.primary {
-        text_width(dc, "Primary").saturating_add(px(6))
+        text_width(dc, "Primary").saturating_add(px(tokens::RELATED))
     } else {
         0
     };
-    let check_w = if selected { px(14) } else { 0 };
+    let check_w = if selected { px(tokens::PANEL_INSET) } else { 0 };
     let compact_w = text_width(dc, "00 · AAA")
-        .max(number_w.saturating_add(px(18)))
+        .max(number_w.saturating_add(px(tokens::PANEL_INSET)))
         .saturating_add(check_w);
     let full_w = text_width(dc, "Display 00")
         .max(text_width(dc, &resolution))
@@ -1080,7 +1145,7 @@ fn draw_tile(
             heading_w
                 .saturating_add(primary_w)
                 .saturating_add(check_w)
-                .saturating_add(px(6)),
+                .saturating_add(px(tokens::RELATED)),
         );
     let style = detail(
         available_w,
@@ -1128,8 +1193,8 @@ fn draw_tile(
             if selected {
                 draw_check(
                     dc,
-                    header.right - px(12),
-                    header.top + (number_h - px(10)) / 2,
+                    header.right - px(tokens::ROW_GAP),
+                    header.top + (number_h - px(tokens::ROW_GAP)) / 2,
                     dpi,
                     border,
                 );
@@ -1172,8 +1237,8 @@ fn draw_tile(
             if selected {
                 draw_check(
                     dc,
-                    content.right - px(12),
-                    top + (body_h - px(10)) / 2,
+                    content.right - px(tokens::ROW_GAP),
+                    top + (body_h - px(tokens::ROW_GAP)) / 2,
                     dpi,
                     border,
                 );
@@ -1209,13 +1274,13 @@ fn draw_tile(
                 && text_width(dc, "Primary") <= available_w
                 && available_h >= 2 * body_h + gap;
             let selected_icon = selected
-                && available_w >= px(16)
+                && available_w >= px(tokens::PANEL_INSET)
                 && !primary_text
-                && available_h >= body_h + px(14);
+                && available_h >= body_h + px(tokens::PANEL_INSET);
             let extra_h = if primary_text {
                 body_h + gap
             } else if selected_icon {
-                px(14)
+                px(tokens::PANEL_INSET)
             } else {
                 0
             };
@@ -1241,8 +1306,8 @@ fn draw_tile(
             } else if selected_icon {
                 draw_check(
                     dc,
-                    content.left + (available_w - px(12)) / 2,
-                    row.bottom + px(2),
+                    content.left + (available_w - px(tokens::ROW_GAP)) / 2,
+                    row.bottom + px(tokens::MICRO),
                     dpi,
                     border,
                 );
@@ -1286,7 +1351,7 @@ fn draw_check(dc: HDC, x: i32, y: i32, dpi: i32, color: u32) {
             },
         ],
         color,
-        px(2),
+        px(tokens::FOCUS_BORDER),
     );
 }
 
@@ -1304,8 +1369,8 @@ fn logical_rect(tile: &DisplayTile) -> LogicalRect {
 fn draw_joint(dc: HDC, edge: Edge, tx: Transform, dpi: i32, color: u32) {
     let x = |v: i64| (v as f64 * tx.scale + tx.left).round() as i32;
     let y = |v: i64| (v as f64 * tx.scale + tx.top).round() as i32;
-    let across = dip(3, dpi).max(1);
-    let half = dip(2, dpi).max(1);
+    let across = dip(tokens::MICRO, dpi).max(1);
+    let half = dip(tokens::FOCUS_BORDER, dpi).max(1);
     match edge {
         Edge::Vertical {
             x: logical,
@@ -1353,13 +1418,14 @@ fn draw_invalid(dc: HDC, r: RECT, dpi: i32, p: Palette) {
     }
     // A dashed, transparent invalid outline retains context behind the ghost.
     unsafe {
-        let pen = CreatePen(PS_DASH, 1, p.map_invalid_border);
+        // PS_DASH is a cosmetic pen; preserve its one-pixel dash pattern.
+        let pen = CreatePen(PS_DASH, tokens::BORDER, p.map_invalid_border);
         let brush = GetStockObject(NULL_BRUSH);
         if valid_gdi(pen) && valid_gdi(brush) {
             let old_pen = SelectObject(dc, pen);
             let old_brush = SelectObject(dc, brush);
             if valid_gdi(old_pen) && valid_gdi(old_brush) {
-                let radius = dip(8, dpi);
+                let radius = dip(tokens::CONTROL_RADIUS, dpi);
                 let old_mode = SetBkMode(dc, TRANSPARENT as i32);
                 RoundRect(dc, r.left, r.top, r.right, r.bottom, radius, radius);
                 if old_mode != 0 {
@@ -1379,17 +1445,24 @@ fn draw_invalid(dc: HDC, r: RECT, dpi: i32, p: Palette) {
     }
     let px = |n| dip(n, dpi);
     let line = line_height(dc, dpi);
-    let width = text_width(dc, "No connection").saturating_add(px(12));
-    let badge_w = width.min((r.right - r.left).saturating_sub(px(8)));
-    if badge_w >= px(20) && r.bottom - r.top >= line + px(12) {
+    let width = text_width(dc, "No connection").saturating_add(px(tokens::ROW_GAP));
+    let badge_w = width.min((r.right - r.left).saturating_sub(px(tokens::RELATED)));
+    if badge_w >= px(tokens::SECTION_GAP) && r.bottom - r.top >= line + px(tokens::ROW_GAP) {
         let left = r.left + (r.right - r.left - badge_w) / 2;
         let badge = RECT {
             left,
-            top: r.top + px(5),
+            top: r.top + px(tokens::MICRO),
             right: left + badge_w,
-            bottom: r.top + px(5) + line + px(4),
+            bottom: r.top + px(tokens::MICRO) + line + px(tokens::MICRO),
         };
-        rounded(dc, badge, px(6), p.map_invalid, p.map_invalid_border, 1);
+        rounded(
+            dc,
+            badge,
+            px(tokens::CONTROL_RADIUS),
+            p.map_invalid,
+            p.map_invalid_border,
+            px(tokens::BORDER).max(1),
+        );
         if badge_w >= width {
             text(dc, badge, "No connection", p.map_invalid_text, CENTER_LINE);
         } else {
@@ -1405,13 +1478,13 @@ fn draw_invalid(dc: HDC, r: RECT, dpi: i32, p: Palette) {
                     },
                 ],
                 p.map_invalid_text,
-                px(2),
+                px(tokens::FOCUS_BORDER),
             );
             polyline(
                 dc,
                 &[POINT { x: x + px(10), y }, POINT { x, y: y + px(10) }],
                 p.map_invalid_text,
-                px(2),
+                px(tokens::FOCUS_BORDER),
             );
         }
     }
@@ -1675,6 +1748,21 @@ mod tests {
                 assert_eq!(GetCurrentObject(dc, OBJ_PEN as u32), prior_pen);
             }
 
+            // The themed map focus ring must be a meaningful contrast role,
+            // and drawing it must restore the caller's pen and brush.
+            for p in [
+                Palette::light(),
+                Palette::dark(),
+                Palette::contrast_from_colors(0, 0x00FFFFFF, 0x0000FFFF, 0),
+            ] {
+                fill(dc, full, p.map_bg);
+                draw_focus(dc, full, 96, p.focus);
+                assert_eq!(GetPixel(dc, 32, tokens::MICRO), p.focus);
+                assert_eq!(GetPixel(dc, 32, 32), p.map_bg);
+                assert_eq!(GetCurrentObject(dc, OBJ_BRUSH as u32), prior_brush);
+                assert_eq!(GetCurrentObject(dc, OBJ_PEN as u32), prior_pen);
+            }
+
             // Verify actual cached BitBlt damage boundaries on GDI itself.
             // Empty state lets this stay independent of a real HWND.
             let mut cache = PaintCache::default();
@@ -1730,6 +1818,56 @@ mod tests {
             );
             assert_eq!(GetPixel(dc, 9, 8), high.map_bg);
         }
+    }
+
+    #[test]
+    fn map_seam_scales_once_without_changing_proportional_hit_geometry() {
+        let main = tile();
+        let portrait = DisplayTile {
+            device_name: "DISPLAY2".into(),
+            route_key: "example portrait".into(),
+            x: -1080,
+            y: 0,
+            width: 1080,
+            height: 1920,
+            primary: false,
+        };
+        let full = RECT {
+            left: 0,
+            top: 0,
+            right: 640,
+            bottom: 340,
+        };
+        for dpi in [96, 120, 144, 192] {
+            let tx = transform_for(&[main.clone(), portrait.clone()], full, dpi);
+            let raw_main = tx.rect(&main);
+            let raw_portrait = tx.rect(&portrait);
+            assert_eq!(raw_portrait.right, raw_main.left);
+            let visible_main = painted_tile_rect(raw_main, dpi);
+            let visible_portrait = painted_tile_rect(raw_portrait, dpi);
+            assert_eq!(
+                visible_main.left - visible_portrait.right,
+                dip(tokens::MICRO, dpi),
+                "one seam, not two rounded halves"
+            );
+            let edge = POINT {
+                x: raw_main.left,
+                y: (raw_main.top + raw_main.bottom) / 2,
+            };
+            assert!(within(raw_main, edge));
+            assert!(!within(raw_portrait, edge));
+            assert!(!within(visible_main, edge));
+            assert_eq!(tx.rect(&main).left, raw_main.left);
+        }
+        // A tiny high-DPI display rectangle must not disappear due to padding.
+        let tiny = RECT {
+            left: 10,
+            top: 20,
+            right: 13,
+            bottom: 22,
+        };
+        let visible = painted_tile_rect(tiny, 192);
+        assert!(visible.right > visible.left && visible.bottom > visible.top);
     }
 
     #[test]
@@ -1846,7 +1984,11 @@ mod tests {
                 let portrait = tx.rect(&b);
                 let normal = tx.rect(&c);
                 assert_eq!(
-                    GetPixel(dc, (primary.left + primary.right) / 2, primary.top + 5),
+                    GetPixel(
+                        dc,
+                        (primary.left + primary.right) / 2,
+                        primary.top + tokens::MICRO / 2 + tokens::MICRO
+                    ),
                     p.map_primary
                 );
                 assert_eq!(

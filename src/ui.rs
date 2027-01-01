@@ -28,11 +28,14 @@ use windows_sys::core::{PCWSTR, w};
 use crate::audio::AudioEndpoint;
 use crate::commands::{Command, Event};
 use crate::ddc_controls::{Control as DdcControl, Controls as DdcControls};
+use crate::design_grid::{FieldRow, Grid};
+use crate::design_tokens as dt;
 use crate::display_map::{DisplayMap, MAP_CHANGED, fill, rounded, text};
 use crate::icon::AppIcon;
 use crate::layout::DisplayModes;
 use crate::model::{DisplayTile, Monitor, Setting};
 use crate::profiles::{HotkeyAction, HotkeyBindings, HotkeyChord, Hotkeys, LayoutProfile};
+use crate::slider_design;
 use crate::theme::{self, Appearance};
 use crate::worker::Worker;
 
@@ -168,12 +171,14 @@ struct AdvancedUi {
     layout_frame: HWND,
     profile_name_label: HWND,
     profile_name: HWND,
+    profile_choice_label: HWND,
     profile_choice: HWND,
     profile_save: HWND,
     profile_restore: HWND,
     profile_remove: HWND,
     profile_note: HWND,
     hotkey_hint: HWND,
+    hotkey_action_label: HWND,
     hotkey_action: HWND,
     hotkey_chord_label: HWND,
     hotkey_chord: HWND,
@@ -184,8 +189,10 @@ struct AdvancedUi {
     profiles_ready: bool,
     mode_frame: HWND,
     shortcut_frame: HWND,
+    mode_display_label: HWND,
     mode_display: HWND,
     mode_read: HWND,
+    mode_pick_label: HWND,
     mode_pick: HWND,
     mode_preview: HWND,
     make_primary: HWND,
@@ -198,6 +205,7 @@ struct AdvancedUi {
     linked_note: HWND,
     preset_name_label: HWND,
     preset_name: HWND,
+    preset_pick_label: HWND,
     preset_pick: HWND,
     preset_save: HWND,
     preset_apply: HWND,
@@ -209,9 +217,12 @@ struct AdvancedUi {
     presets_ready: bool,
     preset_busy: bool,
     ddc_frame: HWND,
+    ddc_display_label: HWND,
     ddc_display: HWND,
     ddc_read: HWND,
+    ddc_input_label: HWND,
     ddc_input: HWND,
+    ddc_color_label: HWND,
     ddc_color: HWND,
     ddc_input_set: HWND,
     ddc_color_set: HWND,
@@ -248,6 +259,7 @@ impl AdvancedUi {
             layout_frame: group(view, "Saved arrangements"),
             profile_name_label: label(view, "Layout name"),
             profile_name: edit(view, PROFILE_NAME),
+            profile_choice_label: label(view, "Saved arrangement"),
             profile_choice: combo(view, PROFILE_CHOICE),
             profile_save: button(view, "Save layout", PROFILE_SAVE),
             profile_restore: button(view, "Preview saved", PROFILE_RESTORE),
@@ -257,6 +269,7 @@ impl AdvancedUi {
                 "Saved arrangements restore the connected displays. Topology changes use Windows settings.",
             ),
             hotkey_hint: label(view, hotkey_note),
+            hotkey_action_label: label(view, "Shortcut action"),
             hotkey_action: combo(view, HOTKEY_ACTION),
             hotkey_chord_label: label(view, "Shortcut (blank disables)"),
             hotkey_chord: edit(view, HOTKEY_CHORD),
@@ -267,8 +280,10 @@ impl AdvancedUi {
             profiles_ready: false,
             mode_frame: group(view, "Display mode"),
             shortcut_frame: group(view, "Keyboard shortcuts"),
+            mode_display_label: label(view, "Display"),
             mode_display: combo(view, MODE_DISPLAY),
             mode_read: button(view, "Read modes", MODE_READ),
+            mode_pick_label: label(view, "Supported display mode"),
             mode_pick: combo(view, MODE_PICK),
             mode_preview: button(view, "Preview mode", MODE_PREVIEW),
             make_primary: button(view, "Make primary", MAKE_PRIMARY),
@@ -284,6 +299,7 @@ impl AdvancedUi {
             ),
             preset_name_label: label(view, "Preset name"),
             preset_name: edit(view, PRESET_NAME),
+            preset_pick_label: label(view, "Saved preset"),
             preset_pick: combo(view, PRESET_PICK),
             preset_save: button(view, "Save preset", PRESET_SAVE),
             preset_apply: button(view, "Apply preset", PRESET_APPLY),
@@ -298,9 +314,12 @@ impl AdvancedUi {
             presets_ready: false,
             preset_busy: false,
             ddc_frame: group(view, "Input & color"),
+            ddc_display_label: label(view, "External monitor"),
             ddc_display: combo(view, DDC_DISPLAY),
             ddc_read: button(view, "Check monitor", DDC_READ),
+            ddc_input_label: label(view, "Input source"),
             ddc_input: combo(view, DDC_INPUT),
+            ddc_color_label: label(view, "Color preset"),
             ddc_color: combo(view, DDC_COLOR),
             ddc_input_set: button(view, "Switch input", DDC_INPUT_SET),
             ddc_color_set: button(view, "Set color", DDC_COLOR_SET),
@@ -313,7 +332,14 @@ impl AdvancedUi {
             audio_frame: group(view, "Windows sound output"),
             audio_device: combo(view, AUDIO_DEVICE),
             audio_read: button(view, "Refresh outputs", AUDIO_READ),
-            audio_track: child(view, TRACKBAR_CLASSW, "", WS_TABSTOP | TBS_NOTICKS, 0, 0),
+            audio_track: child(
+                view,
+                TRACKBAR_CLASSW,
+                "",
+                WS_TABSTOP | TBS_NOTICKS | TBS_FIXEDLENGTH,
+                0,
+                0,
+            ),
             audio_device_label: label(view, "Output device"),
             audio_label: label(view, "Volume"),
             audio_value: child(view, w!("STATIC"), "—", SS_RIGHT, 0, 0),
@@ -338,7 +364,7 @@ impl AdvancedUi {
             Some(0),
         );
         unsafe {
-            SendMessageW(result.audio_track, TBM_SETRANGEMAX, 0, 100);
+            slider_design::configure(result.audio_track, 0, GetDpiForWindow(hwnd).max(96));
         }
         if result.handles().iter().any(|h| h.is_null()) {
             return Err(last_error("Could not create advanced controls"));
@@ -372,19 +398,23 @@ impl AdvancedUi {
             self.shortcut_frame,
             self.profile_name_label,
             self.profile_name,
+            self.profile_choice_label,
             self.profile_choice,
             self.profile_save,
             self.profile_restore,
             self.profile_remove,
             self.profile_note,
             self.hotkey_hint,
+            self.hotkey_action_label,
             self.hotkey_action,
             self.hotkey_chord_label,
             self.hotkey_chord,
             self.hotkey_save,
             self.mode_frame,
+            self.mode_display_label,
             self.mode_display,
             self.mode_read,
+            self.mode_pick_label,
             self.mode_pick,
             self.mode_preview,
             self.make_primary,
@@ -398,6 +428,7 @@ impl AdvancedUi {
             self.linked_note,
             self.preset_name_label,
             self.preset_name,
+            self.preset_pick_label,
             self.preset_pick,
             self.preset_save,
             self.preset_apply,
@@ -406,9 +437,12 @@ impl AdvancedUi {
             self.dim_all,
             self.brighten_all,
             self.ddc_frame,
+            self.ddc_display_label,
             self.ddc_display,
             self.ddc_read,
+            self.ddc_input_label,
             self.ddc_input,
+            self.ddc_color_label,
             self.ddc_color,
             self.ddc_input_set,
             self.ddc_color_set,
@@ -459,6 +493,8 @@ struct Dashboard {
     map_fresh: bool,
     map_error: Option<String>,
     preview_started: Option<Instant>,
+    first_label: HWND,
+    second_label: HWND,
     first: HWND,
     second: HWND,
     swap: HWND,
@@ -670,6 +706,8 @@ impl Dashboard {
         let map_hint = label(content, "");
         let preview = button(content, "&Preview", PREVIEW);
         let reset_map = button(content, "Rese&t", RESET_MAP);
+        let first_label = label(content, "First display");
+        let second_label = label(content, "Second display");
         let first = combo(content, FIRST);
         let second = combo(content, SECOND);
         let swap = button(content, "&Swap", SWAP);
@@ -692,6 +730,8 @@ impl Dashboard {
             map_hint,
             preview,
             reset_map,
+            first_label,
+            second_label,
             first,
             second,
             swap,
@@ -737,6 +777,8 @@ impl Dashboard {
             map_fresh: false,
             map_error: None,
             preview_started: None,
+            first_label,
+            second_label,
             first,
             second,
             swap,
@@ -885,7 +927,7 @@ impl Dashboard {
             // Retain the Windows message typeface and larger OS font sizes;
             // upgrade the tiny 9-pt default of the original beta.
             let native = base.lfHeight.abs();
-            let min_body = self.px(16).max(1);
+            let min_body = self.px(dt::BODY.size).max(1);
             let pref = theme::text_scale_percent().clamp(100, 225);
             let body_h = native.max((min_body as i64 * i64::from(pref) / 100) as i32);
             self.text_scale = ((body_h as i64 * 100 / min_body as i64).clamp(100, 225)) as u32;
@@ -893,14 +935,14 @@ impl Dashboard {
             base.lfWeight = base.lfWeight.max(FW_NORMAL as i32);
             let font = CreateFontIndirectW(&base);
             let mut section = base;
-            section.lfHeight = -self.v(18).max(body_h);
+            section.lfHeight = -self.v(dt::HEADING.size).max(body_h);
             section.lfWeight = FW_SEMIBOLD as i32;
             let section_font = CreateFontIndirectW(&section);
             let mut title = section;
-            title.lfHeight = -self.chrome_px(23).max(1);
+            title.lfHeight = -self.chrome_px(dt::TITLE.size).max(1);
             let heading_font = CreateFontIndirectW(&title);
             let mut meta = base;
-            meta.lfHeight = -self.v(14).max(1);
+            meta.lfHeight = -self.v(dt::META.size).max(1);
             let meta_font = CreateFontIndirectW(&meta);
             let mut value = base;
             value.lfWeight = FW_SEMIBOLD as i32;
@@ -908,9 +950,9 @@ impl Dashboard {
             // Fixed window chrome remains compact at extreme accessibility
             // scale; scrollable fields, controls, and the preview warning scale fully.
             let mut chrome = base;
-            chrome.lfHeight = -self.chrome_px(16).max(1);
+            chrome.lfHeight = -self.chrome_px(dt::BODY.size).max(1);
             let chrome_font = CreateFontIndirectW(&chrome);
-            chrome.lfHeight = -self.chrome_px(14).max(1);
+            chrome.lfHeight = -self.chrome_px(dt::META.size).max(1);
             let chrome_meta_font = CreateFontIndirectW(&chrome);
             if [
                 font,
@@ -940,7 +982,7 @@ impl Dashboard {
                 return;
             }
             SendMessageW(self.title, WM_SETFONT, heading_font as usize, 1);
-            self.map.set_fonts(font, heading_font);
+            self.map.set_fonts(font, section_font);
             for h in [
                 self.subtitle,
                 self.section,
@@ -951,6 +993,8 @@ impl Dashboard {
                 self.status,
                 self.empty,
                 self.arrangement,
+                self.first_label,
+                self.second_label,
                 self.first,
                 self.second,
                 self.swap,
@@ -962,13 +1006,18 @@ impl Dashboard {
             .chain(self.advanced.handles())
             {
                 SendMessageW(h, WM_SETFONT, font as usize, 1);
+                if slider_design::is_trackbar(h) {
+                    slider_design::update_dpi(h, self.dpi);
+                }
                 if is_combo(h) {
-                    let height = self.v(30).max(20);
+                    let height = self
+                        .v(dt::CONTROL_MIN)
+                        .max(self.v(dt::BODY.line) + self.px(dt::RELATED));
                     SendMessageW(
                         h,
                         CB_SETITEMHEIGHT,
                         usize::MAX,
-                        (height - self.px(5)).max(16) as isize,
+                        (height - self.px(dt::MICRO)).max(self.v(dt::BODY.line)) as isize,
                     );
                     SendMessageW(h, CB_SETITEMHEIGHT, 0, height as isize);
                     RemovePropW(h, w!("KaijuComboHeight"));
@@ -1019,6 +1068,7 @@ impl Dashboard {
                     SendMessageW(h, WM_SETFONT, meta_font as usize, 1);
                 }
                 for slider in &card.sliders {
+                    slider_design::update_dpi(slider.track, self.dpi);
                     SendMessageW(slider.label, WM_SETFONT, font as usize, 1);
                     SendMessageW(slider.value, WM_SETFONT, value_font as usize, 1);
                 }
@@ -1384,7 +1434,7 @@ impl Dashboard {
                     self.content,
                     TRACKBAR_CLASSW,
                     "",
-                    WS_TABSTOP | TBS_NOTICKS,
+                    WS_TABSTOP | TBS_NOTICKS | TBS_FIXEDLENGTH,
                     0,
                     0,
                 );
@@ -1400,9 +1450,7 @@ impl Dashboard {
                 unsafe {
                     SendMessageW(label, WM_SETFONT, self.font as usize, 1);
                     SendMessageW(value, WM_SETFONT, self.value_font as usize, 1);
-                    SendMessageW(track, TBM_SETRANGEMAX, 0, 100);
-                    SendMessageW(track, TBM_SETPAGESIZE, 0, 10);
-                    SendMessageW(track, TBM_SETPOS, 1, percent as isize);
+                    slider_design::configure(track, percent, self.dpi);
                     for handle in [label, track, value] {
                         SetWindowPos(
                             handle,
@@ -2057,47 +2105,57 @@ impl Dashboard {
         unsafe {
             GetClientRect(self.hwnd, &mut r);
         }
-        let padding = self.px(18);
-        let top = self.chrome_px(8);
-        let title_h = self.chrome_px(40);
-        let meta_h = self.chrome_px(22);
-        let tabs_y = top + title_h + meta_h + self.chrome_px(6);
-        let tab_h = self.chrome_px(36);
-        let header = tabs_y + tab_h + self.chrome_px(8);
-        let footer = self.chrome_px(44);
+        // Match fixed chrome to the stationary scroll viewport's content grid.
+        // Query the actual scrollbar margin (not the synthetic DPI proxy).
+        let mut view_rect = RECT::default();
+        let mut view_client = RECT::default();
+        let scrollbar = unsafe {
+            GetWindowRect(self.view, &mut view_rect);
+            GetClientRect(self.view, &mut view_client);
+            let observed = view_rect.right - view_rect.left - view_client.right;
+            if observed > 0 {
+                observed
+            } else {
+                GetSystemMetricsForDpi(SM_CXVSCROLL, GetDpiForWindow(self.view).max(96))
+            }
+        };
+        let shell = Grid::content_width(
+            (r.right - scrollbar).max(0),
+            self.px(dt::WINDOW_PAD),
+            self.px(dt::CONTENT_MAX),
+        );
+        let padding = shell.x;
+        let shell_w = shell.width;
+        let shell_right = shell.x + shell.width;
+        let top = self.px(dt::RELATED);
+        let title_h = self.chrome_px(dt::CONTROL_MIN);
+        let meta_h = self.chrome_px(dt::META.line) + self.px(dt::MICRO);
+        let tabs_y = top + title_h + meta_h + self.px(dt::MICRO);
+        let tab_h = self.chrome_px(dt::CONTROL_MIN);
+        let header = tabs_y + tab_h + self.px(dt::RELATED);
+        let footer = 2 * self.chrome_px(dt::META.line) + self.px(dt::RELATED);
         let mut layout = PositionBatch::new(self.hwnd);
-        let refresh_w = self.chrome_px(106).min((r.right - 2 * padding).max(0) / 3);
+        let refresh_w = self.chrome_px(112).min(shell_w.max(0) / 3);
+        let available_title = (shell_w - refresh_w - self.px(dt::RELATED)).max(0);
         set_text(
             self.title,
-            if r.right < self.chrome_px(400) {
-                "Dashboard"
-            } else {
+            if self.text_size(self.title, "Kaiju’s Dashboard", None).cx <= available_title {
                 "Kaiju’s Dashboard"
+            } else {
+                "Dashboard"
             },
         );
-        layout.place(
-            self.title,
-            padding,
-            top,
-            (r.right - 2 * padding - refresh_w - self.px(10)).max(0),
-            title_h,
-        );
-        layout.place(
-            self.subtitle,
-            padding,
-            top + title_h,
-            r.right - 2 * padding,
-            meta_h,
-        );
+        layout.place(self.title, padding, top, available_title, title_h);
+        layout.place(self.subtitle, padding, top + title_h, shell_w, meta_h);
         layout.place(
             self.refresh,
-            r.right - padding - refresh_w,
-            top + self.chrome_px(2),
+            shell_right - refresh_w,
+            top,
             refresh_w,
-            self.chrome_px(36),
+            self.chrome_px(dt::CONTROL_MIN),
         );
-        let gap = self.px(4);
-        let tabs_w = (r.right - 2 * padding - 2 * gap).max(0);
+        let gap = self.px(dt::MICRO);
+        let tabs_w = (shell_w - 2 * gap).max(0);
         for (i, h) in self.advanced.nav.into_iter().enumerate() {
             let left = tabs_w * i as i32 / 3;
             let right = tabs_w * (i as i32 + 1) / 3;
@@ -2119,9 +2177,9 @@ impl Dashboard {
         layout.place(
             self.status,
             padding,
-            r.bottom - footer + self.chrome_px(6),
-            r.right - 2 * padding,
-            footer - self.chrome_px(10),
+            r.bottom - footer + self.px(dt::MICRO),
+            shell_w,
+            footer - self.px(dt::RELATED),
         );
         layout.apply();
         self.layout_view();
@@ -2132,15 +2190,16 @@ impl Dashboard {
         unsafe {
             GetClientRect(self.view, &mut viewport);
         }
-        // The scrollbar changes client width. Compute height, set range,
-        // then measure the final viewport once more.
+        // Keep the native scrollbar gutter reserved even when the page fits.
+        // Measure again after setting the range so layout cannot oscillate
+        // between two widths near an adaptive breakpoint.
         let full_height = self.content_plan(viewport.right, viewport.bottom, true).1;
         self.last_thumb = None;
         self.scroll_metrics = ScrollMetrics::new(full_height, viewport.bottom);
         self.scroll = self.scroll_metrics.clamp(self.scroll);
         let mut info = SCROLLINFO {
             cbSize: size_of::<SCROLLINFO>() as u32,
-            fMask: SIF_RANGE | SIF_PAGE | SIF_POS,
+            fMask: SIF_RANGE | SIF_PAGE | SIF_POS | SIF_DISABLENOSCROLL,
             nMin: 0,
             nMax: self.scroll_metrics.range_max,
             nPage: self.scroll_metrics.page,
@@ -2182,13 +2241,17 @@ impl Dashboard {
     ) -> (PositionBatch, i32) {
         // Width is bounded so monitor sliders don't become comically long
         // on a large desktop; at compact widths everything remains reachable.
-        let margin = self.px(14);
-        let width = (viewport_width - 2 * margin).max(0).min(self.px(860));
-        let x = (viewport_width - width).max(0) / 2;
-        let pad = self.px(16).min(width / 5);
+        let shell = Grid::content_width(
+            viewport_width,
+            self.px(dt::PANEL_INSET),
+            self.px(dt::CONTENT_MAX),
+        );
+        let width = shell.width;
+        let x = shell.x;
+        let pad = self.px(dt::PANEL_INSET).min(width / 5);
         let inside = x + pad;
         let w = (width - 2 * pad).max(0);
-        let mut y = self.v(12);
+        let mut y = self.px(dt::ROW_GAP);
         let mut layout = PositionBatch::new(self.content);
         layout.measure_only = measure;
         match self.advanced.page {
@@ -2198,23 +2261,19 @@ impl Dashboard {
             }
             Page::Monitors => {
                 y = self.layout_linked(&mut layout, x, y, width, inside, w);
-                layout.place(
-                    self.section,
-                    x + self.px(2),
-                    y,
-                    width - self.px(4),
-                    self.v(28),
+                let section_h = self.v(dt::HEADING.line).max(
+                    self.text_size(self.section, &read_control_caption(self.section), Some(w))
+                        .cy,
                 );
-                y += self.v(34);
+                layout.place(self.section, inside, y, w, section_h);
+                y += section_h + self.px(dt::RELATED);
                 if self.cards.is_empty() {
-                    layout.place(
-                        self.empty,
-                        x + self.px(2),
-                        y,
-                        width - self.px(4),
-                        self.v(44),
+                    let empty_h = self.v(dt::BODY.line).max(
+                        self.text_size(self.empty, &read_control_caption(self.empty), Some(w))
+                            .cy,
                     );
-                    y += self.v(52);
+                    layout.place(self.empty, inside, y, w, empty_h);
+                    y += empty_h + self.px(dt::SECTION_GAP);
                 } else {
                     for card in &self.cards {
                         y = self.layout_monitor_card(&mut layout, card, x, y, width, inside, w);
@@ -2232,11 +2291,7 @@ impl Dashboard {
 
     // Measure actual system-font captions only during reflow (never on
     // scroll or paint). Reserve the same inset that owner-drawing uses.
-    fn button_width(&self, hwnd: HWND, nominal: i32) -> i32 {
-        let caption = read_control_caption(hwnd)
-            .replace("&&", "\u{1}")
-            .replace('&', "")
-            .replace('\u{1}', "&");
+    fn text_size(&self, hwnd: HWND, caption: &str, wrap_width: Option<i32>) -> SIZE {
         let chars: Vec<u16> = caption.encode_utf16().collect();
         let mut size = SIZE::default();
         unsafe {
@@ -2245,13 +2300,61 @@ impl Dashboard {
                 let font = SendMessageW(hwnd, WM_GETFONT, 0, 0) as HFONT;
                 if !font.is_null() {
                     let old = SelectObject(dc, font);
-                    GetTextExtentPoint32W(dc, chars.as_ptr(), chars.len() as i32, &mut size);
+                    if let Some(width) = wrap_width {
+                        let mut rect = RECT {
+                            right: width.max(1),
+                            ..Default::default()
+                        };
+                        DrawTextW(
+                            dc,
+                            chars.as_ptr(),
+                            chars.len() as i32,
+                            &mut rect,
+                            DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX,
+                        );
+                        size.cx = rect.right;
+                        size.cy = rect.bottom;
+                    } else {
+                        GetTextExtentPoint32W(dc, chars.as_ptr(), chars.len() as i32, &mut size);
+                    }
                     SelectObject(dc, old);
                 }
                 DeleteDC(dc);
             }
         }
-        nominal.max(size.cx + self.px(14))
+        size
+    }
+
+    fn button_width(&self, hwnd: HWND, nominal: i32) -> i32 {
+        let caption = read_control_caption(hwnd)
+            .replace("&&", "\u{1}")
+            .replace('&', "")
+            .replace('\u{1}', "&");
+        nominal.max(self.text_size(hwnd, &caption, None).cx + self.px(2 * dt::RELATED))
+    }
+
+    fn panel_header_height(&self, frame: HWND, width: i32) -> i32 {
+        let text_h = self
+            .text_size(frame, &read_control_caption(frame), Some(width))
+            .cy;
+        (self.v(dt::HEADING.line) + self.px(dt::SECTION_GAP)).max(text_h + self.px(dt::SECTION_GAP))
+    }
+
+    fn field_label(&self, l: &mut PositionBatch, label: HWND, x: i32, y: i32, w: i32) -> i32 {
+        let h = self.v(dt::BODY.line).max(
+            self.text_size(label, &read_control_caption(label), Some(w))
+                .cy,
+        );
+        l.place(label, x, y, w, h);
+        y + h + self.px(dt::MICRO)
+    }
+
+    fn grid_gutter(&self, width: i32) -> i32 {
+        self.px(if width < self.px(600) {
+            dt::RELATED
+        } else {
+            dt::GUTTER
+        })
     }
 
     // A common native field/action row; at large accessibility text sizes or
@@ -2266,31 +2369,53 @@ impl Dashboard {
         w: i32,
         dropdown: bool,
     ) -> i32 {
-        let row = self.v(36);
-        let gap = self.px(10);
+        let row = self.v(dt::CONTROL_MIN);
+        let gap = self.grid_gutter(w);
         let button_w = self.button_width(action, self.v(144));
-        let field_h = if dropdown { self.v(230) } else { self.v(32) };
-        let collapsed_offset = self.v(2);
-        if w >= button_w + self.v(168) + gap {
-            let fw = w - button_w - gap;
-            layout.place(field, x, y + collapsed_offset, fw, field_h);
-            layout.place(action, x + fw + gap, y, button_w, row);
-            y + row + self.v(10)
-        } else {
-            layout.place(field, x, y + collapsed_offset, w, field_h);
-            layout.place(action, x, y + row + self.v(4), w, row);
-            y + row * 2 + self.v(14)
+        let field_h = if dropdown { self.v(240) } else { row };
+        let grid = Grid::new(w, gap);
+        match grid.split_field(self.v(168), button_w) {
+            FieldRow::Inline {
+                field: f,
+                action: a,
+            } => {
+                layout.place(field, x + f.x, y, f.width, field_h);
+                layout.place(action, x + a.x, y, a.width, row);
+                y + row + self.px(dt::ROW_GAP)
+            }
+            FieldRow::Stacked {
+                field: f,
+                action: a,
+            } => {
+                layout.place(field, x + f.x, y, f.width, field_h);
+                layout.place(
+                    action,
+                    x + a.x,
+                    y + row + self.px(dt::RELATED),
+                    a.width,
+                    row,
+                );
+                y + row * 2 + self.px(dt::RELATED) + self.px(dt::ROW_GAP)
+            }
         }
     }
 
     // Keep feedback slots stable while reserving room for text that wraps
     // more often with narrow windows or larger accessibility fonts.
-    fn note_height(&self, base: i32, width: i32) -> i32 {
+    fn note_height(&self, hwnd: HWND, base: i32, width: i32) -> i32 {
         let normal = i64::from(self.v(base));
         let available = i64::from(width.max(self.px(1)));
         let reference = i64::from(self.v(400));
         let wrap_factor = reference.max(available);
-        ((normal * wrap_factor + available - 1) / available).min(i64::from(self.v(base * 3))) as i32
+        let reserved = ((normal * wrap_factor + available - 1) / available)
+            .min(i64::from(self.v(base * 3))) as i32;
+        // Preserve the stable minimum for status changes between reflows,
+        // but accommodate actual long messages at each structural layout.
+        reserved.max(
+            self.text_size(hwnd, &read_control_caption(hwnd), Some(width))
+                .cy
+                + self.px(dt::MICRO),
+        )
     }
 
     fn layout_map(
@@ -2303,23 +2428,32 @@ impl Dashboard {
         w: i32,
         viewport_height: i32,
     ) -> i32 {
-        let mut y = top + self.v(44);
+        let mut y = top + self.panel_header_height(self.arrangement, w);
         // Keep the complete draggable diagram visible at once even when
         // large text makes the viewport short. Labels use the scaled font.
         let preferred = self.px(if width >= self.px(620) { 260 } else { 220 });
         let map_h = if viewport_height > 0 {
-            let available = (viewport_height - self.px(16)).max(viewport_height.min(self.px(80)));
+            let available =
+                (viewport_height - self.px(dt::PANEL_INSET)).max(viewport_height.min(self.px(80)));
             preferred.min(available)
         } else {
             preferred
         };
         l.place(self.map.hwnd, inside, y, w, map_h);
-        y += map_h + self.v(10);
-        let note_h = self.note_height(if width >= self.px(620) { 54 } else { 68 }, w);
+        y += map_h + self.px(dt::ROW_GAP);
+        let note_h = self.note_height(
+            self.map_hint,
+            if width >= self.px(620) {
+                3 * dt::META.line
+            } else {
+                4 * dt::META.line
+            },
+            w,
+        );
         l.place(self.map_hint, inside, y, w, note_h);
-        y += note_h + self.v(8);
-        let row = self.v(36);
-        let gap = self.px(8);
+        y += note_h + self.px(dt::RELATED);
+        let row = self.v(dt::CONTROL_MIN);
+        let gap = self.px(dt::RELATED);
         let primary_w = self
             .button_width(self.preview, self.v(100))
             .max(self.button_width(self.keep, 0));
@@ -2346,51 +2480,87 @@ impl Dashboard {
                 third,
                 row,
             );
-            y += row + self.v(10);
+            y += row + self.px(dt::ROW_GAP);
         } else {
             for h in [self.preview, self.keep] {
                 l.place(h, inside, y, w, row);
             }
-            y += row + self.v(8);
+            y += row + self.px(dt::RELATED);
             if w >= reset_w + settings_w + gap {
                 let reset = reset_w + (w - reset_w - settings_w - gap) / 2;
                 for h in [self.reset_map, self.revert] {
                     l.place(h, inside, y, reset, row);
                 }
                 l.place(self.settings, inside + reset + gap, y, w - reset - gap, row);
-                y += row + self.v(10);
+                y += row + self.px(dt::ROW_GAP);
             } else {
                 for h in [self.reset_map, self.revert] {
                     l.place(h, inside, y, w, row);
                 }
-                y += row + self.v(8);
+                y += row + self.px(dt::RELATED);
                 l.place(self.settings, inside, y, w, row);
-                y += row + self.v(10);
+                y += row + self.px(dt::ROW_GAP);
             }
         }
         if self.cards.len() >= 2 {
+            let grid = Grid::new(w, self.grid_gutter(w));
+            let first = grid.span(0, 8);
+            let second = grid.span(8, 8);
+            let action = grid.span(16, 8);
             let bw = self.button_width(self.swap, self.v(88));
-            if w >= 2 * self.v(124) + bw + 2 * gap {
-                let fw = (w - bw - 2 * gap) / 2;
-                l.place(self.first, inside, y + self.v(2), fw, self.v(230));
+            let label_height = self.v(dt::BODY.line);
+            let label_gap = self.px(dt::MICRO);
+            let dropdown_height = self.v(240);
+            if first.width >= self.v(152) && second.width >= self.v(152) && action.width >= bw {
+                l.place(
+                    self.first_label,
+                    inside + first.x,
+                    y,
+                    first.width,
+                    label_height,
+                );
+                l.place(
+                    self.second_label,
+                    inside + second.x,
+                    y,
+                    second.width,
+                    label_height,
+                );
+                y += label_height + label_gap;
+                l.place(
+                    self.first,
+                    inside + first.x,
+                    y,
+                    first.width,
+                    dropdown_height,
+                );
                 l.place(
                     self.second,
-                    inside + fw + gap,
-                    y + self.v(2),
-                    fw,
-                    self.v(230),
+                    inside + second.x,
+                    y,
+                    second.width,
+                    dropdown_height,
                 );
-                l.place(self.swap, inside + w - bw, y, bw, row);
-                y += row + self.v(10);
+                l.place(self.swap, inside + action.x, y, action.width, row);
+                y += row + self.px(dt::ROW_GAP);
             } else {
-                l.place(self.first, inside, y + self.v(2), w, self.v(230));
-                y += row + self.v(8);
+                l.place(self.first_label, inside, y, w, label_height);
+                y += label_height + label_gap;
+                l.place(self.first, inside, y, w, dropdown_height);
+                y += row + self.px(dt::ROW_GAP);
+                l.place(self.second_label, inside, y, w, label_height);
+                y += label_height + label_gap;
                 y = self.field_row(l, self.second, self.swap, inside, y, w, true);
             }
         }
-        let bottom = y + self.v(6);
+        let bottom = y + self.px(dt::RELATED);
         l.place(self.arrangement, x, top, width, bottom - top);
-        bottom + self.v(16)
+        bottom + self.px(dt::SECTION_GAP)
+    }
+
+    fn slider_value_width(&self, hwnd: HWND) -> i32 {
+        self.v(64)
+            .max(self.text_size(hwnd, "100%", None).cx + self.px(dt::RELATED))
     }
 
     fn layout_monitor_card(
@@ -2403,48 +2573,72 @@ impl Dashboard {
         inside: i32,
         w: i32,
     ) -> i32 {
-        let mut y = top + self.v(44);
+        let mut y = top + self.panel_header_height(card.frame, w);
         if let Some(details) = card.details {
-            l.place(details, inside, y, w, self.v(24));
-            y += self.v(28);
+            let h = self.v(dt::META.line).max(
+                self.text_size(details, &read_control_caption(details), Some(w))
+                    .cy,
+            );
+            l.place(details, inside, y, w, h);
+            y += h + self.px(dt::RELATED);
         }
-        let row = self.v(36);
-        let value_w = self.v(56).min(w / 4);
+        let row = self.v(dt::SLIDER_COMFORT);
+        let line = self.v(dt::BODY.line);
+        let gap = self.px(dt::RELATED);
+        let label_w = card
+            .sliders
+            .iter()
+            .map(|slider| {
+                self.text_size(slider.label, &read_control_caption(slider.label), None)
+                    .cx
+            })
+            .max()
+            .unwrap_or(0)
+            .max(self.v(112));
+        let value_w = card
+            .sliders
+            .first()
+            .map(|slider| self.slider_value_width(slider.value))
+            .unwrap_or(self.v(64))
+            .min(w.max(0));
         for slider in &card.sliders {
-            if w >= self.v(294) {
-                let label_w = self.v(112).min(w / 3);
-                let track_x = inside + label_w + self.px(8);
+            if w >= label_w + value_w + self.v(128) + 2 * gap {
+                let track_x = inside + label_w + gap;
                 let value_x = inside + w - value_w;
-                l.place(slider.label, inside, y + self.v(7), label_w, self.v(26));
+                let center = y + (row - line) / 2;
+                l.place(slider.label, inside, center, label_w, line);
                 l.place(
                     slider.track,
                     track_x,
                     y,
-                    (value_x - track_x - self.px(8)).max(0),
+                    (value_x - track_x - gap).max(0),
                     row,
                 );
-                l.place(slider.value, value_x, y + self.v(7), value_w, self.v(26));
-                y += row + self.v(6);
+                l.place(slider.value, value_x, center, value_w, line);
+                y += row + self.px(dt::RELATED);
             } else {
-                l.place(
-                    slider.label,
-                    inside,
-                    y,
-                    w - value_w - self.px(8),
-                    self.v(28),
+                let available = (w - value_w - gap).max(0);
+                let label_h = line.max(
+                    self.text_size(
+                        slider.label,
+                        &read_control_caption(slider.label),
+                        Some(available),
+                    )
+                    .cy,
                 );
-                l.place(slider.value, inside + w - value_w, y, value_w, self.v(28));
-                y += self.v(28);
+                l.place(slider.label, inside, y, available, label_h);
+                l.place(slider.value, inside + w - value_w, y, value_w, line);
+                y += label_h + self.px(dt::MICRO);
                 l.place(slider.track, inside, y, w, row);
-                y += row + self.v(8);
+                y += row + self.px(dt::RELATED);
             }
         }
         if card.sliders.is_empty() && card.details.is_none() {
-            y += self.v(24);
+            y += self.px(dt::SECTION_GAP);
         }
-        let bottom = y + self.v(10);
+        let bottom = y + self.px(dt::ROW_GAP);
         l.place(card.frame, x, top, width, bottom - top);
-        bottom + self.v(12)
+        bottom + self.px(dt::SECTION_GAP)
     }
 
     fn page_visibility(&self) {
@@ -2463,7 +2657,13 @@ impl Dashboard {
         ] {
             show_control(h, displays);
         }
-        for h in [self.first, self.second, self.swap] {
+        for h in [
+            self.first_label,
+            self.second_label,
+            self.first,
+            self.second,
+            self.swap,
+        ] {
             show_control(h, displays && self.cards.len() >= 2);
         }
         for h in [self.preview, self.reset_map] {
@@ -2808,11 +3008,11 @@ impl Dashboard {
         w: i32,
     ) -> i32 {
         let a = &self.advanced;
-        let row = self.v(36);
-        let mut y = top + self.v(44);
-        l.place(a.profile_name_label, inside, y, w, self.v(24));
-        y += self.v(28);
+        let row = self.v(dt::CONTROL_MIN);
+        let mut y = top + self.panel_header_height(a.layout_frame, w);
+        y = self.field_label(l, a.profile_name_label, inside, y, w);
         y = self.field_row(l, a.profile_name, a.profile_save, inside, y, w, false);
+        y = self.field_label(l, a.profile_choice_label, inside, y, w);
         y = self.field_row(l, a.profile_choice, a.profile_restore, inside, y, w, true);
         l.place(
             a.profile_remove,
@@ -2821,27 +3021,29 @@ impl Dashboard {
             self.button_width(a.profile_remove, self.v(110)).min(w),
             row,
         );
-        y += row + self.v(8);
-        let note_h = self.note_height(46, w);
+        y += row + self.px(dt::RELATED);
+        let note_h = self.note_height(a.profile_note, 2 * dt::META.line + dt::RELATED, w);
         l.place(a.profile_note, inside, y, w, note_h);
-        y += note_h + self.v(8);
+        y += note_h + self.px(dt::RELATED);
         l.place(a.layout_frame, x, top, width, y - top);
-        y += self.v(16);
+        y += self.px(dt::SECTION_GAP);
         let shortcut_top = y;
-        y += self.v(44);
-        l.place(a.hotkey_action, inside, y + self.v(2), w, self.v(230));
-        y += row + self.v(10);
-        l.place(a.hotkey_chord_label, inside, y, w, self.v(24));
-        y += self.v(28);
+        y += self.panel_header_height(a.shortcut_frame, w);
+        y = self.field_label(l, a.hotkey_action_label, inside, y, w);
+        l.place(a.hotkey_action, inside, y + 0, w, self.v(240));
+        y += row + self.px(dt::ROW_GAP);
+        y = self.field_label(l, a.hotkey_chord_label, inside, y, w);
         y = self.field_row(l, a.hotkey_chord, a.hotkey_save, inside, y, w, false);
-        let note_h = self.note_height(54, w);
+        let note_h = self.note_height(a.hotkey_hint, 3 * dt::META.line, w);
         l.place(a.hotkey_hint, inside, y, w, note_h);
-        y += note_h + self.v(8);
+        y += note_h + self.px(dt::RELATED);
         l.place(a.shortcut_frame, x, shortcut_top, width, y - shortcut_top);
-        y += self.v(16);
+        y += self.px(dt::SECTION_GAP);
         let mode_top = y;
-        y += self.v(44);
+        y += self.panel_header_height(a.mode_frame, w);
+        y = self.field_label(l, a.mode_display_label, inside, y, w);
         y = self.field_row(l, a.mode_display, a.mode_read, inside, y, w, true);
+        y = self.field_label(l, a.mode_pick_label, inside, y, w);
         y = self.field_row(l, a.mode_pick, a.mode_preview, inside, y, w, true);
         l.place(
             a.make_primary,
@@ -2850,12 +3052,12 @@ impl Dashboard {
             self.button_width(a.make_primary, self.v(150)).min(w),
             row,
         );
-        y += row + self.v(8);
-        let note_h = self.note_height(58, w);
+        y += row + self.px(dt::RELATED);
+        let note_h = self.note_height(a.mode_note, 3 * dt::META.line, w);
         l.place(a.mode_note, inside, y, w, note_h);
-        y += note_h + self.v(8);
+        y += note_h + self.px(dt::RELATED);
         l.place(a.mode_frame, x, mode_top, width, y - mode_top);
-        y + self.v(16)
+        y + self.px(dt::SECTION_GAP)
     }
 
     fn layout_linked(
@@ -2868,27 +3070,27 @@ impl Dashboard {
         w: i32,
     ) -> i32 {
         let a = &self.advanced;
-        let row = self.v(36);
-        let gap = self.px(10);
-        let mut y = top + self.v(44);
+        let row = self.v(dt::CONTROL_MIN);
+        let gap = self.grid_gutter(w);
+        let mut y = top + self.panel_header_height(a.linked_frame, w);
         let dim_w = self.button_width(a.dim_all, self.v(120));
         let bright_w = self.button_width(a.brighten_all, self.v(120));
         if w >= dim_w + bright_w + gap {
             let left = dim_w + (w - dim_w - bright_w - gap) / 2;
             l.place(a.dim_all, inside, y, left, row);
             l.place(a.brighten_all, inside + left + gap, y, w - left - gap, row);
-            y += row + self.v(8);
+            y += row + self.px(dt::RELATED);
         } else {
             l.place(a.dim_all, inside, y, w, row);
-            y += row + self.v(8);
+            y += row + self.px(dt::RELATED);
             l.place(a.brighten_all, inside, y, w, row);
-            y += row + self.v(8);
+            y += row + self.px(dt::RELATED);
         }
-        let note_h = self.note_height(48, w);
+        let note_h = self.note_height(a.linked_note, 2 * dt::META.line + dt::RELATED, w);
         l.place(a.linked_note, inside, y, w, note_h);
-        y += note_h + self.v(8);
+        y += note_h + self.px(dt::RELATED);
         l.place(a.linked_frame, x, top, width, y - top);
-        y + self.v(16)
+        y + self.px(dt::SECTION_GAP)
     }
 
     fn layout_presets(
@@ -2901,11 +3103,11 @@ impl Dashboard {
         w: i32,
     ) -> i32 {
         let a = &self.advanced;
-        let row = self.v(36);
-        let mut y = top + self.v(44);
-        l.place(a.preset_name_label, inside, y, w, self.v(24));
-        y += self.v(28);
+        let row = self.v(dt::CONTROL_MIN);
+        let mut y = top + self.panel_header_height(a.preset_frame, w);
+        y = self.field_label(l, a.preset_name_label, inside, y, w);
         y = self.field_row(l, a.preset_name, a.preset_save, inside, y, w, false);
+        y = self.field_label(l, a.preset_pick_label, inside, y, w);
         y = self.field_row(l, a.preset_pick, a.preset_apply, inside, y, w, true);
         l.place(
             a.preset_remove,
@@ -2914,12 +3116,12 @@ impl Dashboard {
             self.button_width(a.preset_remove, self.v(110)).min(w),
             row,
         );
-        y += row + self.v(8);
-        let note_h = self.note_height(54, w);
+        y += row + self.px(dt::RELATED);
+        let note_h = self.note_height(a.preset_note, 3 * dt::META.line, w);
         l.place(a.preset_note, inside, y, w, note_h);
-        y += note_h + self.v(8);
+        y += note_h + self.px(dt::RELATED);
         l.place(a.preset_frame, x, top, width, y - top);
-        y + self.v(16)
+        y + self.px(dt::SECTION_GAP)
     }
     fn layout_ddc(
         &self,
@@ -2931,15 +3133,18 @@ impl Dashboard {
         w: i32,
     ) -> i32 {
         let a = &self.advanced;
-        let mut y = top + self.v(44);
+        let mut y = top + self.panel_header_height(a.ddc_frame, w);
+        y = self.field_label(l, a.ddc_display_label, inside, y, w);
         y = self.field_row(l, a.ddc_display, a.ddc_read, inside, y, w, true);
+        y = self.field_label(l, a.ddc_input_label, inside, y, w);
         y = self.field_row(l, a.ddc_input, a.ddc_input_set, inside, y, w, true);
+        y = self.field_label(l, a.ddc_color_label, inside, y, w);
         y = self.field_row(l, a.ddc_color, a.ddc_color_set, inside, y, w, true);
-        let note_h = self.note_height(58, w);
+        let note_h = self.note_height(a.ddc_note, 3 * dt::META.line, w);
         l.place(a.ddc_note, inside, y, w, note_h);
-        y += note_h + self.v(8);
+        y += note_h + self.px(dt::RELATED);
         l.place(a.ddc_frame, x, top, width, y - top);
-        y + self.v(16)
+        y + self.px(dt::SECTION_GAP)
     }
     fn layout_audio(
         &self,
@@ -2951,46 +3156,52 @@ impl Dashboard {
         w: i32,
     ) -> i32 {
         let a = &self.advanced;
-        let row = self.v(36);
-        let gap = self.px(10);
-        let mut y = top + self.v(44);
-        l.place(a.audio_device_label, inside, y, w, self.v(24));
-        y += self.v(28);
+        let row = self.v(dt::CONTROL_MIN);
+        let gap = self.grid_gutter(w);
+        let mut y = top + self.panel_header_height(a.audio_frame, w);
+        y = self.field_label(l, a.audio_device_label, inside, y, w);
         y = self.field_row(l, a.audio_device, a.audio_read, inside, y, w, true);
-        l.place(a.audio_label, inside, y, w, self.v(24));
-        y += self.v(28);
-        let value_w = self.v(62).min(w / 4);
+        let slider_row = self.v(dt::SLIDER_COMFORT);
+        let line = self.v(dt::BODY.line);
+        let value_w = self.slider_value_width(a.audio_value).min(w.max(0));
+        let label_w = (w - value_w - gap).max(0);
+        let label_h = line.max(
+            self.text_size(
+                a.audio_label,
+                &read_control_caption(a.audio_label),
+                Some(label_w),
+            )
+            .cy,
+        );
+        l.place(a.audio_label, inside, y, label_w, label_h);
+        l.place(a.audio_value, inside + w - value_w, y, value_w, line);
+        y += label_h + self.px(dt::MICRO);
         let mute_w = self.button_width(a.audio_mute, self.v(112));
-        if w >= (mute_w + value_w + 2 * gap + self.v(126)).max(self.v(300)) {
-            let track_w = (w - value_w - mute_w - 2 * gap).max(0);
-            l.place(a.audio_track, inside, y, track_w, row);
-            l.place(
-                a.audio_value,
-                inside + track_w + gap,
-                y + self.v(7),
-                value_w,
-                self.v(26),
-            );
-            l.place(a.audio_mute, inside + w - mute_w, y, mute_w, row);
-            y += row + self.v(12);
-        } else {
-            l.place(a.audio_track, inside, y, (w - value_w - gap).max(0), row);
-            l.place(
-                a.audio_value,
-                inside + w - value_w,
-                y + self.v(7),
-                value_w,
-                self.v(26),
-            );
-            y += row + self.v(10);
-            l.place(a.audio_mute, inside, y, w, row);
-            y += row + self.v(12);
+        let grid = Grid::new(w, gap);
+        match grid.split_field(self.v(160), mute_w) {
+            FieldRow::Inline { field, action } => {
+                l.place(a.audio_track, inside + field.x, y, field.width, slider_row);
+                l.place(
+                    a.audio_mute,
+                    inside + action.x,
+                    y + (slider_row - row) / 2,
+                    action.width,
+                    row,
+                );
+                y += slider_row + self.px(dt::ROW_GAP);
+            }
+            FieldRow::Stacked { field, action } => {
+                l.place(a.audio_track, inside + field.x, y, field.width, slider_row);
+                y += slider_row + self.px(dt::RELATED);
+                l.place(a.audio_mute, inside + action.x, y, action.width, row);
+                y += row + self.px(dt::ROW_GAP);
+            }
         }
-        let note_h = self.note_height(60, w);
+        let note_h = self.note_height(a.audio_note, 3 * dt::META.line, w);
         l.place(a.audio_note, inside, y, w, note_h);
-        y += note_h + self.v(8);
+        y += note_h + self.px(dt::RELATED);
         l.place(a.audio_frame, x, top, width, y - top);
-        y + self.v(16)
+        y + self.px(dt::SECTION_GAP)
     }
 
     fn show_hotkey_chord(&self) {
@@ -4188,7 +4399,7 @@ unsafe extern "system" fn view_proc(
             }
             WM_DRAWITEM => draw_item(lparam),
             WM_MEASUREITEM => measure_item(hwnd, lparam),
-            WM_NOTIFY => draw_notification(lparam),
+            WM_NOTIFY => slider_design::draw_notification(lparam),
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
     }
@@ -4208,7 +4419,8 @@ unsafe extern "system" fn focus_subclass(
                 PostMessageW(parent as HWND, REVEAL_FOCUS, hwnd as usize, 0);
             }
             WM_MOUSEMOVE
-                if GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_TABSTOP != 0 && is_button(hwnd) =>
+                if GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_TABSTOP != 0
+                    && (is_button(hwnd) || slider_design::is_trackbar(hwnd)) =>
             {
                 if GetPropW(hwnd, w!("KaijuHovered")).is_null() {
                     let mut track = TRACKMOUSEEVENT {
@@ -4351,6 +4563,7 @@ unsafe extern "system" fn window_proc(
                     && dashboard.layout_state == LayoutState::Idle
                     && !dashboard.advanced.audio_loading
                     && dashboard.advanced.audio_pending.is_none()
+                    && GetCapture() != dashboard.advanced.audio_track
                     && dashboard.advanced.mute_pending.is_none()
                     && IsWindowVisible(hwnd) != 0
                     && IsIconic(hwnd) == 0
@@ -4515,7 +4728,7 @@ fn measure_item(owner: HWND, lparam: LPARAM) -> LRESULT {
     if item.CtlType != ODT_COMBOBOX {
         return 0;
     }
-    item.itemHeight = dip_to_px(28, unsafe { GetDpiForWindow(owner) }.max(96)) as u32;
+    item.itemHeight = dip_to_px(dt::CONTROL_MIN, unsafe { GetDpiForWindow(owner) }.max(96)) as u32;
     1
 }
 fn read_control_caption(hwnd: HWND) -> String {
@@ -4577,8 +4790,8 @@ fn draw_item(lparam: LPARAM) -> LRESULT {
             text(
                 item.hDC,
                 RECT {
-                    left: rect.left + px(6),
-                    right: rect.right - px(4),
+                    left: rect.left + px(dt::RELATED),
+                    right: rect.right - px(dt::MICRO),
                     ..rect
                 },
                 &caption,
@@ -4590,7 +4803,7 @@ fn draw_item(lparam: LPARAM) -> LRESULT {
                     item.hDC,
                     rect,
                     if selected { p.on_accent } else { p.focus },
-                    px(2).max(1),
+                    px(dt::FOCUS_BORDER).max(1),
                 );
             }
         } else if item.CtlType == ODT_STATIC || (item.CtlType == ODT_BUTTON && item.CtlID == 0) {
@@ -4602,25 +4815,23 @@ fn draw_item(lparam: LPARAM) -> LRESULT {
             rounded(
                 item.hDC,
                 frame,
-                px(14),
+                px(dt::CARD_RADIUS),
                 p.surface,
                 p.separator,
-                px(1).max(1),
+                px(dt::BORDER).max(1),
             );
-            let mut tm = TEXTMETRICW::default();
-            GetTextMetricsW(item.hDC, &mut tm);
             let header = RECT {
-                left: rect.left + px(16),
-                top: rect.top + px(8),
-                right: rect.right - px(12),
-                bottom: rect.top + px(12) + tm.tmHeight.max(px(20)),
+                left: rect.left + px(dt::PANEL_INSET),
+                top: rect.top + px(dt::RELATED),
+                right: rect.right - px(dt::PANEL_INSET),
+                bottom: rect.bottom - px(dt::PANEL_INSET),
             };
             text(
                 item.hDC,
                 header,
                 &read_control_caption(item.hwndItem),
                 p.text,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                DT_LEFT | DT_WORDBREAK | DT_NOPREFIX,
             );
         } else if item.CtlType == ODT_BUTTON {
             let id = item.CtlID as u16;
@@ -4678,10 +4889,10 @@ fn draw_item(lparam: LPARAM) -> LRESULT {
             rounded(
                 item.hDC,
                 box_rect,
-                px(8),
+                px(dt::CONTROL_RADIUS),
                 bg,
                 border,
-                px(if active { 2 } else { 1 }).max(1),
+                px(if active { dt::FOCUS_BORDER } else { dt::BORDER }).max(1),
             );
             if active {
                 // The line and heavier outline identify the selected segment
@@ -4689,8 +4900,8 @@ fn draw_item(lparam: LPARAM) -> LRESULT {
                 fill(
                     item.hDC,
                     RECT {
-                        left: box_rect.left + px(10),
-                        right: box_rect.right - px(10),
+                        left: box_rect.left + px(dt::ROW_GAP),
+                        right: box_rect.right - px(dt::ROW_GAP),
                         top: box_rect.bottom - px(4),
                         bottom: box_rect.bottom - px(1),
                     },
@@ -4700,8 +4911,8 @@ fn draw_item(lparam: LPARAM) -> LRESULT {
             text(
                 item.hDC,
                 RECT {
-                    left: rect.left + px(5),
-                    right: rect.right - px(5),
+                    left: rect.left + px(dt::RELATED),
+                    right: rect.right - px(dt::RELATED),
                     ..rect
                 },
                 &read_control_caption(item.hwndItem),
@@ -4713,7 +4924,7 @@ fn draw_item(lparam: LPARAM) -> LRESULT {
                     item.hDC,
                     rect,
                     if primary { p.on_accent } else { p.focus },
-                    px(2).max(1),
+                    px(dt::FOCUS_BORDER).max(1),
                 );
             }
         } else {
@@ -4744,81 +4955,6 @@ fn focus_outline(hdc: HDC, mut rect: RECT, color: u32, thickness: i32) {
             SelectObject(hdc, prev);
             DeleteObject(pen);
         }
-    }
-}
-
-fn draw_notification(lparam: LPARAM) -> LRESULT {
-    let Some(header) = (unsafe { (lparam as *const NMHDR).as_ref() }) else {
-        return 0;
-    };
-    if header.code != NM_CUSTOMDRAW {
-        return 0;
-    }
-    unsafe {
-        let mut class = [0u16; 64];
-        let n =
-            GetClassNameW(header.hwndFrom, class.as_mut_ptr(), class.len() as i32).max(0) as usize;
-        if String::from_utf16_lossy(&class[..n]) != "msctls_trackbar32" {
-            return CDRF_DODEFAULT as LRESULT;
-        }
-        let item = &*(lparam as *const NMCUSTOMDRAW);
-        if item.dwDrawStage != CDDS_PREPAINT {
-            return CDRF_DODEFAULT as LRESULT;
-        }
-        let p = theme::current();
-        let mut bounds = RECT::default();
-        GetClientRect(header.hwndFrom, &mut bounds);
-        let mut channel = RECT::default();
-        let mut thumb = RECT::default();
-        SendMessageW(
-            header.hwndFrom,
-            TBM_GETCHANNELRECT,
-            0,
-            (&mut channel as *mut RECT) as isize,
-        );
-        SendMessageW(
-            header.hwndFrom,
-            TBM_GETTHUMBRECT,
-            0,
-            (&mut thumb as *mut RECT) as isize,
-        );
-        let dpi = GetDpiForWindow(header.hwndFrom).max(96);
-        let px = |v| dip_to_px(v, dpi);
-        let y = bounds.bottom / 2;
-        let enabled = IsWindowEnabled(header.hwndFrom) != 0;
-        fill(item.hdc, bounds, p.surface);
-        channel.top = y - px(3);
-        channel.bottom = y + px(3);
-        rounded(item.hdc, channel, px(6), p.control, p.border, px(1).max(1));
-        let center = (thumb.right + thumb.left) / 2;
-        let end = center.clamp(channel.left, channel.right);
-        if end > channel.left + px(1) {
-            let filled = RECT {
-                right: end,
-                ..channel
-            };
-            let color = if enabled { p.accent } else { p.disabled_text };
-            rounded(item.hdc, filled, px(6), color, color, px(1).max(1));
-        }
-        let r = px(8).max(4);
-        let knob = RECT {
-            left: center - r,
-            top: y - r,
-            right: center + r + 1,
-            bottom: y + r + 1,
-        };
-        rounded(
-            item.hdc,
-            knob,
-            2 * r,
-            if enabled { p.raised } else { p.control },
-            if enabled { p.accent } else { p.border },
-            px(2).max(1),
-        );
-        if GetFocus() == header.hwndFrom {
-            focus_outline(item.hdc, bounds, p.focus, px(2).max(1));
-        }
-        CDRF_SKIPDEFAULT as LRESULT
     }
 }
 

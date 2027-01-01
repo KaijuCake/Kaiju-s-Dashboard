@@ -336,6 +336,146 @@ fn assert_hidden(hwnd: HWND) {
     );
 }
 
+fn verify_native_slider_keyboard(f: &Fixture, track: HWND, id: &str) {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_END, VK_HOME, VK_RIGHT};
+    assert_eq!(unsafe { SendMessageW(track, TBM_GETRANGEMIN, 0, 0) }, 0);
+    assert_eq!(unsafe { SendMessageW(track, TBM_GETRANGEMAX, 0, 0) }, 100);
+    f.dashboard_mut().reveal_focus(track);
+    unsafe {
+        SetActiveWindow(f.hwnd);
+        SetFocus(track);
+    }
+    f.pump();
+    assert_eq!(unsafe { GetFocus() }, track);
+    f.drain_commands();
+    for (key, expected) in [(VK_RIGHT, 42), (VK_HOME, 0), (VK_END, 100)] {
+        unsafe {
+            SendMessageW(track, WM_KEYDOWN, key as usize, 0);
+            SendMessageW(track, WM_KEYUP, key as usize, 0);
+        }
+        f.pump();
+        assert_eq!(track_value(track), expected);
+        msaa_assertion(track, Some(expected));
+        assert_eq!(
+            full_control_text(f.dashboard().cards[0].sliders[0].value),
+            format!("{expected}%")
+        );
+        let commands = f.drain_commands();
+        let writes: Vec<_> = commands
+            .iter()
+            .filter_map(|command| match command {
+                Command::Set {
+                    id: target,
+                    setting: Setting::Brightness,
+                    percent,
+                    request,
+                } if target == id => Some((*percent, *request)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            writes.len(),
+            1,
+            "one keyboard value change must request one write"
+        );
+        assert_eq!(writes[0].0, expected);
+        assert_eq!(
+            commands
+                .iter()
+                .filter(|c| matches!(c, Command::Set { .. }))
+                .count(),
+            1
+        );
+        f.event(Event::SetResult {
+            id: id.to_owned(),
+            setting: Setting::Brightness,
+            percent: expected,
+            request: writes[0].1,
+            result: Ok(expected),
+        });
+    }
+
+    // Exercise the real common-control thumb hit rectangle and its native
+    // window proc. These are messages to our own mock HWND, not global input.
+    let mut thumb = RECT::default();
+    let mut channel = RECT::default();
+    unsafe {
+        SendMessageW(
+            track,
+            TBM_GETTHUMBRECT,
+            0,
+            (&mut thumb as *mut RECT) as isize,
+        );
+        SendMessageW(
+            track,
+            TBM_GETCHANNELRECT,
+            0,
+            (&mut channel as *mut RECT) as isize,
+        );
+    }
+    assert!(thumb.right > thumb.left && thumb.bottom > thumb.top);
+    assert!(channel.right > channel.left);
+    let point =
+        |x: i32, y: i32| -> isize { (x as u16 as usize | ((y as u16 as usize) << 16)) as isize };
+    let y = (thumb.top + thumb.bottom) / 2;
+    let start = point((thumb.left + thumb.right) / 2, y);
+    let middle = point((channel.left + channel.right) / 2, y);
+    f.drain_commands();
+    unsafe {
+        SendMessageW(track, WM_LBUTTONDOWN, 1, start);
+        SendMessageW(track, WM_MOUSEMOVE, 1, middle);
+    }
+    f.pump();
+    let dragged = track_value(track);
+    assert!(
+        (35..=65).contains(&dragged),
+        "native thumb did not drag to midpoint: {dragged}"
+    );
+    assert_eq!(
+        full_control_text(f.dashboard().cards[0].sliders[0].value),
+        format!("{dragged}%")
+    );
+    let writes = f.drain_commands();
+    assert_eq!(
+        writes
+            .iter()
+            .filter(|c| matches!(c, Command::Set { .. }))
+            .count(),
+        1,
+        "one native drag move must issue one coalescible brightness request"
+    );
+    let request = writes
+        .iter()
+        .find_map(|c| match c {
+            Command::Set {
+                id: target,
+                setting: Setting::Brightness,
+                percent,
+                request,
+            } if target == id && *percent == dragged => Some(*request),
+            _ => None,
+        })
+        .expect("drag did not target the selected mock brightness device");
+    unsafe {
+        SendMessageW(track, WM_LBUTTONUP, 0, middle);
+    }
+    f.pump();
+    assert_eq!(track_value(track), dragged);
+    assert!(
+        !f.drain_commands()
+            .iter()
+            .any(|c| matches!(c, Command::Set { .. })),
+        "native thumb release reissued unchanged brightness"
+    );
+    f.event(Event::SetResult {
+        id: id.to_owned(),
+        setting: Setting::Brightness,
+        percent: dragged,
+        request,
+        result: Ok(dragged),
+    });
+}
+
 fn track_value(hwnd: HWND) -> u8 {
     unsafe { SendMessageW(hwnd, TBM_GETPOS, 0, 0) as u8 }
 }
@@ -716,7 +856,28 @@ fn native_dashboard_scroll_tabs_focus_and_mock_controls() {
     f.drain_commands();
     for percent in [40, 60, 40] {
         f.track_to(first_slider, percent);
+        assert_eq!(
+            full_control_text(f.dashboard().cards[0].sliders[0].value),
+            format!("{percent}%"),
+            "optimistic slider readout lags the track"
+        );
     }
+    // Native end-of-drag notifications must not duplicate the final request.
+    unsafe {
+        SendMessageW(
+            GetParent(first_slider),
+            WM_HSCROLL,
+            TB_THUMBPOSITION as usize | (40usize << 16),
+            first_slider as isize,
+        );
+        SendMessageW(
+            GetParent(first_slider),
+            WM_HSCROLL,
+            TB_ENDTRACK as usize,
+            first_slider as isize,
+        );
+    }
+    f.pump();
     let writes: Vec<_> = f
         .drain_commands()
         .into_iter()
@@ -766,6 +927,7 @@ fn native_dashboard_scroll_tabs_focus_and_mock_controls() {
         "latest hardware readback was not displayed"
     );
 
+    verify_native_slider_keyboard(&f, first_slider, &monitors[0].id);
     // The actual playback UI keeps monitor sliders distinct, blocks device
     // selector while a write is pending, and requires explicit re-selection
     // when a speaker is disconnected.
@@ -979,8 +1141,8 @@ fn native_dashboard_scroll_tabs_focus_and_mock_controls() {
 }
 
 // Design acceptance checks use actual HWND bounds and GDI font metrics.
-// The 20-DIP target and >=13-DIP text floor are desktop translations of the
-// skill's accessibility/layout/type guidelines, not claims of macOS compliance.
+// The native desktop target is 40 DIPs for buttons/edit rows and 48 for
+// sliders; font checks use actual GDI metrics, not screenshot inference.
 fn class_name(hwnd: HWND) -> String {
     let mut buffer = [0u16; 64];
     let count = unsafe { GetClassNameW(hwnd, buffer.as_mut_ptr(), buffer.len() as i32) };
@@ -1023,6 +1185,10 @@ fn logical_font_height(hwnd: HWND, dpi: u32) -> f64 {
 // Read the actual accessible name exposed by the native MSAA system, rather
 // than equating a visible caption or an internal annotation string with it.
 fn msaa_name(hwnd: HWND) -> String {
+    msaa_assertion(hwnd, None)
+}
+
+fn msaa_assertion(hwnd: HWND, slider: Option<u8>) -> String {
     use std::mem::ManuallyDrop;
     use windows::Win32::System::Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_I4};
     use windows::Win32::UI::Accessibility::{AccessibleObjectFromWindow, IAccessible};
@@ -1049,6 +1215,40 @@ fn msaa_name(hwnd: HWND) -> String {
                 }),
             },
         };
+        if let Some(expected) = slider {
+            let role = object
+                .get_accRole(&child)
+                .expect("native accessible slider role missing");
+            let role = &*role.Anonymous.Anonymous;
+            assert_eq!(role.vt, VT_I4);
+            // ROLE_SYSTEM_SLIDER = 0x33 (native MSAA contract).
+            assert_eq!(role.Anonymous.lVal, 0x33);
+            let state = object
+                .get_accState(&child)
+                .expect("native accessible slider state missing");
+            let state = &*state.Anonymous.Anonymous;
+            assert_eq!(state.vt, VT_I4);
+            let state = state.Anonymous.lVal;
+            if IsWindowEnabled(hwnd) == 0 {
+                assert_ne!(
+                    state & 0x1,
+                    0,
+                    "disabled slider missing STATE_SYSTEM_UNAVAILABLE"
+                );
+            } else if GetFocus() == hwnd {
+                assert_ne!(
+                    state & 0x4,
+                    0,
+                    "focused slider missing STATE_SYSTEM_FOCUSED"
+                );
+            }
+            let value = object
+                .get_accValue(&child)
+                .expect("native accessible slider value missing")
+                .to_string();
+            let numeric = value.trim().trim_end_matches('%').trim().parse::<u8>();
+            assert_eq!(numeric, Ok(expected), "wrong MSAA slider value: {value:?}");
+        }
         object
             .get_accName(&child)
             .expect("native accessible name missing")
@@ -1160,12 +1360,69 @@ fn assert_no_overlap(rects: &[(HWND, (i32, i32, i32, i32))]) {
     }
 }
 
+fn verify_fields(d: &Dashboard, dpi: u32) {
+    let a = &d.advanced;
+    for field in [
+        a.profile_name_label,
+        a.profile_choice_label,
+        a.hotkey_action_label,
+        a.hotkey_chord_label,
+        a.mode_display_label,
+        a.mode_pick_label,
+        a.preset_name_label,
+        a.preset_pick_label,
+        a.ddc_display_label,
+        a.ddc_input_label,
+        a.ddc_color_label,
+        a.audio_device_label,
+        a.audio_label,
+        a.audio_value,
+    ] {
+        verify_wrapping_note(field, dpi);
+    }
+    for card in &d.cards {
+        if let Some(details) = card.details {
+            verify_wrapping_note(details, dpi);
+        }
+        for slider in &card.sliders {
+            verify_wrapping_note(slider.label, dpi);
+            verify_wrapping_note(slider.value, dpi);
+            if unsafe { IsWindowVisible(slider.track) } != 0 {
+                assert_eq!(
+                    full_control_text(slider.value),
+                    format!("{}%", track_value(slider.track))
+                );
+            }
+        }
+    }
+    if unsafe { IsWindowVisible(a.audio_track) } != 0
+        && unsafe { IsWindowEnabled(a.audio_track) } != 0
+    {
+        assert_eq!(
+            full_control_text(a.audio_value),
+            format!("{}%", track_value(a.audio_track))
+        );
+    }
+}
+
 fn verify_visible_controls(parent: HWND, dpi: u32) -> usize {
     let inner = client_rect(parent);
     let mut rects = Vec::new();
     for hwnd in interactive_direct_children(parent) {
         let r = relative_rect(hwnd, parent);
-        let minimum = ((20 * dpi + 95) / 96) as i32;
+        let class = class_name(hwnd);
+        let nominal = match class.to_ascii_lowercase().as_str() {
+            "button" | "edit" | "combobox" => 40,
+            "msctls_trackbar32" => 48,
+            _ => 20, // Map is sized to the actual clipped viewport.
+        };
+        // Native collapsed ComboBox bounds omit a few border pixels.
+        let edge = if class.eq_ignore_ascii_case("ComboBox") {
+            4
+        } else {
+            1
+        };
+        let minimum = (((nominal - edge) * dpi + 95) / 96) as i32;
         assert!(
             r.0 >= 0 && r.1 >= 0 && r.2 <= inner.right && r.3 <= inner.bottom,
             "native interactive control is outside its own layout surface: {} ({}) {r:?} inside {}x{} @ {dpi} DPI",
@@ -1176,18 +1433,17 @@ fn verify_visible_controls(parent: HWND, dpi: u32) -> usize {
         );
         assert!(
             r.2 - r.0 >= minimum && r.3 - r.1 >= minimum,
-            "interactive hit area smaller than 20 logical px @ {dpi} DPI: {} ({}) {r:?}",
+            "interactive hit area smaller than {nominal} logical px (native border tolerance) @ {dpi} DPI: {} ({}) {r:?}",
             full_control_text(hwnd),
             class_name(hwnd)
         );
-        let class = class_name(hwnd);
         if class.eq_ignore_ascii_case("Button") {
             let caption = full_control_text(hwnd);
             assert!(!caption.trim().is_empty(), "button has no text label");
             let measured = measured_button_width(hwnd, &caption);
-            // At least one logical pixel of free space either side; the
-            // owner-drawn button adds additional padding itself.
-            let padding = ((2 * dpi + 95) / 96) as i32;
+            // The owner-drawn button draws into an 8 DIP inset on both
+            // edges; merely fitting the underlying HWND is insufficient.
+            let padding = ((16 * dpi + 95) / 96) as i32;
             assert!(
                 measured + padding <= r.2 - r.0,
                 "button caption is clipped: {caption:?}, measured {measured}, available {}",
@@ -1233,7 +1489,9 @@ fn verify_adaptive_design(f: &Fixture) {
     let mut controls = 0;
     for (dpi, logical_w, logical_h) in [
         (96, 480, 440),
+        (96, 600, 600),
         (96, 900, 720),
+        (96, 1200, 760),
         (120, 480, 440),
         (144, 480, 440),
         (144, 900, 720),
@@ -1250,6 +1508,7 @@ fn verify_adaptive_design(f: &Fixture) {
             let d = f.dashboard();
             controls += verify_visible_controls(f.hwnd, dpi);
             controls += verify_visible_controls(d.content, dpi);
+            verify_fields(&d, dpi);
             for note in [
                 d.advanced.profile_note,
                 d.advanced.hotkey_hint,
@@ -1311,10 +1570,9 @@ fn verify_adaptive_design(f: &Fixture) {
     // Exercise the actual Windows text-scale adapter through its test-only
     // cache. Large content scales fully; fixed chrome deliberately caps at
     // 150% so the scrollable workspace remains available. The largest
-    // preference is tested at regular width instead of forcing desktop
-    // typography into an unrealistically narrow two-column layout.
+    // preference is exercised at compact and regular widths.
     let previous_scale = crate::theme::set_text_scale_for_test(100);
-    for (scale, width, height) in [(150, 480, 440), (225, 900, 720)] {
+    for (scale, width, height) in [(150, 480, 440), (225, 480, 600), (225, 900, 720)] {
         crate::theme::set_text_scale_for_test(scale);
         dpi_proxy(f, 96, width, height);
         for page in [Page::Displays, Page::Monitors, Page::Audio] {
@@ -1329,6 +1587,7 @@ fn verify_adaptive_design(f: &Fixture) {
             );
             controls += verify_visible_controls(f.hwnd, 96);
             controls += verify_visible_controls(d.content, 96);
+            verify_fields(&d, 96);
             let body = match page {
                 Page::Displays => d.advanced.mode_read,
                 Page::Monitors => d.advanced.dim_all,
@@ -1627,6 +1886,9 @@ fn capture_design_previews(f: &Fixture) {
             (Page::Displays, "regular", 900, 760),
             (Page::Monitors, "compact", 480, 600),
             (Page::Audio, "compact", 480, 440),
+            (Page::Displays, "compact", 480, 600),
+            (Page::Monitors, "wide", 1200, 760),
+            (Page::Audio, "wide", 1200, 760),
         ] {
             dpi_proxy(f, 96, width, height);
             f.tab(page);
@@ -1638,7 +1900,39 @@ fn capture_design_previews(f: &Fixture) {
             let d = f.dashboard();
             verify_visible_controls(f.hwnd, 96);
             verify_visible_controls(d.content, 96);
+            verify_fields(&d, 96);
+            let track = match page {
+                Page::Monitors => Some(d.cards[0].sliders[0].track),
+                Page::Audio => Some(d.advanced.audio_track),
+                Page::Displays => None,
+            };
             drop(d);
+            if mode == "high-contrast" {
+                if let Some(track) = track {
+                    let enabled = unsafe { IsWindowEnabled(track) } != 0;
+                    if enabled {
+                        f.dashboard_mut().reveal_focus(track);
+                        unsafe {
+                            SetActiveWindow(f.hwnd);
+                            SetFocus(track);
+                        }
+                        f.pump();
+                        assert_eq!(unsafe { GetFocus() }, track);
+                        msaa_assertion(track, Some(track_value(track)));
+                        unsafe {
+                            EnableWindow(track, 0);
+                        }
+                        f.pump();
+                        assert_eq!(unsafe { IsWindowEnabled(track) }, 0);
+                        msaa_assertion(track, Some(track_value(track)));
+                        unsafe {
+                            EnableWindow(track, 1);
+                        }
+                        f.pump();
+                        f.scroll_message(SB_TOP);
+                    }
+                }
+            }
             if let Some(dir) = &screenshot_dir {
                 let page_name = match page {
                     Page::Displays => "displays",

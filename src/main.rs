@@ -7,6 +7,10 @@ mod commands;
 #[cfg(windows)]
 mod ddc_controls;
 #[cfg(windows)]
+mod design_grid;
+#[cfg(any(windows, test))]
+mod design_tokens;
+#[cfg(windows)]
 mod display_map;
 #[cfg(windows)]
 mod icon;
@@ -20,6 +24,8 @@ mod monitors;
 mod presets;
 #[cfg(windows)]
 mod profiles;
+#[cfg(windows)]
+mod slider_design;
 #[cfg(windows)]
 mod theme;
 #[cfg(windows)]
