@@ -541,9 +541,9 @@ mod native {
     }
     impl State {
         fn font(&self) {
-            if self.button.get().is_null() {
-                return;
-            }
+            // Measure and own the same system font even in a memory-DC
+            // test without a button HWND. Production shell-only mode
+            // simply never calls this helper.
             unsafe {
                 let mut metrics = NONCLIENTMETRICSW {
                     cbSize: std::mem::size_of::<NONCLIENTMETRICSW>() as u32,
@@ -574,7 +574,9 @@ mod native {
                 let font = CreateFontIndirectW(&lf);
                 if !font.is_null() {
                     let old = self.font.replace(font);
-                    SendMessageW(self.button.get(), WM_SETFONT, font as usize, 0);
+                    if !self.button.get().is_null() {
+                        SendMessageW(self.button.get(), WM_SETFONT, font as usize, 0);
+                    }
                     if !old.is_null() {
                         DeleteObject(old);
                     }
