@@ -3437,12 +3437,12 @@ fn verify_native_device_selection(f: &Fixture) {
     assert!(!f.dashboard().mock_battery_enabled);
     assert_eq!(f.dashboard().devices.selection, chosen);
     let float = f.dashboard().devices.floating_toggle;
-    assert_eq!(full_control_text(float), "Floating strip: Off");
+    assert_eq!(full_control_text(float), "Float: Off");
     f.click(float);
     assert!(f.dashboard().mock_floating_enabled);
     assert!(!f.dashboard().mock_battery_enabled);
     assert_eq!(f.dashboard().devices.selection, chosen);
-    assert_eq!(full_control_text(float), "Floating strip: On");
+    assert_eq!(full_control_text(float), "Float: On");
     f.click(float);
     assert!(!f.dashboard().mock_floating_enabled);
 
@@ -6204,7 +6204,7 @@ fn capture_design_previews(f: &Fixture) {
                         .find(|card| card.identity == key)
                         .unwrap()
                         .taskbar_toggle;
-                    assert_eq!(full_control_text(gh), "Use G HUB reading");
+                    assert_eq!(full_control_text(gh), "Use G HUB");
                     f.click(gh);
                     assert_eq!(
                         f.dashboard()

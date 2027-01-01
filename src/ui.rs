@@ -687,7 +687,7 @@ impl DevicesUi {
             battery_diagnostic: label(content, "Battery diagnostic: Off · auto · not read"),
             window_diagnostic: label(content, "Window refresh: no move or resize yet"),
             taskbar_toggle: button(content, "Show battery", DEVICES_TASKBAR),
-            floating_toggle: button(content, "Floating strip: Off", DEVICES_FLOAT),
+            floating_toggle: button(content, "Float: Off", DEVICES_FLOAT),
             selection_auto: button(content, "Auto pick", DEVICES_AUTO),
             selection_clear: button(content, "Clear picks", DEVICES_CLEAR),
             selection_status: label(content, "Auto pick: lowest battery"),
@@ -5513,11 +5513,11 @@ impl Dashboard {
         set_text(
             d.floating_toggle,
             if self.floating_load_failed {
-                "Floating strip unavailable"
+                "Unavailable"
             } else if self.floating_strip_enabled() {
-                "Floating strip: On"
+                "Float: On"
             } else {
-                "Floating strip: Off"
+                "Float: Off"
             },
         );
         self.annotate(d.floating_toggle, "Allow a separate readable battery strip above the taskbar when no free taskbar gap is available");
@@ -5577,7 +5577,7 @@ impl Dashboard {
                     } else if included {
                         "Hide device"
                     } else if device.source.is_ghub_query() {
-                        "Use G HUB reading"
+                        "Use G HUB"
                     } else {
                         "Show device"
                     },

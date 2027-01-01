@@ -260,10 +260,9 @@ pub(crate) fn append_query(
     });
     Some(match note {
         Some(note) => format!(
-            "{note} G HUB comparison available. Choose Use G HUB reading for its reported percentage."
+            "{note} G HUB comparison available. Choose Use G HUB for its reported percentage."
         ),
-        None => "G HUB comparison available. Choose Use G HUB reading for its reported percentage."
-            .into(),
+        None => "G HUB comparison available. Choose Use G HUB for its reported percentage.".into(),
     })
 }
 
