@@ -106,9 +106,12 @@ fn tray_pixels(category: DeviceCategory, level: Option<u8>) -> [u32; 256] {
     };
     let mut pixels = [0; 256];
     let ink = |x: i32, y: i32| {
-        (0..16).contains(&x) && (0..10).contains(&y) && rows[y as usize] & (1 << (15 - x)) != 0
+        (0..16).contains(&x)
+            && (1..11).contains(&y)
+            && rows[(y - 1) as usize] & (1 << (15 - x)) != 0
     };
-    for y in 0..11 {
+    // Leave a complete outline even on the first/last scanline.
+    for y in 0..12 {
         for x in 0..16 {
             let near = (-1..=1).any(|dy| (-1..=1).any(|dx| ink(x + dx, y + dy)));
             pixels[(y * 16 + x) as usize] = if ink(x, y) {
@@ -122,10 +125,14 @@ fn tray_pixels(category: DeviceCategory, level: Option<u8>) -> [u32; 256] {
     }
     for y in 12..16 {
         for x in 0..16 {
-            pixels[y * 16 + x] = if y == 12 || y == 15 || x == 0 || x == 15 {
+            // Opposite-polarity horizontal borders keep a visible gauge
+            // even at 0% or 100% on both light and dark taskbars.
+            pixels[y * 16 + x] = if y == 15 {
+                0xffffffff
+            } else if y == 12 || x == 0 || x == 15 {
                 0xff000000
             } else {
-                0xffdddddd
+                0xff202020
             };
         }
     }
@@ -134,14 +141,14 @@ fn tray_pixels(category: DeviceCategory, level: Option<u8>) -> [u32; 256] {
             let filled = (14 * usize::from(n) + 50) / 100;
             for y in 13..15 {
                 for x in 1..=14 {
-                    pixels[y * 16 + x] = if x <= filled { 0xff202020 } else { 0xffffffff };
+                    pixels[y * 16 + x] = if x <= filled { 0xffffffff } else { 0xff202020 };
                 }
             }
         }
         None => {
             for x in [5, 7, 9, 11] {
-                pixels[13 * 16 + x] = 0xff202020;
-                pixels[14 * 16 + x] = 0xff202020;
+                pixels[13 * 16 + x] = 0xffffffff;
+                pixels[14 * 16 + x] = 0xffffffff;
             }
         }
     }
@@ -2421,6 +2428,10 @@ mod tests {
             assert_ne!(empty, full);
             assert_ne!(unknown, empty);
             assert_ne!(unknown, full);
+            assert_eq!(empty[12 * 16 + 8], 0xff000000);
+            assert_eq!(empty[15 * 16 + 8], 0xffffffff);
+            assert_eq!(empty[13 * 16 + 8], 0xff202020);
+            assert_eq!(full[13 * 16 + 8], 0xffffffff);
         }
     }
 
