@@ -75,6 +75,27 @@ fn corroborated_bar(official: Rect, window: Rect, monitor: Rect, tolerance: i32)
     r.valid().then_some(r)
 }
 
+/// A compositor-modified taskbar may have a Win32 window rectangle that
+/// includes invisible frame pixels. Accept the DWM-visible rectangle as a
+/// second independent observation ONLY when it is enclosed by the actual
+/// shell HWND and agrees with the official appbar position. No arbitrary
+/// tolerance expansion and no reliance on the composition effect's color,
+/// opacity, HWND class name alone, or pixels sampled from the desktop.
+fn corroborated_taskbar_bounds(
+    official: Rect,
+    window: Rect,
+    dwm_visible: Option<Rect>,
+    monitor: Rect,
+    tolerance: i32,
+) -> Option<(Rect, Option<Rect>)> {
+    if let Some(rect) = corroborated_bar(official, window, monitor, tolerance) {
+        return Some((rect, None));
+    }
+    let frame = dwm_visible.filter(|frame| window.contains(*frame))?;
+    let rect = corroborated_bar(official, frame, monitor, tolerance)?;
+    window.contains(rect).then_some((rect, Some(frame)))
+}
+
 /// The shell bar must also reserve space in its actual monitor's current
 /// work area. Auto-hide or a work-area transition can leave a visible bar
 /// window at its previous bounds; this independent read-back prevents a
@@ -143,12 +164,22 @@ fn floating_slot(
     monitor: Rect,
     sizes: &[(i32, i32)],
     gap: i32,
+    optical_tolerance: i32,
 ) -> Option<(Rect, usize)> {
-    if gap < 0 || !monitor.contains(bar) || !monitor.contains(work) || bar.width() <= bar.height() {
+    if gap < 0
+        || !work_area_corroborates(bar, monitor, work, optical_tolerance)
+        || bar.width() <= bar.height()
+    {
         return None;
     }
-    let bottom_bar = bar.bottom == monitor.bottom;
-    let top_bar = bar.top == monitor.top;
+    // The already corroborated intersection can stop one optical frame
+    // pixel short of the actual monitor edge. Respect that tolerance here
+    // too; never mistake a centered or unreserved bar for an edge bar.
+    let near = |a: i32, b: i32| (i64::from(a) - i64::from(b)).abs() <= i64::from(optical_tolerance);
+    let bottom_bar = near(bar.bottom, monitor.bottom)
+        && i64::from(work.bottom) <= i64::from(bar.top) + i64::from(optical_tolerance);
+    let top_bar = near(bar.top, monitor.top)
+        && i64::from(work.top) + i64::from(optical_tolerance) >= i64::from(bar.bottom);
     if bottom_bar == top_bar {
         return None;
     }
@@ -186,6 +217,9 @@ pub struct Anchor {
     // changes invalidate occupancy evidence even if the old gap still lies
     // wholly inside a resized bar's bounds.
     taskbar_window: Rect,
+    // If official bounds only corroborated against the DWM-visible frame,
+    // re-read exactly that frame before each placement as well as the HWND.
+    taskbar_visible_frame: Option<Rect>,
     monitor: Rect,
     work_area: Rect,
 }
@@ -196,8 +230,15 @@ impl Anchor {
             && taskbar_pid == Some(self.shell_pid)
             && shell_pid == taskbar_pid
     }
-    fn same_geometry(self, taskbar_window: Rect, monitor: Rect, work_area: Rect) -> bool {
+    fn same_geometry(
+        self,
+        taskbar_window: Rect,
+        taskbar_visible_frame: Option<Rect>,
+        monitor: Rect,
+        work_area: Rect,
+    ) -> bool {
         self.taskbar_window == taskbar_window
+            && self.taskbar_visible_frame == taskbar_visible_frame
             && self.monitor == monitor
             && self.work_area == work_area
             && monitor.contains(self.rect)
@@ -205,6 +246,9 @@ impl Anchor {
                 work_area.contains(self.rect) && !taskbar_window.intersects(self.rect)
             } else {
                 taskbar_window.contains(self.rect)
+                    && self
+                        .taskbar_visible_frame
+                        .is_none_or(|frame| frame.contains(self.rect))
             }
     }
 }
@@ -240,11 +284,11 @@ impl fmt::Display for AnchorFailure {
             }
             Self::AmbiguousTarget => "The taskbar notification-region location is ambiguous.",
             Self::IncompleteEvidence => {
-                "Windows did not report enough taskbar controls to verify a free space."
+                "Windows taskbar controls or their containers could not be verified; the strip is withheld."
             }
             Self::InvalidGeometry => "Taskbar geometry is unavailable or changed.",
             Self::NoAvailableGap => {
-                "There is not enough free taskbar space next to the notification area."
+                "No verified gap immediately before the notification controls."
             }
         })
     }
@@ -386,6 +430,92 @@ fn custom_caret_identity(class: &str, id: &str, focusable: bool, shell_process: 
         .any(|i| id.eq_ignore_ascii_case(i))
 }
 
+/// Recognize actual interactive notification icons, not arbitrary
+/// Buttons named like tray controls. UIA class and AutomationId are two
+/// narrow tokens and both must match on the genuine Shell provider. These
+/// identities describe observed Windows 11 accessibility/XAML peers; they
+/// are not a public positioning contract.
+fn tray_item_identity(
+    class: &str,
+    id: &str,
+    button_or_interactive_custom: bool,
+    shell_process: bool,
+) -> bool {
+    button_or_interactive_custom
+        && shell_process
+        && [
+            "SystemTray.IconView",
+            "IconView",
+            "SystemTray.NotifyIconView",
+            "NotifyIconView",
+            "SystemTray.OmniButton",
+            "OmniButton",
+        ]
+        .iter()
+        .any(|value| class.eq_ignore_ascii_case(value))
+        && [
+            "SystemTrayIcon",
+            "NotifyItemIcon",
+            "ControlCenterButton",
+            "NotificationCenterButton",
+        ]
+        .iter()
+        .any(|value| id.eq_ignore_ascii_case(value))
+}
+
+/// If the Shell provider exposes a caret but no enclosing notification
+/// region, contiguous verified tray item rectangles can establish the
+/// immediately preceding tray-control edge. Never hop across an
+/// arbitrary empty interval, unknown control, or task-list button. The
+/// result is only a proposed target; normal layout still checks every
+/// occupied rectangle and positive left-side evidence.
+fn adjacent_tray_cluster(
+    bar: Rect,
+    caret: Rect,
+    tray_items: &[Rect],
+    spacing_px: i32,
+) -> Option<Rect> {
+    if !bar.contains(caret) || spacing_px < 0 {
+        return None;
+    }
+    let mut cluster = caret;
+    loop {
+        let prior = cluster;
+        for &item in tray_items {
+            if !bar.contains(item)
+                || item.left >= cluster.left
+                // A sibling must intersect the same horizontal tray row
+                // (not a popup or another vertically independent control).
+                || item.top >= caret.bottom
+                || item.bottom <= caret.top
+                || i64::from(item.right) + i64::from(spacing_px) < i64::from(cluster.left)
+            {
+                continue;
+            }
+            // Don't interpret a broad wrapper covering the caret as a
+            // notification sibling. Only adjacent or slightly overlapping
+            // interactive icon hitboxes are allowed.
+            if i64::from(item.right) > i64::from(cluster.left) + i64::from(spacing_px) {
+                continue;
+            }
+            let extended = Rect {
+                left: item.left,
+                top: cluster.top.min(item.top),
+                right: cluster.right,
+                bottom: cluster.bottom.max(item.bottom),
+            };
+            if extended.width() >= bar.width() / 2 {
+                return None;
+            }
+            cluster = extended;
+        }
+        if prior == cluster {
+            break;
+        }
+    }
+    (cluster.left < caret.left).then_some(cluster)
+}
+
 /// A caret with adjacent occupied tray controls may leave no free space at
 /// its exact left edge even though a corroborated enclosing notification
 /// region begins farther left. In that case try the verified region edge,
@@ -433,6 +563,11 @@ fn structural_identity(class: &str, id: &str) -> bool {
         || [
             "TaskbarFrame",
             "Taskbar.TaskbarFrame",
+            // In UI Automation, some Windows 11 builds expose an
+            // AutomationPeer class rather than the XAML frame name.
+            // Still requires the same genuine shell PID, nonfocusable
+            // state and actual cached child evidence below.
+            "Taskbar.TaskbarFrameAutomationPeer",
             "Taskbar.TaskList",
             "TaskList",
         ]
@@ -451,6 +586,58 @@ fn confirmed_structural(
     visible_contained_shell_child: bool,
 ) -> bool {
     !focusable && shell_process && group_role_or_known_identity && visible_contained_shell_child
+}
+
+/// A child can extend a pixel beyond the parent or shell bar after
+/// compositor clipping. Corroborate only the visible intersection with
+/// the *already independently verified* taskbar, not an approximate or
+/// extrapolated rectangle. This still requires actual child ancestry;
+/// a separate overlapping UIA entry is never enough.
+fn contained_visible_child(parent: Rect, child: Rect, bar: Rect) -> bool {
+    if !bar.intersects(child) {
+        return false;
+    }
+    let clipped = Rect {
+        left: child.left.max(bar.left),
+        top: child.top.max(bar.top),
+        right: child.right.min(bar.right),
+        bottom: child.bottom.min(bar.bottom),
+    };
+    parent.contains(clipped)
+}
+
+/// Diagnose a gap blocked only by an unverified broad shell wrapper.
+/// The hypothetical layout is NEVER shown: it isolates inadequate
+/// accessibility evidence from a truly occupied tray-side gap.
+fn layout_with_evidence_diagnostic(
+    taskbar: Rect,
+    monitor: Rect,
+    target: Rect,
+    region: Option<Rect>,
+    occupied: &[Rect],
+    uncertain_wrappers: &[Rect],
+    sizes_px: &[(i32, i32)],
+    gap_px: i32,
+) -> Result<(Rect, usize), AnchorFailure> {
+    let result =
+        layout_preferred_anchors(taskbar, monitor, target, region, occupied, sizes_px, gap_px);
+    if result != Err(AnchorFailure::NoAvailableGap) || uncertain_wrappers.is_empty() {
+        return result;
+    }
+    let controls: Vec<_> = occupied
+        .iter()
+        .copied()
+        .filter(|r| !uncertain_wrappers.contains(r))
+        .collect();
+    if layout_preferred_anchors(
+        taskbar, monitor, target, region, &controls, sizes_px, gap_px,
+    )
+    .is_ok()
+    {
+        Err(AnchorFailure::IncompleteEvidence)
+    } else {
+        result
+    }
 }
 
 fn choose_target(
@@ -549,6 +736,7 @@ mod native {
         pid: u32,
         rect: Rect,
         window: Rect,
+        visible_frame: Option<Rect>,
         monitor: Rect,
         work_area: Rect,
         dpi: u32,
@@ -587,6 +775,20 @@ mod native {
         }
     }
 
+    fn dwm_visible_frame(hwnd: HWND) -> Option<Rect> {
+        let mut frame = RECT::default();
+        let extended = unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS as u32,
+                (&mut frame as *mut RECT).cast(),
+                size_of::<RECT>() as u32,
+            )
+        };
+        let rect = win_rect(frame);
+        (extended >= 0 && rect.valid()).then_some(rect)
+    }
+
     fn foreground_frame(taskbar: HWND, shell: HWND) -> Option<Rect> {
         let foreground = unsafe { GetForegroundWindow() };
         if foreground.is_null() || foreground == taskbar || foreground == shell {
@@ -607,19 +809,7 @@ mod native {
                 return None;
             }
         }
-        let mut frame = RECT::default();
-        let extended = unsafe {
-            DwmGetWindowAttribute(
-                foreground,
-                DWMWA_EXTENDED_FRAME_BOUNDS as u32,
-                (&mut frame as *mut RECT).cast(),
-                size_of::<RECT>() as u32,
-            )
-        };
-        visible_frame(
-            (extended >= 0).then(|| win_rect(frame)),
-            window_rect(foreground),
-        )
+        visible_frame(dwm_visible_frame(foreground), window_rect(foreground))
     }
 
     /// Read-only taskbar geometry, corroborated by the genuine Shell window,
@@ -667,8 +857,20 @@ mod native {
         let monitor = win_rect(monitor.rcMonitor);
         // A small per-monitor-aware frame difference is acceptable only
         // within both the official and actual taskbar rectangle.
-        let rect = corroborated_bar(rect, actual, monitor, dpi_px(2, dpi))
-            .ok_or(AnchorFailure::InvalidGeometry)?;
+        let tolerance = dpi_px(2, dpi);
+        let (rect, visible_frame) = corroborated_taskbar_bounds(
+            rect,
+            actual,
+            // The common path needs no extra compositor query.
+            if corroborated_bar(rect, actual, monitor, tolerance).is_none() {
+                dwm_visible_frame(hwnd)
+            } else {
+                None
+            },
+            monitor,
+            tolerance,
+        )
+        .ok_or(AnchorFailure::InvalidGeometry)?;
         if !work_area_corroborates(rect, monitor, work_area, dpi_px(2, dpi)) {
             return Err(AnchorFailure::InvalidGeometry);
         }
@@ -682,6 +884,7 @@ mod native {
             pid,
             rect,
             window: actual,
+            visible_frame,
             monitor,
             work_area,
             dpi,
@@ -703,7 +906,15 @@ mod native {
         result.map_err(|_| AnchorFailure::AccessibilityUnavailable)
     }
 
-    fn controls(bar: Taskbar) -> Result<(Vec<Rect>, Vec<Rect>, Vec<Rect>), AnchorFailure> {
+    struct ControlSnapshot {
+        carets: Vec<Rect>,
+        occupied: Vec<Rect>,
+        regions: Vec<Rect>,
+        uncertain_wrappers: Vec<Rect>,
+        tray_items: Vec<Rect>,
+    }
+
+    fn controls(bar: Taskbar) -> Result<ControlSnapshot, AnchorFailure> {
         let _com = ComApartment::enter()?;
         let start = Instant::now();
         unsafe {
@@ -719,6 +930,8 @@ mod native {
             let condition = uia(automation.ControlViewCondition())?;
             let cache = uia(automation.CreateCacheRequest())?;
             uia(cache.SetAutomationElementMode(AutomationElementMode_None))?;
+            // Match the same control view when obtaining cached children.
+            uia(cache.SetTreeFilter(&condition))?;
             uia(cache.SetTreeScope(TreeScope(TreeScope_Element.0 | TreeScope_Children.0)))?;
             for id in [
                 UIA_BoundingRectanglePropertyId,
@@ -740,6 +953,8 @@ mod native {
             let mut carets = Vec::new();
             let mut occupied = Vec::new();
             let mut regions = Vec::new();
+            let mut uncertain_wrappers = Vec::new();
+            let mut tray_items = Vec::new();
             for i in 0..count {
                 if start.elapsed() > MAX_QUERY_AGE {
                     return Err(AnchorFailure::AccessibilityUnavailable);
@@ -794,6 +1009,16 @@ mod native {
                 {
                     carets.push(rect);
                 }
+                if tray_item_identity(
+                    &class,
+                    &id,
+                    role == Some(UIA_ButtonControlTypeId)
+                        || (role == Some(UIA_CustomControlTypeId) && focusable == Some(true)),
+                    shell_process,
+                ) && bar.rect.contains(rect)
+                {
+                    tray_items.push(rect);
+                }
                 // Missing focus metadata cannot prove noninteractive space.
                 let focusable = focusable.unwrap_or(true);
                 let known_group = structural_identity(&class, &id);
@@ -832,12 +1057,12 @@ mod native {
                                         // For an otherwise unknown grouping,
                                         // require a corroborating shell child.
                                         && (known_group || child.CachedProcessId().ok() == Some(bar.pid as i32))
-                                        && rect.contains(Rect {
+                                        && contained_visible_child(rect, Rect {
                                             left: r.left,
                                             top: r.top,
                                             right: r.right,
                                             bottom: r.bottom,
-                                        })
+                                        }, bar.rect)
                                 })
                         })
                     })
@@ -854,9 +1079,26 @@ mod native {
                 // expose a guessed gap inside them.
                 if !structural {
                     occupied.push(rect);
+                    // A broad unclassified grouping may simply be a
+                    // compositor wrapper; don't assume it has no hit area.
+                    // Record its bounds only for fail-closed diagnostics,
+                    // never to clear occupancy in a successful placement.
+                    if shell_process
+                        && !focusable
+                        && grouping
+                        && rect.width() >= bar.rect.width() / 2
+                    {
+                        uncertain_wrappers.push(rect);
+                    }
                 }
             }
-            Ok((carets, occupied, regions))
+            Ok(ControlSnapshot {
+                carets,
+                occupied,
+                regions,
+                uncertain_wrappers,
+                tray_items,
+            })
         }
     }
 
@@ -884,7 +1126,14 @@ mod native {
         };
         if mon.is_null()
             || unsafe { GetMonitorInfoW(mon, &mut info) } == 0
-            || !anchor.same_geometry(window, win_rect(info.rcMonitor), win_rect(info.rcWork))
+            || !anchor.same_geometry(
+                window,
+                anchor
+                    .taskbar_visible_frame
+                    .and_then(|_| dwm_visible_frame(hwnd)),
+                win_rect(info.rcMonitor),
+                win_rect(info.rcWork),
+            )
         {
             return false;
         }
@@ -941,6 +1190,7 @@ mod native {
             bar.monitor,
             &sizes_px,
             dpi_px(8, bar.dpi),
+            dpi_px(2, bar.dpi),
         )
         .ok_or(AnchorFailure::NoAvailableGap)?;
         let anchor = Anchor {
@@ -950,6 +1200,7 @@ mod native {
             floating: true,
             shell_pid: bar.pid,
             taskbar_window: bar.window,
+            taskbar_visible_frame: bar.visible_frame,
             monitor: bar.monitor,
             work_area: bar.work_area,
         };
@@ -973,7 +1224,13 @@ mod native {
         }
         let start = Instant::now();
         let bar = taskbar()?;
-        let (carets, occupied, mut regions) = controls(bar)?;
+        let ControlSnapshot {
+            carets,
+            occupied,
+            mut regions,
+            uncertain_wrappers,
+            tray_items,
+        } = controls(bar)?;
         if let Some(legacy) = region(bar) {
             regions.push(legacy);
         }
@@ -993,16 +1250,31 @@ mod native {
             return Err(AnchorFailure::AmbiguousTarget);
         }
         let target = choose_target(bar.rect, &carets, fallback, &occupied)?;
+        // If a genuine enclosing region was exposed, preserve its bounds;
+        // never substitute a smaller guessed edge inside it. Only on a
+        // caret-only provider may the verified adjacent icon cluster supply
+        // the region fallback.
+        let fallback = if regions.is_empty() && !carets.is_empty() {
+            adjacent_tray_cluster(
+                bar.rect,
+                target,
+                &tray_items,
+                dpi_px(design_tokens::RELATED, bar.dpi),
+            )
+        } else {
+            fallback
+        };
         let sizes_px: Vec<_> = sizes
             .iter()
             .map(|&(w, h)| (dpi_px(w, bar.dpi), dpi_px(h, bar.dpi)))
             .collect();
-        let (rect, index) = layout_preferred_anchors(
+        let (rect, index) = layout_with_evidence_diagnostic(
             bar.rect,
             bar.monitor,
             target,
             fallback,
             &occupied,
+            &uncertain_wrappers,
             &sizes_px,
             dpi_px(design_tokens::MICRO, bar.dpi),
         )?;
@@ -1026,6 +1298,7 @@ mod native {
                 floating: false,
                 shell_pid: bar.pid,
                 taskbar_window: bar.window,
+                taskbar_visible_frame: bar.visible_frame,
                 monitor: bar.monitor,
                 work_area: bar.work_area,
             },
@@ -1082,6 +1355,174 @@ mod tests {
         assert!(structural_identity("Taskbar.TaskbarFrame", ""));
         assert!(region_identity("", "SystemTrayFrame"));
         assert!(!structural_identity("Custom", "OverflowButton"));
+    }
+
+    #[test]
+    fn compositor_frame_can_corroborate_official_bar_without_relaxing_geometry() {
+        let window = r(-8, 1024, 1928, 1088);
+        assert_eq!(
+            corroborated_taskbar_bounds(BAR, window, Some(BAR), MON, 2),
+            Some((BAR, Some(BAR)))
+        );
+        // A frame outside the genuine shell window or disagreeing with the
+        // independently observed appbar is never evidence.
+        assert_eq!(
+            corroborated_taskbar_bounds(BAR, r(0, 1040, 1920, 1080), Some(BAR), MON, 2),
+            None
+        );
+        assert_eq!(
+            corroborated_taskbar_bounds(BAR, window, Some(r(0, 1048, 1920, 1080)), MON, 2),
+            None
+        );
+        assert_eq!(corroborated_taskbar_bounds(BAR, window, None, MON, 2), None);
+        // Preserve cheaper direct corroboration where it already works.
+        assert_eq!(
+            corroborated_taskbar_bounds(BAR, BAR, None, MON, 2),
+            Some((BAR, None))
+        );
+        let anchor = Anchor {
+            rect: r(1498, 1040, 1586, 1072),
+            dpi: 96,
+            taskbar_hwnd: 1,
+            floating: false,
+            shell_pid: 42,
+            taskbar_window: window,
+            taskbar_visible_frame: Some(BAR),
+            monitor: MON,
+            work_area: WORK,
+        };
+        assert!(anchor.same_geometry(window, Some(BAR), MON, WORK));
+        assert!(!anchor.same_geometry(window, None, MON, WORK));
+        assert!(!anchor.same_geometry(window, Some(r(0, 1034, 1920, 1080)), MON, WORK));
+    }
+
+    #[test]
+    fn optical_bar_clipping_does_not_disable_valid_floating_fallback() {
+        let clipped = r(0, 1033, 1920, 1079);
+        assert_eq!(
+            floating_slot(clipped, WORK, MON, &[(96, 36)], 8, 2),
+            Some((r(1816, 988, 1912, 1024), 0))
+        );
+        assert!(floating_slot(clipped, MON, MON, &[(96, 36)], 8, 2).is_none());
+        assert!(floating_slot(r(0, 1000, 1920, 1048), WORK, MON, &[(96, 36)], 8, 2).is_none());
+    }
+
+    #[test]
+    fn clipped_child_requires_real_visible_containment_and_peer_identity() {
+        let parent = BAR;
+        assert!(contained_visible_child(parent, r(-1, 1031, 120, 1081), BAR));
+        assert!(!contained_visible_child(
+            r(90, 1032, 200, 1080),
+            r(60, 1032, 120, 1080),
+            BAR
+        ));
+        assert!(!contained_visible_child(parent, r(0, 900, 100, 1000), BAR));
+        assert!(structural_identity(
+            "Taskbar.TaskbarFrameAutomationPeer",
+            ""
+        ));
+        assert!(!structural_identity(
+            "Unknown.TaskbarFrameAutomationPeer",
+            ""
+        ));
+        assert!(!confirmed_structural(false, true, true, false));
+        assert!(!confirmed_structural(false, false, true, true));
+    }
+
+    #[test]
+    fn broad_uncertain_wrapper_is_not_an_available_gap() {
+        let caret = r(1590, 1038, 1630, 1074);
+        let left = r(800, 1034, 1400, 1078);
+        let wrapper = r(0, 1032, 1800, 1080);
+        assert_eq!(
+            layout_with_evidence_diagnostic(
+                BAR,
+                MON,
+                caret,
+                None,
+                &[left, caret, wrapper],
+                &[wrapper],
+                &[(88, 32)],
+                4
+            ),
+            Err(AnchorFailure::IncompleteEvidence)
+        );
+        let actual_blocker = r(1490, 1034, 1550, 1078);
+        assert_eq!(
+            layout_with_evidence_diagnostic(
+                BAR,
+                MON,
+                caret,
+                None,
+                &[left, caret, wrapper, actual_blocker],
+                &[wrapper],
+                &[(88, 32)],
+                4
+            ),
+            Err(AnchorFailure::NoAvailableGap)
+        );
+    }
+
+    #[test]
+    fn adjacent_tray_peer_cluster_establishes_left_edge_without_frame() {
+        let caret = r(1590, 1038, 1630, 1074);
+        let sibling = r(1530, 1038, 1588, 1074);
+        let sibling2 = r(1490, 1038, 1528, 1074);
+        let far = r(1390, 1038, 1430, 1074);
+        let cluster = adjacent_tray_cluster(BAR, caret, &[sibling2, far, sibling], 8).unwrap();
+        assert_eq!(cluster, r(1490, 1038, 1630, 1074));
+        assert!(adjacent_tray_cluster(BAR, caret, &[far], 8).is_none());
+        assert!(adjacent_tray_cluster(BAR, caret, &[BAR], 8).is_none());
+        assert!(adjacent_tray_cluster(BAR, caret, &[r(1530, 1032, 1588, 1037)], 8).is_none());
+        let left = r(700, 1034, 1350, 1078);
+        let occupied = [left, sibling2, sibling, caret];
+        assert_eq!(
+            layout_preferred_anchors(BAR, MON, caret, None, &occupied, &[(88, 32)], 4),
+            Err(AnchorFailure::NoAvailableGap)
+        );
+        assert_eq!(
+            layout_preferred_anchors(BAR, MON, caret, Some(cluster), &occupied, &[(88, 32)], 4),
+            Ok((r(1398, 1040, 1486, 1072), 0))
+        );
+        // Every unknown control remains an obstruction even though an
+        // independently recognized cluster establishes a candidate edge.
+        assert_eq!(
+            layout_preferred_anchors(
+                BAR,
+                MON,
+                caret,
+                Some(cluster),
+                &[left, sibling2, sibling, caret, far],
+                &[(88, 32)],
+                4
+            ),
+            Err(AnchorFailure::NoAvailableGap)
+        );
+        assert!(tray_item_identity(
+            "SystemTray.NotifyIconView",
+            "NotifyItemIcon",
+            true,
+            true
+        ));
+        assert!(!tray_item_identity("Button", "NotifyItemIcon", true, true));
+        assert!(!tray_item_identity(
+            "SystemTray.NotifyIconView",
+            "Other",
+            true,
+            true
+        ));
+        assert!(!tray_item_identity(
+            "SystemTray.NotifyIconView",
+            "NotifyItemIcon",
+            true,
+            false
+        ));
+        assert!(!tray_item_identity(
+            "SystemTray.NotifyIconView",
+            "NotifyItemIcon",
+            false,
+            true
+        ));
     }
 
     #[test]
@@ -1148,19 +1589,27 @@ mod tests {
 
     #[test]
     fn floating_fallback_stays_in_work_area_and_tries_smaller_sizes() {
-        let (slot, i) = floating_slot(BAR, WORK, MON, &[(3000, 32), (96, 36)], 8).unwrap();
+        let (slot, i) = floating_slot(BAR, WORK, MON, &[(3000, 32), (96, 36)], 8, 2).unwrap();
         assert_eq!(i, 1);
         assert_eq!(slot, r(1816, 988, 1912, 1024));
         assert!(WORK.contains(slot) && !BAR.intersects(slot));
         let top = r(0, 0, 1920, 48);
         let work = r(0, 48, 1920, 1080);
         assert_eq!(
-            floating_slot(top, work, MON, &[(96, 36)], 8),
+            floating_slot(top, work, MON, &[(96, 36)], 8, 2),
             Some((r(1816, 56, 1912, 92), 0))
         );
-        assert!(floating_slot(BAR, WORK, MON, &[(1920, 36)], 8).is_none());
+        assert!(floating_slot(BAR, WORK, MON, &[(1920, 36)], 8, 2).is_none());
         assert!(
-            floating_slot(r(0, 0, 48, 1080), r(48, 0, 1920, 1080), MON, &[(96, 36)], 8).is_none()
+            floating_slot(
+                r(0, 0, 48, 1080),
+                r(48, 0, 1920, 1080),
+                MON,
+                &[(96, 36)],
+                8,
+                2
+            )
+            .is_none()
         );
     }
 
@@ -1173,11 +1622,12 @@ mod tests {
             floating: false,
             shell_pid: 42,
             taskbar_window: BAR,
+            taskbar_visible_frame: None,
             monitor: MON,
             work_area: WORK,
         };
-        assert!(anchor.same_geometry(BAR, MON, WORK));
-        assert!(!anchor.same_geometry(BAR, MON, MON)); // auto-hide/work-area change
+        assert!(anchor.same_geometry(BAR, None, MON, WORK));
+        assert!(!anchor.same_geometry(BAR, None, MON, MON)); // auto-hide/work-area change
         // All three changed geometries still contain the old overlay.
         for changed in [
             r(0, 1024, 1920, 1080),
@@ -1185,11 +1635,11 @@ mod tests {
             r(0, 1032, 1916, 1080),
         ] {
             assert!(changed.contains(anchor.rect));
-            assert!(!anchor.same_geometry(changed, MON, WORK));
+            assert!(!anchor.same_geometry(changed, None, MON, WORK));
         }
         let larger_monitor = r(0, 0, 1920, 1200);
         assert!(larger_monitor.contains(anchor.rect));
-        assert!(!anchor.same_geometry(BAR, larger_monitor, WORK));
+        assert!(!anchor.same_geometry(BAR, None, larger_monitor, WORK));
     }
 
     #[test]
@@ -1201,6 +1651,7 @@ mod tests {
             floating: false,
             shell_pid: 42,
             taskbar_window: BAR,
+            taskbar_visible_frame: None,
             monitor: MON,
             work_area: WORK,
         };

@@ -79,17 +79,38 @@ public static class KaijuReleaseResourceProbe {
     Copy-Item -LiteralPath (Join-Path $Root "README.md"), (Join-Path $Root "LICENSE") -Destination $Stage
     $Notices = Join-Path $Stage "third-party"
     New-Item -ItemType Directory -Path $Notices | Out-Null
-    foreach ($Dependency in $CargoMetadata.packages | Where-Object { $_.source }) {
+    # Many Rust dependencies ship byte-identical license texts. ZIP deflates
+    # each entry independently, so repeating the same file can exceed 100 KB.
+    # Retain each exact text once, with a complete per-crate/path/hash index.
+    # Rust's own notices remain untouched because its HTML references files.
+    $NoticeMap = [System.Collections.Generic.Dictionary[string,string]]::new([System.StringComparer]::Ordinal)
+    $NoticeRecords = [System.Collections.Generic.List[object]]::new()
+    foreach ($Dependency in $CargoMetadata.packages | Where-Object { $_.source } | Sort-Object name, version) {
         $DependencyDir = Split-Path -Parent $Dependency.manifest_path
         $Licenses = @(Get-ChildItem -LiteralPath $DependencyDir -File | Where-Object {
             $_.Name -match "^(LICENSE|LICENCE|COPYING|NOTICE)([-_.]|$)"
-        })
-        if ($Licenses.Count -gt 0) {
-            $Dest = Join-Path $Notices "$($Dependency.name)-$($Dependency.version)"
-            New-Item -ItemType Directory -Force -Path $Dest | Out-Null
-            foreach ($License in $Licenses) { Copy-Item -LiteralPath $License.FullName -Destination $Dest }
+        } | Sort-Object Name)
+        foreach ($License in $Licenses) {
+            $OriginalPath = "third-party/$($Dependency.name)-$($Dependency.version)/$($License.Name)"
+            $LicenseHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $License.FullName).Hash.ToLowerInvariant()
+            if (-not $NoticeMap.ContainsKey($LicenseHash)) {
+                $Dest = Join-Path $Notices "$($Dependency.name)-$($Dependency.version)"
+                New-Item -ItemType Directory -Force -Path $Dest | Out-Null
+                Copy-Item -LiteralPath $License.FullName -Destination $Dest
+                $NoticeMap.Add($LicenseHash, $OriginalPath)
+            }
+            $NoticeRecords.Add([ordered]@{
+                dependency = $Dependency.name
+                version = $Dependency.version
+                original_path = $OriginalPath
+                archive_path = $NoticeMap[$LicenseHash]
+                sha256 = $LicenseHash
+            })
         }
     }
+    $NoticeIndex = Join-Path $Notices "LICENSE-INDEX.json"
+    ConvertTo-Json -InputObject ($NoticeRecords.ToArray()) -Depth 5 |
+        Set-Content -LiteralPath $NoticeIndex -Encoding utf8
     $SysRoot = rustc --print sysroot
     if ($LASTEXITCODE -eq 0 -and $SysRoot) {
         $RustDoc = Join-Path $SysRoot.Trim() "share/doc/rust"
@@ -137,8 +158,39 @@ public static class KaijuReleaseResourceProbe {
         if ($ArchivedExeHash -ne (Get-FileHash -Algorithm SHA256 -LiteralPath $Exe).Hash) {
             throw "Archived dashboard executable differs from the verified build."
         }
+        # Verify every exact notice text that the index references, and
+        # verify the index itself is byte-identical to the staged mapping.
+        # This check runs for local and CI packages, not only release builds.
+        $IndexEntry = $Archive.GetEntry("third-party/LICENSE-INDEX.json")
+        if ($null -eq $IndexEntry) { throw "Package is missing the dependency license index." }
+        $IndexStream = $IndexEntry.Open()
+        $IndexSha = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            $IndexHash = [BitConverter]::ToString($IndexSha.ComputeHash($IndexStream)).Replace("-", "")
+        } finally {
+            $IndexStream.Dispose()
+            $IndexSha.Dispose()
+        }
+        if ($IndexHash -ne (Get-FileHash -Algorithm SHA256 -LiteralPath $NoticeIndex).Hash) {
+            throw "Archived dependency license index differs from the staged attribution map."
+        }
+        foreach ($Notice in $NoticeMap.GetEnumerator()) {
+            $Entry = $Archive.GetEntry($Notice.Value)
+            if ($null -eq $Entry -or $Entry.Length -le 0) { throw "Package is missing notice $($Notice.Value)." }
+            $TextStream = $Entry.Open()
+            $TextSha = [System.Security.Cryptography.SHA256]::Create()
+            try {
+                $TextHash = [BitConverter]::ToString($TextSha.ComputeHash($TextStream)).Replace("-", "").ToLowerInvariant()
+            } finally {
+                $TextStream.Dispose()
+                $TextSha.Dispose()
+            }
+            if ($TextHash -cne $Notice.Key) {
+                throw "Archived notice differs from its original bytes: $($Notice.Value)."
+            }
+        }
         if ($ReleaseChecks) {
-            if (-not ($Entries -like "third-party/*/LICENSE*") -or
+            if ($NoticeRecords.Count -eq 0 -or $NoticeMap.Count -eq 0 -or
                 -not ($Entries -like "third-party/rust/licenses/*")) {
                 throw "Release package is missing dependency or Rust license notices."
             }
@@ -149,6 +201,8 @@ public static class KaijuReleaseResourceProbe {
     $Hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $Zip).Hash.ToLowerInvariant()
     "$Hash  $([IO.Path]::GetFileName($Zip))" | Set-Content -Encoding ascii -LiteralPath "$Zip.sha256"
     Write-Host "Packaged $Zip"
+    Write-Host "EXE bytes: $($Image.Length); ZIP bytes: $((Get-Item -LiteralPath $Zip).Length)"
+    Write-Host "Dependency notices: $($NoticeRecords.Count) indexed originals; $($NoticeMap.Count) unique byte-exact texts"
     Write-Host "SHA256: $Hash"
 } finally {
     Pop-Location

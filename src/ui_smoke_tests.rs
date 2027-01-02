@@ -3428,6 +3428,24 @@ fn verify_native_device_selection(f: &Fixture) {
     f.click(toggle);
     assert!(f.dashboard().mock_battery_enabled);
     assert_eq!(full_control_text(toggle), "Hide battery");
+    let retry = f.dashboard().devices.retry_strip;
+    let settings = f.dashboard().devices.tray_settings;
+    assert!(msaa_name(retry).to_lowercase().contains("retry"));
+    assert!(msaa_name(settings).to_lowercase().contains("taskbar"));
+    f.drain_commands();
+    f.click(retry);
+    assert!(f.dashboard().status_message.contains("safe taskbar strip"));
+    assert!(
+        f.drain_commands()
+            .iter()
+            .all(|c| !matches!(c, Command::ReadPeripherals { .. }))
+    );
+    f.click(settings);
+    assert!(
+        f.dashboard()
+            .status_message
+            .contains("Other system tray icons")
+    );
     assert!(
         f.dashboard().taskbar_widget.is_none(),
         "mock toggle constructed a real widget"
@@ -5248,6 +5266,11 @@ fn verify_widget_hidden_dashboard_lifecycle(f: &Fixture) {
         d.sync_widget_timer();
         d.sync_peripheral_polling();
         assert!(d.widget_enabled());
+        assert!(d.widget_timer_running);
+        assert!(
+            !d.peripheral_freshness_timer_running,
+            "enabled widget already owns the freshness tick"
+        );
         assert!(
             d.taskbar_widget
                 .as_ref()
@@ -5283,6 +5306,38 @@ fn verify_widget_hidden_dashboard_lifecycle(f: &Fixture) {
             full_control_text(d.devices.battery_diagnostic).contains("current battery reading")
         );
     }
+    // On a hidden widget, a topology burst is now consumed by its one
+    // timer; a queued retired freshness timer must not start another scan.
+    f.drain_commands();
+    unsafe {
+        SendMessageW(f.hwnd, WM_DEVICECHANGE, DEVICE_NODES_CHANGED, 0);
+        SendMessageW(f.hwnd, WM_TIMER, PERIPHERAL_FRESHNESS_TIMER, 0);
+    }
+    assert!(f.dashboard().devices.pending.is_none());
+    assert!(f.dashboard().devices.refresh_gate.request_waiting());
+    unsafe {
+        SendMessageW(f.hwnd, WM_TIMER, WIDGET_TIMER, 0);
+    }
+    let after_hotplug = f
+        .dashboard()
+        .devices
+        .pending
+        .expect("widget tick must consume hotplug");
+    assert!(after_hotplug > generation);
+    let commands = f.drain_commands();
+    assert_eq!(commands.iter().filter(|c| matches!(c,Command::ReadPeripherals {generation} if *generation == after_hotplug)).count(),1);
+    f.event(Event::Peripherals {
+        generation: after_hotplug,
+        result: Ok(mock_taskbar_devices()),
+    });
+    unsafe {
+        SendMessageW(f.hwnd, WM_TIMER, WIDGET_TIMER, 0);
+    }
+    assert!(
+        f.drain_commands()
+            .iter()
+            .all(|c| !matches!(c, Command::ReadPeripherals { .. }))
+    );
     // Restore, minimize, restore, and close: icon registration and polling
     // continue without depending on the dashboard window's visibility.
     unsafe {
@@ -5332,6 +5387,11 @@ fn verify_widget_hidden_dashboard_lifecycle(f: &Fixture) {
     {
         let d = f.dashboard();
         assert!(!d.widget_enabled());
+        assert!(!d.widget_timer_running);
+        assert!(
+            d.peripheral_freshness_timer_running,
+            "Devices-only page needs one freshness timer"
+        );
         assert!(
             !d.taskbar_widget
                 .as_ref()

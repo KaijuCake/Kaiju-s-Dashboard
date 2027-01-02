@@ -11,7 +11,9 @@
 use crate::peripherals::{
     BatterySource, ConnectionStatus, DeviceCategory, PeripheralDevice, Transport,
 };
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
 use std::{
     io::{self, Read, Write},
     net::{SocketAddr, TcpStream},
@@ -21,6 +23,20 @@ use tungstenite::{Message, WebSocket, client::IntoClientRequest, protocol::WebSo
 
 const BUDGET: Duration = Duration::from_millis(1200);
 const MAX_MESSAGE: usize = 64 * 1024;
+// Only two small request/reply exchanges occur per connection. The library's
+// default 128 KiB eagerly allocated read buffer is unnecessary here; a
+// complete response can still span multiple reads up to the independent
+// 64 KiB message/frame bounds.
+const IO_BUFFER: usize = 4 * 1024;
+
+fn websocket_config() -> WebSocketConfig {
+    WebSocketConfig::default()
+        .read_buffer_size(IO_BUFFER)
+        .write_buffer_size(0)
+        .max_write_buffer_size(IO_BUFFER)
+        .max_message_size(Some(MAX_MESSAGE))
+        .max_frame_size(Some(MAX_MESSAGE))
+}
 const LIST_ID: &str = "7a73e03c-980a-4d4c-8ed8-4e12f6600001";
 const BATTERY_ID: &str = "7a73e03c-980a-4d4c-8ed8-4e12f6600002";
 
@@ -59,20 +75,18 @@ fn candidate(value: &Value, model: Model) -> Option<String> {
     }
     // Inspect only G903 candidates; require exactly one across all statuses.
     // A remembered second G903 makes G HUB's name/model-only lookup ambiguous.
-    let rows: Vec<_> = infos
-        .iter()
-        .filter(|r| {
-            r.get("extendedDisplayName")
-                .and_then(Value::as_str)
-                .is_some_and(|name| {
-                    name.split(|c: char| !c.is_ascii_alphanumeric())
-                        .any(|p| p.eq_ignore_ascii_case("G903"))
-                })
-        })
-        .collect();
-    let [row] = rows.as_slice() else {
+    let mut matches = infos.iter().filter(|r| {
+        r.get("extendedDisplayName")
+            .and_then(Value::as_str)
+            .is_some_and(|name| {
+                name.split(|c: char| !c.is_ascii_alphanumeric())
+                    .any(|p| p.eq_ignore_ascii_case("G903"))
+            })
+    });
+    let row = matches.next()?;
+    if matches.next().is_some() {
         return None;
-    };
+    }
     let name = row.get("extendedDisplayName")?.as_str()?;
     // Match the explicit model variant, never auto-merge by friendly name.
     let hero = name
@@ -141,20 +155,30 @@ impl Write for DeadlineSocket {
     }
 }
 
+#[derive(serde::Serialize)]
+struct Request<'a> {
+    #[serde(rename = "msgId")]
+    msg_id: &'a str,
+    verb: &'static str,
+    path: &'a str,
+}
+
 fn get(socket: &mut WebSocket<DeadlineSocket>, path: &str, id: &str) -> Option<Value> {
-    socket
-        .send(Message::Text(
-            json!({"msgId":id,"verb":"GET","path":path})
-                .to_string()
-                .into(),
-        ))
-        .ok()?;
+    // Borrow the two request fields and serialize directly without allocating
+    // an intermediate object/map. The only application verb remains GET.
+    let request = serde_json::to_string(&Request {
+        msg_id: id,
+        verb: "GET",
+        path,
+    })
+    .ok()?;
+    socket.send(Message::Text(request.into())).ok()?;
     for _ in 0..8 {
         let msg = socket.read().ok()?;
         let Message::Text(text) = msg else {
             continue;
         };
-        let Ok(value) = serde_json::from_str::<Value>(&text) else {
+        let Ok(mut value) = serde_json::from_str::<Value>(&text) else {
             return None;
         };
         if value.get("msgId").and_then(Value::as_str) != Some(id)
@@ -166,7 +190,8 @@ fn get(socket: &mut WebSocket<DeadlineSocket>, path: &str, id: &str) -> Option<V
         if value.get("verb").and_then(Value::as_str) == Some("BROADCAST") {
             return None;
         }
-        return value.get("payload").cloned();
+        // Move the correlated payload instead of cloning the entire JSON tree.
+        return value.as_object_mut()?.remove("payload");
     }
     None
 }
@@ -186,9 +211,7 @@ fn query_at(
     headers.insert("origin", "file://".parse().ok()?);
     headers.insert("sec-websocket-protocol", "json".parse().ok()?);
     headers.insert("cache-control", "no-cache".parse().ok()?);
-    let config = WebSocketConfig::default()
-        .max_message_size(Some(MAX_MESSAGE))
-        .max_frame_size(Some(MAX_MESSAGE));
+    let config = websocket_config();
     let (mut socket, response) = tungstenite::client::client_with_config(
         request,
         DeadlineSocket { stream, deadline },
@@ -221,14 +244,16 @@ pub(crate) fn append_query(
     note: Option<String>,
     active: &dyn Fn() -> bool,
 ) -> Option<String> {
-    let eligible: Vec<_> = rows
+    let mut eligible = rows
         .iter()
-        .filter_map(|row| native_model(row).map(|m| (row, m)))
-        .collect();
-    let [(row, model)] = eligible.as_slice() else {
+        .filter_map(|row| native_model(row).map(|m| (row, m)));
+    let Some((row, model)) = eligible.next() else {
         return note;
     };
-    let (level, charging) = match query_at(SocketAddr::from(([127, 0, 0, 1], 9010)), *model, active)
+    if eligible.next().is_some() {
+        return note;
+    }
+    let (level, charging) = match query_at(SocketAddr::from(([127, 0, 0, 1], 9010)), model, active)
     {
         Some(value) => value,
         None => {
@@ -272,6 +297,17 @@ mod tests {
     fn descriptor(name: &str, id: &str) -> Value {
         json!({"extendedDisplayName":name,"id":id,"deviceType":"MOUSE","state":"ACTIVE","capabilities":{"hasBatteryStatus":true}})
     }
+    #[test]
+    fn websocket_buffers_are_small_but_message_bounds_remain_unchanged() {
+        let config = websocket_config();
+        assert_eq!(config.read_buffer_size, 4 * 1024);
+        assert_eq!(config.write_buffer_size, 0);
+        assert_eq!(config.max_write_buffer_size, 4 * 1024);
+        assert_eq!(config.max_message_size, Some(64 * 1024));
+        assert_eq!(config.max_frame_size, Some(64 * 1024));
+        assert!(!config.accept_unmasked_frames);
+    }
+
     #[test]
     fn inventory_must_match_unique_active_g903_model_and_valid_endpoint_id() {
         let correct = descriptor(
@@ -320,6 +356,51 @@ mod tests {
         }
     }
     #[test]
+    fn localhost_websocket_rejects_an_oversize_inventory_even_with_small_buffers() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut ws = tungstenite::accept_hdr(
+                stream,
+                |_: &tungstenite::handshake::server::Request,
+                 mut res: tungstenite::handshake::server::Response| {
+                    res.headers_mut()
+                        .insert("sec-websocket-protocol", "json".parse().unwrap());
+                    Ok(res)
+                },
+            )
+            .unwrap();
+            let request: Value =
+                serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(
+                request,
+                json!({"msgId":LIST_ID,"verb":"GET","path":"/devices/list"})
+            );
+            // The frame declares more than the permitted message size. The
+            // client must reject it rather than requesting battery status.
+            let _ = ws.send(Message::Text(
+                json!({"msgId":LIST_ID,"path":"/devices/list","verb":"RESPONSE",
+                    "payload":{"deviceInfos":[descriptor("G903 HERO","dev1")],
+                    "unused":"x".repeat(MAX_MESSAGE)}})
+                .to_string()
+                .into(),
+            ));
+            // A capacity error may close without a WebSocket close frame.
+            assert!(!matches!(ws.read(), Ok(Message::Text(_))));
+        });
+        assert_eq!(query_at(addr, Model::Hero, &|| true), None);
+        server.join().unwrap();
+    }
+
+    #[test]
     fn localhost_websocket_reads_only_correlated_inventory_and_battery_getters() {
         use std::net::TcpListener;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -344,7 +425,9 @@ mod tests {
                 (
                     "/devices/list",
                     LIST_ID,
-                    json!({"deviceInfos":[descriptor("G903 HERO","dev1")]}),
+                    // A valid inventory can exceed the transport read buffer:
+                    // the 64 KiB message cap, not the 4 KiB read buffer, governs it.
+                    json!({"deviceInfos":[descriptor("G903 HERO","dev1")], "unused": "x".repeat(IO_BUFFER * 2)}),
                 ),
                 (
                     "/battery/dev1/state",

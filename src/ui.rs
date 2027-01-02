@@ -78,7 +78,7 @@ const PERIPHERALS_POLL_MS: u32 = 90_000;
 const DEVICE_NODES_CHANGED: WPARAM = 7;
 const PERIPHERAL_SUSPEND: WPARAM = 4;
 const PERIPHERAL_RESUME: WPARAM = 0x12;
-const PERIPHERAL_SOURCE_NOTE: &str = "Uses Windows and supported Logitech battery reports, or a recent local BatteryHub snapshot if BatteryHub is already running. Drag the battery icon out of Show hidden icons to pin it; Windows controls its location. Voltage-derived levels are estimates.";
+const PERIPHERAL_SOURCE_NOTE: &str = "Windows controls native icon visibility, even when the taskbar has room. Tray settings opens Other system tray icons; Retry strip checks for a safe percentage display gap. Float allows a strip beside a full taskbar. Voltage-derived battery levels are estimates.";
 const TAB_DISPLAYS: u16 = 120;
 const TAB_MONITORS: u16 = 121;
 const TAB_DEVICES: u16 = 123;
@@ -121,6 +121,8 @@ const TOPOLOGY_PC_ONLY: u16 = 168;
 const TOPOLOGY_EXTERNAL_ONLY: u16 = 169;
 const TOPOLOGY_EXTEND_ALL: u16 = 170;
 const DEVICES_FLOAT: u16 = 171;
+const DEVICES_TRAY_SETTINGS: u16 = 172;
+const DEVICES_RETRY_STRIP: u16 = 173;
 
 const WINDOW_STYLE: u32 = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
 const WINDOW_EX_STYLE: u32 = WS_EX_APPWINDOW | WS_EX_CONTROLPARENT;
@@ -141,6 +143,8 @@ const TRAY_QUIT: i32 = 1102;
 const TRAY_BATTERY_TOGGLE: i32 = 1103;
 const TRAY_STARTUP_TOGGLE: i32 = 1104;
 const TRAY_FLOAT_TOGGLE: i32 = 1105;
+const TRAY_ICON_SETTINGS: i32 = 1106;
+const TRAY_RETRY_STRIP: i32 = 1107;
 const DEFERRED_WINDOW_TIMER: usize = 12;
 const DEFERRED_PERIPHERAL_TIMER: usize = 13;
 const WINDOW_SETTLE_TIMER: usize = 14;
@@ -659,6 +663,8 @@ struct DevicesUi {
     window_diagnostic: HWND,
     taskbar_toggle: HWND,
     floating_toggle: HWND,
+    tray_settings: HWND,
+    retry_strip: HWND,
     selection_auto: HWND,
     selection_clear: HWND,
     selection_status: HWND,
@@ -688,6 +694,8 @@ impl DevicesUi {
             window_diagnostic: label(content, "Window refresh: no move or resize yet"),
             taskbar_toggle: button(content, "Show battery", DEVICES_TASKBAR),
             floating_toggle: button(content, "Float: Off", DEVICES_FLOAT),
+            tray_settings: button(content, "Tray settings", DEVICES_TRAY_SETTINGS),
+            retry_strip: button(content, "Retry strip", DEVICES_RETRY_STRIP),
             selection_auto: button(content, "Auto pick", DEVICES_AUTO),
             selection_clear: button(content, "Clear picks", DEVICES_CLEAR),
             selection_status: label(content, "Auto pick: lowest battery"),
@@ -738,6 +746,8 @@ impl DevicesUi {
             self.window_diagnostic,
             self.taskbar_toggle,
             self.floating_toggle,
+            self.tray_settings,
+            self.retry_strip,
             self.selection_auto,
             self.selection_clear,
             self.selection_status,
@@ -806,6 +816,7 @@ struct Dashboard {
     taskbar_widget: Option<TaskbarWidget>,
     widget_creation_error: bool,
     widget_timer_running: bool,
+    peripheral_freshness_timer_running: bool,
     widget_reading_fresh: bool,
     sidebar: bool,
     accessible: Option<IAccPropServices>,
@@ -1169,6 +1180,7 @@ impl Dashboard {
             taskbar_widget: None,
             widget_creation_error: false,
             widget_timer_running: false,
+            peripheral_freshness_timer_running: false,
             widget_reading_fresh: false,
             sidebar: false,
             accessible,
@@ -2994,6 +3006,14 @@ impl Dashboard {
         }
         if id == TRAY_FLOAT_TOGGLE as u16 && notification == BN_CLICKED as u16 {
             self.toggle_floating_strip();
+            return;
+        }
+        if id == TRAY_ICON_SETTINGS as u16 && notification == BN_CLICKED as u16 {
+            self.open_tray_settings();
+            return;
+        }
+        if id == TRAY_RETRY_STRIP as u16 && notification == BN_CLICKED as u16 {
+            self.retry_battery_strip();
             return;
         }
         if id == TRAY_STARTUP_TOGGLE as u16 && notification == BN_CLICKED as u16 {
@@ -5293,9 +5313,26 @@ impl Dashboard {
                 y += row + self.px(dt::RELATED);
             }
         }
-        // Full-width preference remains readable even in the compact layout.
-        l.place(d.floating_toggle, inside, y, w, row);
-        y += row + self.px(dt::RELATED);
+        // Visibility, pinning and placement are distinct choices. Stack
+        // measured controls at narrow widths or large Windows text scale.
+        let placement_buttons = [d.floating_toggle, d.tray_settings, d.retry_strip];
+        let placement_min = placement_buttons
+            .iter()
+            .map(|&h| self.button_width(h, self.px(112)))
+            .max()
+            .unwrap_or(0);
+        if w >= placement_min.saturating_mul(3) + gap.saturating_mul(2) {
+            for (i, h) in placement_buttons.into_iter().enumerate() {
+                let col = Grid::new(w, gap).span(i as u8 * 8, 8);
+                l.place(h, inside + col.x, y, col.width, row);
+            }
+            y += row + self.px(dt::RELATED);
+        } else {
+            for h in placement_buttons {
+                l.place(h, inside, y, w, row);
+                y += row + self.px(dt::RELATED);
+            }
+        }
         let selection_h = self
             .v(dt::META.line)
             .max(
@@ -5527,6 +5564,16 @@ impl Dashboard {
                 && !self.floating_load_failed
                 && (self.floating_preference.is_some() || cfg!(test)),
         );
+        self.annotate(
+            d.tray_settings,
+            "Open Windows taskbar icon settings to choose visible notification icons",
+        );
+        self.annotate(
+            d.retry_strip,
+            "Retry safe placement of the battery percentage strip without rereading devices",
+        );
+        enable(d.tray_settings, editable);
+        enable(d.retry_strip, editable && self.widget_preference_ready());
         enable(
             d.selection_auto,
             editable && have_store && !d.selection.is_auto(),
@@ -5634,6 +5681,63 @@ impl Dashboard {
         }
     }
 
+    fn open_tray_settings(&mut self) {
+        if self.layout_state != LayoutState::Idle {
+            self.set_status("Finish the display preview first.");
+            return;
+        }
+        // The user explicitly chooses the OS preference. No app writes a
+        // private Shell setting or simulates pinning.
+        // https://learn.microsoft.com/windows/apps/develop/launch/launch-settings-app
+        #[cfg(not(test))]
+        let launched = unsafe {
+            ShellExecuteW(
+                self.hwnd,
+                w!("open"),
+                w!("ms-settings:taskbar"),
+                null(),
+                null(),
+                SW_SHOWNORMAL,
+            )
+        } as isize
+            > 32;
+        #[cfg(test)]
+        let launched = true;
+        if launched {
+            self.set_status("In Windows taskbar settings, enable the battery icon under Other system tray icons.");
+        } else {
+            self.set_status(
+                "Could not open taskbar settings. Right-click the Windows taskbar to open them.",
+            );
+        }
+    }
+
+    fn retry_battery_strip(&mut self) {
+        if self.layout_state != LayoutState::Idle || !self.widget_preference_ready() {
+            self.set_status("Enable battery display and choose a device first.");
+            return;
+        }
+        self.ensure_taskbar_widget();
+        if let Some(widget) = self.taskbar_widget.as_mut() {
+            widget.taskbar_created();
+            self.sync_widget_timer();
+            self.set_status(
+                "Checking for a safe taskbar strip position. No new device scan required.",
+            );
+        } else {
+            #[cfg(test)]
+            {
+                self.set_status(
+                    "Checking for a safe taskbar strip position. No new device scan required.",
+                );
+            }
+            #[cfg(not(test))]
+            self.set_status(
+                "Could not initialize the battery widget. Reopen the dashboard to retry.",
+            );
+        }
+    }
+
     fn device_selection_command(&mut self, wparam: WPARAM, source: HWND) {
         if (wparam >> 16) as u16 != BN_CLICKED as u16
             || self.layout_state != LayoutState::Idle
@@ -5650,6 +5754,14 @@ impl Dashboard {
             }
             DEVICES_FLOAT if source == self.devices.floating_toggle => {
                 self.toggle_floating_strip();
+                return;
+            }
+            DEVICES_TRAY_SETTINGS if source == self.devices.tray_settings => {
+                self.open_tray_settings();
+                return;
+            }
+            DEVICES_RETRY_STRIP if source == self.devices.retry_strip => {
+                self.retry_battery_strip();
                 return;
             }
             DEVICES_AUTO if source == self.devices.selection_auto => Ok(Selection::Auto),
@@ -5769,7 +5881,37 @@ impl Dashboard {
                 KillTimer(self.hwnd, WIDGET_TIMER);
             }
         }
-        self.update_widget_status();
+        self.sync_peripheral_freshness_timer();
+        // Hidden pages don't need their diagnostics rewritten every tick.
+        // show()/switch_page() update them whenever Devices becomes visible.
+        if self.advanced.page == Page::Devices
+            && unsafe { IsWindowVisible(self.hwnd) != 0 && IsIconic(self.hwnd) == 0 }
+        {
+            self.update_widget_status();
+        }
+    }
+
+    fn sync_peripheral_freshness_timer(&mut self) {
+        let needed = self.devices.polling && !self.widget_timer_running;
+        if needed && !self.peripheral_freshness_timer_running {
+            self.peripheral_freshness_timer_running =
+                unsafe { SetTimer(self.hwnd, PERIPHERAL_FRESHNESS_TIMER, WIDGET_POLL_MS, None) }
+                    != 0;
+        } else if !needed && self.peripheral_freshness_timer_running {
+            self.peripheral_freshness_timer_running = false;
+            unsafe {
+                KillTimer(self.hwnd, PERIPHERAL_FRESHNESS_TIMER);
+            }
+        }
+    }
+
+    fn peripheral_freshness_tick(&mut self) {
+        if self.peripheral_interest() {
+            self.expire_peripheral_readings();
+            if self.devices.refresh_gate.request_waiting() {
+                self.request_peripherals();
+            }
+        }
     }
 
     fn peripheral_interest(&self) -> bool {
@@ -5841,9 +5983,7 @@ impl Dashboard {
             unsafe {
                 SetTimer(self.hwnd, PERIPHERALS_TIMER, PERIPHERALS_POLL_MS, None);
                 // Poll cadence starts before a potentially slow device result.
-                // Expire readbacks independently, including Devices-only use
-                // when the taskbar widget's freshness timer is not running.
-                SetTimer(self.hwnd, PERIPHERAL_FRESHNESS_TIMER, WIDGET_POLL_MS, None);
+                // Independent freshness is needed only if there is no widget tick.
             }
             if self.advanced.page == Page::Devices && self.devices.dirty {
                 self.rebuild_device_cards_preserving_focus();
@@ -5855,7 +5995,6 @@ impl Dashboard {
                 self.devices.polling = false;
                 unsafe {
                     KillTimer(self.hwnd, PERIPHERALS_TIMER);
-                    KillTimer(self.hwnd, PERIPHERAL_FRESHNESS_TIMER);
                 }
                 // A stopped session cannot establish current readings on reopen.
                 // Discard suspended data (distinct from a failed active scan).
@@ -5874,6 +6013,7 @@ impl Dashboard {
                 self.update_peripheral_text();
             }
         }
+        self.sync_peripheral_freshness_timer();
     }
 
     fn request_peripherals(&mut self) {
@@ -6031,7 +6171,6 @@ impl Dashboard {
         if let Some(widget) = self.taskbar_widget.as_mut() {
             widget.set_floating_preferred(floating);
             widget.update_selection(&self.devices.snapshot, &self.devices.selection, fresh);
-            widget.refresh_theme();
             self.widget_reading_fresh = fresh;
         }
         self.update_widget_status();
@@ -7185,6 +7324,8 @@ impl Dashboard {
             self.devices.selection_auto,
             self.devices.selection_clear,
             self.devices.floating_toggle,
+            self.devices.tray_settings,
+            self.devices.retry_strip,
         ]);
         body.extend(self.devices.cards.iter().map(|card| card.taskbar_toggle));
         unsafe {
@@ -7843,16 +7984,14 @@ unsafe extern "system" fn window_proc(
                 // Selection changes do not constitute another device scan.
                 // Age is measured from the real result, even if a new scan
                 // remains pending or the selection was just changed.
-                dashboard.expire_peripheral_readings();
+                dashboard.peripheral_freshness_tick();
                 dashboard.sync_widget_timer();
             }
             WM_TIMER if wparam == PERIPHERAL_FRESHNESS_TIMER => {
-                if dashboard.peripheral_interest() {
-                    // No device request or full reflow on steady ticks.
-                    dashboard.expire_peripheral_readings();
-                    if dashboard.devices.refresh_gate.request_waiting() {
-                        dashboard.request_peripherals();
-                    }
+                // A queued timer message can survive KillTimer. If the
+                // widget now owns the tick, it already covers freshness.
+                if !dashboard.widget_timer_running {
+                    dashboard.peripheral_freshness_tick();
                 }
             }
             WM_TIMER if wparam == PERIPHERALS_TIMER => {
@@ -7899,6 +8038,9 @@ unsafe extern "system" fn window_proc(
                     dashboard.update_fonts();
                     dashboard.reflow();
                     dashboard.repaint_theme();
+                    if let Some(widget) = dashboard.taskbar_widget.as_ref() {
+                        widget.refresh_theme();
+                    }
                     dashboard.update_taskbar_widget();
                 }
             }
@@ -7924,6 +8066,9 @@ unsafe extern "system" fn window_proc(
                 }
                 if changed {
                     dashboard.repaint_theme();
+                    if let Some(widget) = dashboard.taskbar_widget.as_ref() {
+                        widget.refresh_theme();
+                    }
                     dashboard.update_taskbar_widget();
                 }
             }
@@ -7964,7 +8109,10 @@ unsafe extern "system" fn window_proc(
             }
             WM_COMMAND
                 if (DEVICES_TASKBAR..=DEVICE_TASKBAR_TOGGLE).contains(&(wparam as u16))
-                    || wparam as u16 == DEVICES_FLOAT =>
+                    || matches!(
+                        wparam as u16,
+                        DEVICES_FLOAT | DEVICES_TRAY_SETTINGS | DEVICES_RETRY_STRIP
+                    ) =>
             {
                 dashboard.device_selection_command(wparam, lparam as HWND);
             }
@@ -8482,6 +8630,23 @@ fn show_tray_menu(
             TRAY_FLOAT_TOGGLE as usize,
             w!("Allow &floating battery strip"),
         );
+        AppendMenuW(
+            menu,
+            MF_STRING,
+            TRAY_ICON_SETTINGS as usize,
+            w!("Taskbar &icon settings"),
+        );
+        AppendMenuW(
+            menu,
+            MF_STRING
+                | if battery_enabled {
+                    MF_ENABLED
+                } else {
+                    MF_GRAYED
+                },
+            TRAY_RETRY_STRIP as usize,
+            w!("&Retry battery strip"),
+        );
         let (flags, caption) = match startup {
             Some(crate::startup::StartupState::Off) => (MF_UNCHECKED, w!("&Launch at startup")),
             Some(crate::startup::StartupState::Current) => (MF_CHECKED, w!("&Launch at startup")),
@@ -8528,6 +8693,12 @@ fn show_tray_menu(
             }
             TRAY_STARTUP_TOGGLE => {
                 PostMessageW(hwnd, WM_COMMAND, TRAY_STARTUP_TOGGLE as usize, 0);
+            }
+            TRAY_ICON_SETTINGS => {
+                PostMessageW(hwnd, WM_COMMAND, TRAY_ICON_SETTINGS as usize, 0);
+            }
+            TRAY_RETRY_STRIP => {
+                PostMessageW(hwnd, WM_COMMAND, TRAY_RETRY_STRIP as usize, 0);
             }
             _ => {
                 Shell_NotifyIconW(NIM_SETFOCUS, &data);

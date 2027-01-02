@@ -15,6 +15,14 @@ const GLYPH_DIP: i32 = 5 * dt::UNIT;
 const READING_MAX_AGE: Duration = Duration::from_secs(180);
 const ANCHOR_MAX_AGE: Duration = Duration::from_millis(2500);
 const FALLBACK_PROBE_INTERVAL: Duration = Duration::from_secs(5);
+// Retry a failed/unavailable inline slot less aggressively. Never lengthen
+// an active strip's geometry evidence or defer an explicit invalidation.
+fn unplaced_probe_delay(failures: u8) -> Duration {
+    FALLBACK_PROBE_INTERVAL
+        .saturating_mul(1 << failures.saturating_sub(1).min(3))
+        .min(Duration::from_secs(30))
+}
+
 const FALLBACK_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 const FALLBACK_HEARTBEAT: Duration = Duration::from_secs(15);
 
@@ -189,16 +197,16 @@ impl FallbackLifecycle {
 
     fn action_at(&self, desired: Option<&FallbackPresentation>, now: Instant) -> FallbackAction {
         let action = self.action(desired);
-        if action == FallbackAction::None
-            && desired.is_some()
-            && self.verified_at.is_none_or(|verified| {
-                now.saturating_duration_since(verified) >= FALLBACK_HEARTBEAT
-            })
-        {
+        if action == FallbackAction::None && desired.is_some() && self.heartbeat_due(now) {
             FallbackAction::Modify
         } else {
             action
         }
+    }
+
+    fn heartbeat_due(&self, now: Instant) -> bool {
+        self.verified_at
+            .is_none_or(|verified| now.saturating_duration_since(verified) >= FALLBACK_HEARTBEAT)
     }
 
     fn accepted(&mut self, desired: Option<FallbackPresentation>) {
@@ -781,7 +789,9 @@ mod native {
             // Only one explicit outstanding probe; closure owns no app HWND.
             // Drop never joins a potentially blocked shell/UIA provider.
             thread::spawn(move || {
-                while let Ok(r) = requests.recv() {
+                // An opted-out widget never needs to retain a sleeping COM
+                // worker indefinitely. Active retries are at most 30 seconds.
+                while let Ok(r) = requests.recv_timeout(Duration::from_secs(60)) {
                     // A shell query can take a meaningful fraction of the
                     // anchor lifetime. Age the evidence from the beginning,
                     // not from the time its potentially stale snapshot returns.
@@ -852,8 +862,11 @@ mod native {
         shell_error: Option<&'static str>,
         fallback: FallbackLifecycle,
         fallback_icon: HICON,
+        fallback_icon_actual: bool,
+        fallback_dirty: bool,
         fallback_retry_at: Instant,
         next_probe_at: Instant,
+        unplaced_failures: u8,
     }
     impl TaskbarWidget {
         pub fn new(owner: HWND, open_message: u32) -> Result<Self, String> {
@@ -965,8 +978,11 @@ mod native {
                 shell_error: None,
                 fallback: FallbackLifecycle::default(),
                 fallback_icon: null_mut(),
+                fallback_icon_actual: false,
+                fallback_dirty: true,
                 fallback_retry_at: Instant::now(),
                 next_probe_at: Instant::now(),
+                unplaced_failures: 0,
             })
         }
 
@@ -988,12 +1004,31 @@ mod native {
             } else {
                 selected_summary(&entries)
             };
+            let (values_changed, caption_changed) = {
+                let old = self.state.reading.borrow();
+                // Include freshness transitions even when percentages match.
+                let old_fresh = old
+                    .scanned
+                    .is_some_and(|when| when.elapsed() < READING_MAX_AGE)
+                    && old
+                        .source_deadline
+                        .is_none_or(|deadline| Instant::now() < deadline);
+                let new_fresh = fresh
+                    && snapshot
+                        .source_deadline
+                        .is_none_or(|deadline| Instant::now() < deadline);
+                (
+                    old.entries != entries || old_fresh != new_fresh,
+                    old.summary != summary,
+                )
+            };
             self.state.reading.replace(Reading {
                 entries,
                 scanned: fresh.then(Instant::now),
                 source_deadline: snapshot.source_deadline,
                 summary,
             });
+            self.fallback_dirty |= values_changed;
             if old_count != count {
                 self.taskbar_created();
                 self.state.visible.set(count.min(MAX_VISIBLE));
@@ -1008,8 +1043,11 @@ mod native {
                     self.status = strip_status(0, 0);
                 }
             }
-            self.state.caption();
-            if count > 0 && self.enabled && self.fallback.presented.is_some() {
+            if values_changed || caption_changed || old_count != count {
+                self.state.caption();
+            }
+            if count > 0 && self.enabled && self.fallback_dirty && self.fallback.presented.is_some()
+            {
                 self.fallback_retry_at = Instant::now();
                 self.show_fallback();
             }
@@ -1036,6 +1074,7 @@ mod native {
                 selected_summary(&reading.entries)
             );
             drop(reading);
+            self.fallback_dirty = true;
             self.state.caption();
             if self.enabled && self.fallback.presented.is_some() {
                 self.fallback_retry_at = Instant::now();
@@ -1118,6 +1157,7 @@ mod native {
                 unsafe { DestroyIcon(self.fallback_icon) };
                 self.fallback_icon = null_mut();
             }
+            self.fallback_icon_actual = false;
         }
 
         fn remove_fallback(&mut self) -> bool {
@@ -1143,10 +1183,18 @@ mod native {
 
         fn show_fallback(&mut self) {
             let now = Instant::now();
+            // No tooltip format or GDI work per steady timer tick.
+            if !self.fallback_dirty
+                && self.state.fallback_active.get()
+                && !self.fallback.heartbeat_due(now)
+            {
+                return;
+            }
             let presentation = fallback_presentation(&self.state.reading.borrow());
             if self.fallback.action_at(Some(&presentation), now) == FallbackAction::None
                 && self.state.fallback_active.get()
             {
+                self.fallback_dirty = false;
                 self.update_fallback_status();
                 return;
             }
@@ -1154,7 +1202,18 @@ mod native {
                 return;
             }
             self.fallback_retry_at = now + FALLBACK_RETRY_INTERVAL;
-            let mut icon = fallback_icon(presentation.category, presentation.level);
+            let reuse = self.fallback_icon_actual
+                && !self.fallback_icon.is_null()
+                && self.fallback.presented.as_ref().is_some_and(|previous| {
+                    previous.category == presentation.category
+                        && previous.level == presentation.level
+                });
+            let mut icon = if reuse {
+                self.fallback_icon
+            } else {
+                fallback_icon(presentation.category, presentation.level)
+            };
+            let actual = !icon.is_null();
             if icon.is_null() {
                 // A graphics allocation fault should not prevent a useful
                 // native notification icon and its truthful battery tooltip.
@@ -1204,20 +1263,30 @@ mod native {
                     self.shell_error = None;
                     self.shell_rect_reported =
                         self.shell.has_reported_rect(self.tray_hwnd, FALLBACK_ID);
-                    self.release_fallback_icon();
-                    self.fallback_icon = icon;
+                    if !reuse {
+                        self.release_fallback_icon();
+                        self.fallback_icon = icon;
+                        self.fallback_icon_actual = actual;
+                    }
+                    self.fallback_dirty = false;
                     self.update_fallback_status();
                 }
                 FallbackResult::Unchanged => {
-                    unsafe {
-                        DestroyIcon(icon);
+                    if !reuse {
+                        unsafe {
+                            DestroyIcon(icon);
+                        }
                     }
+                    self.fallback_dirty = false;
                     self.update_fallback_status();
                 }
                 _ => {
-                    unsafe {
-                        DestroyIcon(icon);
+                    if !reuse {
+                        unsafe {
+                            DestroyIcon(icon);
+                        }
                     }
+                    self.fallback_dirty = true;
                     self.state.fallback_active.set(false);
                     self.shell_rect_reported = false;
                     self.shell_error = Some("Native icon: Windows rejected add/update; retrying.");
@@ -1258,7 +1327,7 @@ mod native {
                     }
                 )
             } else if self.fallback.verified_at.is_some() {
-                " Check Show hidden icons if not visible.".into()
+                " Pin it in Windows tray settings. Strip not verified.".into()
             } else {
                 " Separate strip unavailable.".into()
             };
@@ -1269,6 +1338,7 @@ mod native {
             // Explorer destroyed its prior notification-area registration.
             // Re-add on the next refresh if a safe separate strip is absent.
             self.fallback.restart();
+            self.fallback_dirty = true;
             self.shell_rect_reported = false;
             self.shell_error = None;
             self.state.fallback_active.set(false);
@@ -1315,6 +1385,18 @@ mod native {
             self.epoch = self.epoch.wrapping_add(1);
             self.observation = None;
             self.withdraw();
+            // Drop a truly idle worker immediately. Do not spawn overlapping
+            // UIA threads when the user toggles while a provider is blocked.
+            if self.inflight
+                && self.probe.as_ref().is_some_and(|probe| {
+                    !matches!(probe.rx.try_recv(), Err(mpsc::TryRecvError::Empty))
+                })
+            {
+                self.inflight = false;
+            }
+            if !self.inflight {
+                self.probe = None;
+            }
             self.clear_disabled_fallback();
             if self.fallback.presented.is_none() {
                 self.status = "Taskbar battery widget off.".into();
@@ -1326,6 +1408,7 @@ mod native {
             self.observation = None;
             self.withdraw();
             self.next_probe_at = Instant::now();
+            self.unplaced_failures = 0;
             self.anchor_reason = if self.hwnd.is_null() {
                 "Separate strip window unavailable.".into()
             } else if !self.strip_preferred {
@@ -1355,6 +1438,8 @@ mod native {
                 self.epoch = self.epoch.wrapping_add(1);
                 self.status = "Waiting for battery notification registration.".into();
                 self.next_probe_at = Instant::now();
+                self.unplaced_failures = 0;
+                self.fallback_dirty = true;
                 self.fallback_retry_at = Instant::now();
             }
             let (count, expired) = {
@@ -1419,11 +1504,12 @@ mod native {
                 self.anchor_reason = "Taskbar placement worker unavailable.".into();
                 self.status = self.anchor_reason.clone();
             }
-            if let Some(observation) =
-                result.filter(|r| observation_is_fresh(r.epoch, self.epoch, r.at.elapsed()))
-            {
-                match observation.anchor {
-                    Ok((anchor, layout)) => {
+            if let Some(observation) = result.filter(|r| r.epoch == self.epoch) {
+                let fresh =
+                    observation_is_fresh(observation.epoch, self.epoch, observation.at.elapsed());
+                match (fresh, observation.anchor) {
+                    (true, Ok((anchor, layout))) => {
+                        self.unplaced_failures = 0;
                         self.observation = Some((anchor, layout, observation.at));
                         self.anchor_reason = if anchor.floating {
                             "Opted-in floating placement verified."
@@ -1433,10 +1519,18 @@ mod native {
                         .into();
                         self.status = strip_status(layout.visible, count);
                     }
-                    Err(failure) => {
+                    (_, outcome) => {
                         self.observation = None;
-                        self.anchor_reason = failure.to_string();
+                        self.anchor_reason = match outcome {
+                            Err(failure) => failure.to_string(),
+                            Ok(_) => {
+                                "Taskbar geometry probe expired before it could be verified.".into()
+                            }
+                        };
                         self.status = self.anchor_reason.clone();
+                        self.unplaced_failures = self.unplaced_failures.saturating_add(1);
+                        self.next_probe_at =
+                            Instant::now() + unplaced_probe_delay(self.unplaced_failures);
                     }
                 }
             }
@@ -1492,6 +1586,7 @@ mod native {
                                 self.next_probe_at = Instant::now();
                             }
                             self.placed = Some(place);
+                            self.unplaced_failures = 0;
                             self.floating_active = anchor.floating;
                             InvalidateRect(self.state.button.get(), null(), 0);
                         } else {
@@ -1501,6 +1596,9 @@ mod native {
                                 "Separate strip could not be made visible at verified geometry."
                                     .into();
                             self.status = self.anchor_reason.clone();
+                            self.unplaced_failures = self.unplaced_failures.saturating_add(1);
+                            self.next_probe_at =
+                                Instant::now() + unplaced_probe_delay(self.unplaced_failures);
                         }
                     }
                 }
@@ -1509,6 +1607,8 @@ mod native {
                     self.observation = None;
                     self.anchor_reason = "Verified taskbar geometry expired or changed.".into();
                     self.status = self.anchor_reason.clone();
+                    self.unplaced_failures = 0;
+                    self.next_probe_at = Instant::now();
                 }
                 self.withdraw();
             }
@@ -1526,7 +1626,8 @@ mod native {
                         })
                         .is_ok();
                     if self.inflight && self.placed.is_none() {
-                        self.next_probe_at = Instant::now() + FALLBACK_PROBE_INTERVAL;
+                        self.next_probe_at =
+                            Instant::now() + unplaced_probe_delay(self.unplaced_failures);
                     }
                 }
             }
@@ -1975,6 +2076,8 @@ mod native {
         }
         widget.refresh_anchor(true);
         let accepted = mock.0.borrow().calls.len();
+        let cached_icon = widget.fallback_icon;
+        assert!(widget.fallback_icon_actual);
         widget.placed = Some((10, 10, 88, 32, 96, 0));
         widget.update_fallback_status();
         assert!(widget.availability().contains("registered"));
@@ -1993,6 +2096,10 @@ mod native {
             [NIM_MODIFY, NIM_ADD, NIM_SETVERSION]
         );
         assert!(widget.mock_native_registered_for_test());
+        assert_eq!(
+            widget.fallback_icon, cached_icon,
+            "steady heartbeat allocated a different icon"
+        );
         // Only our correct v4 ID and activation may open Devices.
         unsafe {
             let mut msg = MSG::default();
@@ -2433,6 +2540,18 @@ mod tests {
             assert_eq!(empty[13 * 16 + 8], 0xff202020);
             assert_eq!(full[13 * 16 + 8], 0xffffffff);
         }
+    }
+
+    #[test]
+    fn unplaced_taskbar_probes_back_off_without_increasing_active_evidence_age() {
+        assert_eq!(
+            (0..=5)
+                .map(|n| unplaced_probe_delay(n).as_secs())
+                .collect::<Vec<_>>(),
+            vec![5, 5, 10, 20, 30, 30]
+        );
+        assert_eq!(unplaced_probe_delay(u8::MAX), Duration::from_secs(30));
+        assert_eq!(ANCHOR_MAX_AGE, Duration::from_millis(2500));
     }
 
     #[test]
