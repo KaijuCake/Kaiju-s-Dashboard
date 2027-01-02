@@ -186,6 +186,8 @@ fn read_peripheral_snapshot(
     match (native, direct) {
         (Ok(mut windows), Ok((logitech, note))) => {
             windows.extend(logitech);
+            #[cfg(not(test))]
+            let note = crate::ghub_battery::append_query(&mut windows, note, active);
             let snapshot = PeripheralSnapshot::ready(windows);
             Ok(match note {
                 Some(note) => snapshot.with_provider_note(note),
@@ -195,6 +197,10 @@ fn read_peripheral_snapshot(
         (Ok(windows), Err(error)) => Ok(PeripheralSnapshot::ready(windows)
             .with_provider_note(format!("Logitech battery query unavailable: {error}"))),
         (Err(error), Ok((logitech, note))) if !logitech.is_empty() => {
+            #[allow(unused_mut)]
+            let mut logitech = logitech;
+            #[cfg(not(test))]
+            let note = crate::ghub_battery::append_query(&mut logitech, note, active);
             let note = match note {
                 Some(note) => format!("{note} Windows battery inventory unavailable: {error}"),
                 None => format!("Windows battery inventory unavailable: {error}"),

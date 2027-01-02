@@ -42,6 +42,16 @@ pub(crate) struct Preference {
 impl Preference {
     #[cfg(windows)]
     pub(crate) fn load_default() -> Result<Self, String> {
+        Self::load_named_default("peripheral-tray.v1")
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn load_floating_default() -> Result<Self, String> {
+        Self::load_named_default("peripheral-floating.v1")
+    }
+
+    #[cfg(windows)]
+    fn load_named_default(filename: &str) -> Result<Self, String> {
         let local = std::env::var_os("LOCALAPPDATA")
             .filter(|v| !v.is_empty())
             .ok_or("Windows did not provide an app-data directory for the battery tray.")?;
@@ -49,7 +59,7 @@ impl Preference {
         if !local.is_absolute() {
             return Err("Windows local app-data directory is not absolute.".into());
         }
-        Self::load(local.join("KaijusDashboard").join("peripheral-tray.v1"))
+        Self::load(local.join("KaijusDashboard").join(filename))
     }
 
     fn load(path: PathBuf) -> Result<Self, String> {
@@ -178,6 +188,22 @@ mod tests {
         pref.set(false).unwrap();
         assert!(!Preference::load(path).unwrap().enabled());
         assert_eq!(fs::read(other).unwrap(), b"keep me");
+    }
+
+    #[test]
+    fn floating_permission_is_separate_and_off_by_default() {
+        let temp = Temp::new();
+        let tray = temp.pref();
+        let float = temp.0.join("peripheral-floating.v1");
+        let mut main = Preference::load(tray.clone()).unwrap();
+        let mut floating = Preference::load(float.clone()).unwrap();
+        assert!(!main.enabled() && !floating.enabled());
+        main.set(true).unwrap();
+        assert!(!Preference::load(float.clone()).unwrap().enabled());
+        floating.set(true).unwrap();
+        main.set(false).unwrap();
+        assert!(Preference::load(float).unwrap().enabled());
+        assert!(!Preference::load(tray).unwrap().enabled());
     }
 
     #[test]

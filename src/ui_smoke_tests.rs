@@ -1148,6 +1148,7 @@ fn native_dashboard_scroll_tabs_focus_and_mock_controls() {
     verify_adaptive_design(&f);
     verify_live_resize(&f);
     verify_window_settle_refresh(&f);
+    verify_widget_hidden_dashboard_lifecycle(&f);
     verify_mock_taskbar_widget(&f);
     verify_multi_widget_preview(&f);
     capture_design_previews(&f);
@@ -2066,6 +2067,12 @@ fn verify_topology_preview(f: &Fixture) {
             .any(|c| matches!(c, Command::KeepLayout))
     );
     finish(false, &cloned, Err("Mock clone map unavailable".into()));
+    assert!(
+        f.dashboard()
+            .status_message
+            .contains("Mock topology readback failed"),
+        "automatic topology/monitor refresh erased the verification failure"
+    );
 
     // A confirmed Extend preview can be kept; now the previously paused
     // target has its own source, and all three logical tiles are independent.
@@ -2099,12 +2106,100 @@ fn verify_topology_preview(f: &Fixture) {
     let pause = TopologyAction::Pause {
         target: "mock-target-2".into(),
     };
+    {
+        let d = f.dashboard();
+        assert_eq!(
+            d.topology_confirmation_target(&monitor(2).device_name, &extended, &pause)
+                .map(|tile| tile.device_name.as_str()),
+            Some(monitor(0).device_name.as_str()),
+            "window on the paused route should prefer the surviving primary"
+        );
+        assert!(
+            d.topology_confirmation_target(&monitor(0).device_name, &extended, &pause)
+                .is_none(),
+            "window already on a surviving route must not be moved unnecessarily"
+        );
+    }
     f.choose(display, 2);
     f.choose(mode, 2);
     submit(preview, &extended, pause.clone());
     let paused = projection(&extended, &pause);
-    pending(Ok(paused.clone()));
+
+    // Reproduce Windows minimizing the dashboard HWND while it removes
+    // the selected display. No WM_SYSCOMMAND from a user, no real topology
+    // change, and no explicit user action; only our own mock window.
+    unsafe { ShowWindow(f.hwnd, SW_MINIMIZE) };
+    f.pump();
+    assert_ne!(unsafe { IsIconic(f.hwnd) }, 0);
+    assert!(f.dashboard().layout_state == LayoutState::Applying);
+    assert!(
+        !f.drain_commands()
+            .iter()
+            .any(|c| matches!(c, Command::RevertLayout))
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    f.event(Event::TopologyPending {
+        deadline,
+        result: Ok(paused.clone()),
+    });
+    assert!(f.dashboard().layout_state == LayoutState::Previewing);
+    assert_eq!(unsafe { IsIconic(f.hwnd) }, 0);
+    assert_visible(f.hwnd);
+    assert!(enabled(f.dashboard().keep));
+    assert_eq!(
+        f.dashboard().preview_started,
+        Some(deadline),
+        "recovery extended the safety deadline"
+    );
+    assert!(
+        !f.drain_commands()
+            .iter()
+            .any(|c| matches!(c, Command::RevertLayout | Command::KeepLayout))
+    );
+    if let Some(dir) = std::env::var_os("KAJU_UI_SCREENSHOT_DIR") {
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).expect("pause preview screenshot directory");
+        capture_client_bmp(f.hwnd, &dir.join("pause-recovered-confirmation.bmp"))
+            .expect("capture recovered Pause confirmation");
+    }
     finish(true, &paused, Ok(current_tiles.clone()));
+
+    // An explicit user minimize must still cancel a preview immediately.
+    // This exercises WM_SYSCOMMAND, distinct from driver WM_SIZE above.
+    submit(extend_all, &paused, TopologyAction::ExtendAll);
+    pending(Ok(projection(&paused, &TopologyAction::ExtendAll)));
+    unsafe { SendMessageW(f.hwnd, WM_SYSCOMMAND, SC_MINIMIZE as usize, 0) };
+    f.pump();
+    assert!(f.dashboard().layout_state == LayoutState::Finishing);
+    assert_eq!(
+        f.drain_commands()
+            .iter()
+            .filter(|c| matches!(c, Command::RevertLayout))
+            .count(),
+        1,
+        "explicit minimize must issue one rollback"
+    );
+    f.events([
+        Event::LayoutFinished(Ok(())),
+        Event::DisplayMap(Ok(current_tiles.clone())),
+        Event::Topology(Ok(paused.clone())),
+    ]);
+    unsafe { SendMessageW(f.hwnd, SHOW_DASHBOARD, 0, 0) };
+    f.pump();
+    if !f.dashboard().refreshing {
+        unsafe { SendMessageW(f.hwnd, WM_TIMER, DISPLAY_REFRESH_TIMER, 0) };
+    }
+    f.events([
+        Event::Topology(Ok(paused.clone())),
+        Event::DisplayMap(Ok(current_tiles.clone())),
+        Event::Monitors(current_monitors.clone()),
+    ]);
+    assert!(
+        f.dashboard()
+            .status_message
+            .contains("confirmation window was hidden or minimized")
+    );
+    f.drain_commands();
 
     for (button, action) in [
         (pc, TopologyAction::PcOnly),
@@ -2487,12 +2582,24 @@ fn verify_fields(d: &Dashboard, dpi: u32) {
             }
         }
     }
+    if d.advanced.page == Page::Devices {
+        // Essential opt-in stays above explanatory and diagnostic material,
+        // including at a narrow viewport or large independent text scale.
+        assert!(
+            screen_rect(d.devices.taskbar_toggle).bottom
+                <= screen_rect(d.devices.native_diagnostic).top,
+            "battery opt-in must precede diagnostic detail"
+        );
+    }
     for field in [
         d.devices.summary,
         d.devices.last_checked,
         d.devices.note,
         d.devices.selection_status,
         d.devices.widget_status,
+        d.devices.native_diagnostic,
+        d.devices.battery_diagnostic,
+        d.devices.window_diagnostic,
     ] {
         verify_wrapping_note(field, dpi);
     }
@@ -2652,6 +2759,7 @@ fn mock_peripherals() -> crate::peripherals::PeripheralSnapshot {
             transport,
             connection,
             battery,
+            voltage_mv: None,
             source: if battery.is_some() {
                 BatterySource::WindowsDeviceProperty
             } else {
@@ -2773,6 +2881,7 @@ fn mock_batteryhub_peripherals() -> crate::peripherals::PeripheralSnapshot {
             transport: Transport::Wireless,
             connection: ConnectionStatus::Connected,
             battery: Some(85),
+            voltage_mv: None,
             source: BatterySource::BatteryHubSnapshot,
             charging: None,
         },
@@ -2786,6 +2895,7 @@ fn mock_batteryhub_peripherals() -> crate::peripherals::PeripheralSnapshot {
             // Deliberately hostile stale cached value: it must normalize away
             // before reaching the current readback or lowest battery icon.
             battery: Some(3),
+            voltage_mv: None,
             source: BatterySource::BatteryHubLastKnown,
             charging: Some(true),
         },
@@ -2797,6 +2907,7 @@ fn mock_batteryhub_peripherals() -> crate::peripherals::PeripheralSnapshot {
             transport: Transport::Bluetooth,
             connection: ConnectionStatus::Connected,
             battery: Some(92),
+            voltage_mv: None,
             source: BatterySource::WindowsDeviceProperty,
             charging: None,
         },
@@ -2955,6 +3066,7 @@ fn mock_logitech_peripherals(
         transport: Transport::Wireless,
         connection: ConnectionStatus::Connected,
         battery: native,
+        voltage_mv: None,
         source: if native.is_some() {
             BatterySource::WindowsDeviceProperty
         } else {
@@ -3154,6 +3266,7 @@ fn mock_taskbar_devices() -> crate::peripherals::PeripheralSnapshot {
         transport: Transport::Bluetooth,
         connection: ConnectionStatus::Connected,
         battery,
+        voltage_mv: None,
         source: if battery.is_some() {
             BatterySource::WindowsDeviceProperty
         } else {
@@ -3323,6 +3436,15 @@ fn verify_native_device_selection(f: &Fixture) {
     f.click(toggle);
     assert!(!f.dashboard().mock_battery_enabled);
     assert_eq!(f.dashboard().devices.selection, chosen);
+    let float = f.dashboard().devices.floating_toggle;
+    assert_eq!(full_control_text(float), "Float: Off");
+    f.click(float);
+    assert!(f.dashboard().mock_floating_enabled);
+    assert!(!f.dashboard().mock_battery_enabled);
+    assert_eq!(f.dashboard().devices.selection, chosen);
+    assert_eq!(full_control_text(float), "Float: On");
+    f.click(float);
+    assert!(!f.dashboard().mock_floating_enabled);
 
     // Reject a queued command with an unrelated or null HWND; the actual
     // row identity is routed by the current native control, not caption.
@@ -3508,6 +3630,27 @@ fn verify_native_device_selection(f: &Fixture) {
         assert!(full_control_text(d.devices.widget_status).contains("preference unavailable"));
         assert_eq!(unsafe { IsWindowEnabled(d.devices.taskbar_toggle) }, 0);
         d.preference_load_failed = false;
+        d.update_selection_controls();
+        d.update_widget_status();
+        // A failed native constructor cannot disappear into a transient
+        // footer. Keep explicit status with no fabricated icon registration.
+        let prior_selection = d.devices.selection.clone();
+        d.mock_battery_enabled = true;
+        d.devices.selection = Selection::Auto;
+        d.widget_creation_error = true;
+        d.update_widget_status();
+        assert!(full_control_text(d.devices.widget_status).contains("icon setup failed"));
+        assert!(
+            full_control_text(d.devices.native_diagnostic).contains("no registration confirmed")
+        );
+        assert!(full_control_text(d.devices.battery_diagnostic).contains("enabled · auto pick"));
+        d.devices.selection = Selection::Custom(Vec::new());
+        d.update_widget_status();
+        assert!(!d.widget_preference_ready());
+        assert!(full_control_text(d.devices.widget_status).contains("Choose Auto pick"));
+        d.mock_battery_enabled = false;
+        d.widget_creation_error = false;
+        d.devices.selection = prior_selection;
         d.update_selection_controls();
         d.update_widget_status();
     }
@@ -4704,10 +4847,7 @@ fn verify_window_settle_refresh(f: &Fixture) {
                 d.window_refresh_due.is_some(),
                 "window settle wasn't scheduled"
             );
-            d.window_refresh_due = Some((
-                Instant::now() - Duration::from_millis(1),
-                Instant::now() + Duration::from_secs(10),
-            ));
+            d.window_refresh_due = Some(Instant::now() - Duration::from_millis(1));
         }
         unsafe {
             SendMessageW(f.hwnd, WM_TIMER, WINDOW_SETTLE_TIMER, 0);
@@ -4777,7 +4917,7 @@ fn verify_window_settle_refresh(f: &Fixture) {
     {
         let mut d = f.dashboard_mut();
         assert!(d.window_refresh_due.is_some());
-        d.window_refresh_due.as_mut().unwrap().0 = Instant::now() + Duration::from_secs(2);
+        d.window_refresh_due = Some(Instant::now() + Duration::from_secs(2));
     }
     unsafe {
         SendMessageW(f.hwnd, WM_TIMER, WINDOW_SETTLE_TIMER, 0);
@@ -4840,6 +4980,126 @@ fn verify_window_settle_refresh(f: &Fixture) {
     f.pump();
     force_due(f);
     assert_eq!(refresh_count(f), 1);
+    complete_refresh(f, &monitors);
+
+    // An older in-flight read is not a refresh after the new move.
+    f.click(refresh);
+    assert_eq!(refresh_count(f), 1);
+    f.resize_client(870, 630);
+    force_due(f);
+    assert_eq!(refresh_count(f), 0);
+    assert!(f.dashboard().window_refresh_waiting);
+    assert!(full_control_text(f.dashboard().devices.window_diagnostic).contains("deferred"));
+    complete_refresh(f, &monitors);
+    assert!(f.dashboard().window_refresh_due.is_some());
+    assert!(!f.dashboard().window_refresh_waiting);
+    // Let the actual native debounce timer deliver (not a fabricated tick).
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while !f.dashboard().refreshing && Instant::now() < deadline {
+        unsafe {
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, f.hwnd, WM_TIMER, WM_TIMER, PM_REMOVE) != 0 {
+                if msg.wParam == WINDOW_SETTLE_TIMER {
+                    DispatchMessageW(&msg);
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        f.dashboard().refreshing,
+        "real window-settle timer never submitted a deferred refresh"
+    );
+    assert_eq!(refresh_count(f), 1);
+    complete_refresh(f, &monitors);
+    assert!(full_control_text(f.dashboard().devices.window_diagnostic).contains("completed"));
+
+    // Loading an unchanged set of capabilities used to block refresh even
+    // when no edits were staged. Re-read the same physical device, not stale
+    // cached choices, and never issue a mutating command.
+    f.tab(Page::Displays);
+    let mode_display = f.dashboard().advanced.mode_display;
+    f.choose(mode_display, 0);
+    let device = f
+        .dashboard()
+        .selected_mode_target()
+        .unwrap()
+        .device_name
+        .clone();
+    let current = crate::layout::DisplayMode {
+        width: 1920,
+        height: 1080,
+        refresh_hz: 60,
+        rotation: 0,
+    };
+    f.event(Event::Modes {
+        device_name: device.clone(),
+        result: Ok(crate::layout::DisplayModes {
+            current,
+            available: vec![current],
+        }),
+    });
+    f.resize_client(880, 640);
+    force_due(f);
+    assert_eq!(refresh_count(f), 1);
+    complete_refresh(f, &monitors);
+    let commands = f.drain_commands();
+    assert_eq!(
+        commands
+            .iter()
+            .filter(|c| matches!(c, Command::ReadModes {device_name, ..} if device_name == &device))
+            .count(),
+        1
+    );
+    assert_eq!(commands.len(), 1);
+    f.event(Event::Modes {
+        device_name: device,
+        result: Ok(crate::layout::DisplayModes {
+            current,
+            available: vec![current],
+        }),
+    });
+    assert!(!f.dashboard().window_refresh_running);
+    assert!(f.dashboard().advanced.modes.is_some());
+    // Clear the mode result explicitly for the remaining ordinary refresh checks.
+    f.click(refresh);
+    f.drain_commands();
+    complete_refresh(f, &monitors);
+    f.tab(Page::Monitors);
+    let ddc_display = f.dashboard().advanced.ddc_display;
+    let external_index = monitors
+        .iter()
+        .position(|m| m.connection != "Built-in")
+        .unwrap();
+    f.choose(ddc_display, external_index);
+    let id = monitors[external_index].id.clone();
+    let controls = crate::ddc_controls::Controls::default();
+    f.event(Event::Ddc {
+        id: id.clone(),
+        result: Ok(controls.clone()),
+    });
+    assert!(f.dashboard().advanced.ddc.is_some());
+    f.resize_client(885, 645);
+    force_due(f);
+    assert_eq!(refresh_count(f), 1);
+    complete_refresh(f, &monitors);
+    let commands = f.drain_commands();
+    assert_eq!(
+        commands
+            .iter()
+            .filter(|c| matches!(c, Command::ReadDdc {id: actual} if actual == &id))
+            .count(),
+        1
+    );
+    assert_eq!(commands.len(), 1);
+    f.event(Event::Ddc {
+        id,
+        result: Ok(controls),
+    });
+    assert!(!f.dashboard().window_refresh_running);
+    assert!(f.dashboard().advanced.ddc.is_some());
+    f.click(refresh);
+    f.drain_commands();
     complete_refresh(f, &monitors);
 
     // Pending slider request: defer without losing or repeating that write.
@@ -4959,6 +5219,139 @@ fn verify_window_settle_refresh(f: &Fixture) {
     f.dashboard_mut().cancel_window_refresh();
     eprintln!(
         "Native window settle regression: drag, move, resize, stale timer, focus, pending write, preview, hidden window, Devices read"
+    );
+}
+
+// Use an actual native callback host with the widget lane's injected
+// mock Shell. No Shell_NotifyIcon or accessibility probing of the real
+// taskbar occurs. Exercise the full UI's persisted-selection startup path.
+fn verify_widget_hidden_dashboard_lifecycle(f: &Fixture) {
+    use crate::taskbar_selection::Selection;
+    f.tab(Page::Displays);
+    f.drain_commands();
+    unsafe {
+        SendMessageW(f.hwnd, WM_CLOSE, 0, 0);
+    }
+    assert_eq!(unsafe { IsWindowVisible(f.hwnd) }, 0);
+    let previous_selection = f.dashboard().devices.selection.clone();
+    {
+        let mut d = f.dashboard_mut();
+        assert!(d.taskbar_widget.is_none());
+        d.taskbar_widget = Some(
+            TaskbarWidget::new_mock_for_test(f.hwnd, SHOW_DEVICES_FROM_WIDGET)
+                .expect("native mock callback host"),
+        );
+        d.mock_battery_enabled = true; // represents already loaded persisted opt-in
+        d.devices.selection = Selection::Auto;
+        d.update_selection_controls();
+        d.update_taskbar_widget();
+        d.sync_widget_timer();
+        d.sync_peripheral_polling();
+        assert!(d.widget_enabled());
+        assert!(
+            d.taskbar_widget
+                .as_ref()
+                .unwrap()
+                .mock_native_registered_for_test(),
+            "hidden startup did not register native placeholder icon"
+        );
+        assert!(
+            d.devices.pending.is_some(),
+            "hidden widget startup did not request batteries"
+        );
+    }
+    let generation = f.dashboard().devices.pending.unwrap();
+    let commands = f.drain_commands();
+    assert_eq!(commands.iter().filter(|c| matches!(c, Command::ReadPeripherals {generation: actual} if *actual == generation)).count(), 1);
+    f.event(Event::Peripherals {
+        generation,
+        result: Ok(mock_taskbar_devices()),
+    });
+    unsafe {
+        SendMessageW(f.hwnd, WM_TIMER, WIDGET_TIMER, 0);
+    }
+    {
+        let d = f.dashboard();
+        assert!(d.peripheral_reading_fresh());
+        assert!(
+            d.taskbar_widget
+                .as_ref()
+                .unwrap()
+                .mock_native_registered_for_test()
+        );
+        assert!(
+            full_control_text(d.devices.battery_diagnostic).contains("current battery reading")
+        );
+    }
+    // Restore, minimize, restore, and close: icon registration and polling
+    // continue without depending on the dashboard window's visibility.
+    unsafe {
+        SendMessageW(f.hwnd, SHOW_DASHBOARD, 0, 0);
+    }
+    f.pump();
+    unsafe {
+        ShowWindow(f.hwnd, SW_MINIMIZE);
+    }
+    f.pump();
+    assert!(
+        f.dashboard()
+            .taskbar_widget
+            .as_ref()
+            .unwrap()
+            .mock_native_registered_for_test()
+    );
+    assert!(f.dashboard().peripheral_interest());
+    unsafe {
+        ShowWindow(f.hwnd, SW_RESTORE);
+    }
+    f.pump();
+    unsafe {
+        SendMessageW(f.hwnd, WM_CLOSE, 0, 0);
+    }
+    assert!(
+        f.dashboard()
+            .taskbar_widget
+            .as_ref()
+            .unwrap()
+            .mock_native_registered_for_test()
+    );
+    unsafe {
+        SendMessageW(f.hwnd, SHOW_DASHBOARD, 0, 0);
+    }
+    f.pump();
+    f.tab(Page::Devices);
+    assert!(
+        f.dashboard()
+            .taskbar_widget
+            .as_ref()
+            .unwrap()
+            .mock_native_registered_for_test()
+    );
+    let button = f.dashboard().devices.taskbar_toggle;
+    f.click(button);
+    {
+        let d = f.dashboard();
+        assert!(!d.widget_enabled());
+        assert!(
+            !d.taskbar_widget
+                .as_ref()
+                .unwrap()
+                .mock_native_registered_for_test()
+        );
+        assert!(full_control_text(d.devices.battery_diagnostic).contains("off"));
+    }
+    f.tab(Page::Displays);
+    {
+        let mut d = f.dashboard_mut();
+        drop(d.taskbar_widget.take());
+        d.devices.selection = previous_selection;
+        d.update_selection_controls();
+        d.update_widget_status();
+        d.cancel_window_refresh();
+    }
+    f.drain_commands();
+    eprintln!(
+        "Native widget lifecycle regression: accepted hidden startup, real mock read, minimize/restore, close/reopen, explicit disable"
     );
 }
 
@@ -5233,6 +5626,10 @@ fn verify_multi_widget_preview(f: &Fixture) {
     let screenshot_dir = std::env::var_os("KAJU_UI_SCREENSHOT_DIR").map(std::path::PathBuf::from);
     if let Some(dir) = &screenshot_dir {
         std::fs::create_dir_all(dir).expect("multi preview directory");
+        crate::taskbar_widget::capture_tray_icons_for_test(
+            &dir.join("dashboard-native-tray-categories.bmp"),
+        )
+        .expect("native category icon capture");
     }
     for (theme_name, palette) in [("light", Palette::light()), ("dark", Palette::dark())] {
         set_for_test(palette);
@@ -5769,6 +6166,64 @@ fn capture_design_previews(f: &Fixture) {
                         &mut captured,
                         &mut unsupported,
                     );
+                    // G HUB example is intentionally mocked, not a claim
+                    // about the user's installed device or vendor service.
+                    let generation = refresh_mock_peripheral_read(f);
+                    let mut mouse = mock_taskbar_devices()
+                        .devices
+                        .into_iter()
+                        .find(|d| d.category == crate::peripherals::DeviceCategory::Mouse)
+                        .unwrap();
+                    mouse.id =
+                        "logitech-lightspeed:deadbeef-abcd-0000-0000-123456789abc:1:4087:000123ab"
+                            .into();
+                    mouse.name = "G903 HERO (mock)".into();
+                    mouse.source = crate::peripherals::BatterySource::LogitechVoltageEstimate;
+                    mouse.transport = crate::peripherals::Transport::Wireless;
+                    mouse.battery = Some(45);
+                    mouse.voltage_mv = Some(3790);
+                    let mut query = mouse.clone();
+                    query.id = format!("g903-model:{}", mouse.id);
+                    query.name = "G903 HERO · G HUB (mock query)".into();
+                    query.battery = Some(61);
+                    query.voltage_mv = None;
+                    query.source = crate::peripherals::BatterySource::LogitechGHubQuery;
+                    let key = query.identity();
+                    let compared =
+                        crate::peripherals::PeripheralSnapshot::ready(vec![mouse, query]);
+                    f.event(Event::Peripherals {
+                        generation,
+                        result: Ok(compared),
+                    });
+                    assert!(device_text(&f.dashboard()).contains("3790 mv (raw)"));
+                    let gh = f
+                        .dashboard()
+                        .devices
+                        .cards
+                        .iter()
+                        .find(|card| card.identity == key)
+                        .unwrap()
+                        .taskbar_toggle;
+                    assert_eq!(full_control_text(gh), "Use G HUB");
+                    f.click(gh);
+                    assert_eq!(
+                        f.dashboard()
+                            .devices
+                            .selection
+                            .entries(&f.dashboard().devices.snapshot, true)[0]
+                            .percent,
+                        Some(61)
+                    );
+                    f.scroll_message(SB_BOTTOM);
+                    save_mock_preview(
+                        f,
+                        dir,
+                        &format!("dashboard-devices-ghub-compare-{mode}.bmp"),
+                        &mut captured,
+                        &mut unsupported,
+                    );
+                    let auto = f.dashboard().devices.selection_auto;
+                    f.click(auto);
                     let generation = refresh_mock_peripheral_read(f);
                     f.event(Event::Peripherals {
                         generation,

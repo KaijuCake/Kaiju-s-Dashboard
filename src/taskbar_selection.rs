@@ -50,12 +50,26 @@ pub enum Selection {
 }
 
 fn auto_device(snapshot: &PeripheralSnapshot) -> Option<&PeripheralDevice> {
-    if snapshot.state != ScanState::Ready {
+    // A companion snapshot can remain ScanState::Ready after its monotonic
+    // source deadline. lowest_connected rejects that stale snapshot, but a
+    // fallback to its old connected row used to silently seed stale picks
+    // when the user first clicked Show device in Auto mode.
+    if snapshot.state != ScanState::Ready || !snapshot.source_fresh_at(std::time::Instant::now()) {
         return None;
     }
-    snapshot
-        .lowest_connected()
-        .or_else(|| snapshot.devices.iter().find(|d| d.is_connected()))
+    snapshot.lowest_connected().or_else(|| {
+        // Expiration may occur between the initial guard and the
+        // lowest-battery lookup; never fall back after the deadline.
+        snapshot
+            .source_fresh_at(std::time::Instant::now())
+            .then(|| {
+                snapshot
+                    .devices
+                    .iter()
+                    .find(|d| d.is_connected() && !d.source.is_ghub_query())
+            })
+            .flatten()
+    })
 }
 
 impl Selection {
@@ -144,6 +158,18 @@ impl Selection {
         if let Some(index) = selected_devices.iter().position(|d| d.key == selected.key) {
             selected_devices.remove(index);
         } else {
+            // Selecting the explicitly separate G HUB model query replaces
+            // only the paired receiver row it was offered alongside. This
+            // is a deliberate choice, not automatic cross-provider identity
+            // migration; unrelated device picks are untouched.
+            if device.source.is_ghub_query() {
+                if let Some(native) = device.id.strip_prefix("g903-model:") {
+                    selected_devices.retain(|d| d.key != format!("instance:{native}"));
+                }
+            } else if device.source.is_estimate() && device.id.starts_with("logitech-lightspeed:") {
+                selected_devices
+                    .retain(|d| d.key != format!("query:ghub:g903-model:{}", device.id));
+            }
             if selected_devices.len() >= MAX_SELECTED_DEVICES {
                 return Err(format!(
                     "Choose up to {MAX_SELECTED_DEVICES} taskbar devices."

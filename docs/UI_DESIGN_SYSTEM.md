@@ -183,7 +183,7 @@ native control semantics and keyboard interaction.
   incremental steps, native accessibility values, and pointer/wheel
   isolation. Distinguish requested pending state from confirmed hardware
   value; confirm no unexpected writes when the user scrolls.
-- Peripheral battery readings are read-only status, not sliders. Show a clear exact percentage, visibly marked voltage estimate (~% plus an explicit estimated accessible label), or explicit unavailable/disconnected/stale state, a noninteractive semantic gauge only for current known values, persistent device/category labels, and keyboard-accessible manual refresh. The optional visible taskbar battery widget must be compact and legible at native sizes; its per-device category glyphs and selected entries show only confirmed current readings or explicit unknown by shape/text. Users can choose and clear devices without changing hardware. Use verified taskbar/overflow accessibility geometry, never private shell pinning. Prefer a compact glyph + text strip; the detailed gauge remains in Devices. If a verified gap is unavailable, withdraw the strip and offer a standard shell notification icon with honest tooltip readings and native user-controlled placement; never claim it is pinned or cover shell controls. See [Peripheral battery reporting](PERIPHERAL_BATTERY.md).
+- Peripheral battery readings are read-only status, not sliders. Show a clear exact percentage, visibly marked voltage estimate (~% plus an explicit estimated accessible label), or explicit unavailable/disconnected/stale state, a noninteractive semantic gauge only for current known values, persistent device/category labels, and keyboard-accessible manual refresh. The optional visible taskbar battery widget must be compact and legible at native sizes; its per-device category glyphs and selected entries show only confirmed current readings or explicit unknown by shape/text. Users can choose and clear devices without changing hardware. Use verified taskbar/overflow accessibility geometry, never private shell pinning. Prefer a compact glyph + text strip; the detailed gauge remains in Devices. The standard shell notification icon must register independently of the optional separate compact strip and remain available while the user has enabled battery display and has a nonempty selection or automatic choice. Withdraw the compact strip if a verified gap is unavailable, but keep the native icon; report registration separately from actual shell visibility and placement. Never claim it is pinned or cover shell controls. See [Peripheral battery reporting](PERIPHERAL_BATTERY.md).
 - Bring focused controls into view. Preserve logical Tab and Shift+Tab,
   mnemonics and popup scrolling. Do not let dragging or a clipped child
   steal unrelated page scroll. Keep viewport/header/footer stable. After the window's actual move/resize settles, coalesce to one read-only refresh of the visible page; do not refresh per drag tick, disturb staged layouts, interrupt pending hardware previews, or start scans while hidden.
@@ -194,7 +194,16 @@ native control semantics and keyboard interaction.
   desktop rectangles; cloned targets share a desktop source and do not imply
   independent control routes. Each topology action names its selected physical
   target/source, exposes an honest supported or unavailable state, and uses the
-  same timed Keep/Revert flow. Never silently apply a preview, register test hotkeys, or make changes to real hardware in UI automation.
+  same timed Keep/Revert flow. When a topology action removes the desktop
+  hosting this app, use fresh physical target/source evidence to place the
+  confirmation on a surviving monitor when available. If Windows transiently
+  minimizes the app during the switch, recover the confirmation at most once
+  in the initial settle interval; intentional user hide/minimize, missing or
+  unverified confirmation, Revert and timeout remain fail-closed. Re-read
+  transient native topology results only after an explicit apply; never relax
+  identity/mode checks or automatically repeat the hardware write. Keep the
+  exact error visible through the automatic post-preview refresh. Never silently
+  apply a preview, register test hotkeys, or make changes to real hardware in UI automation.
 - Use actual Windows names and values; explicitly mark unsupported,
   unavailable, pending or failed hardware settings. Show partial success
   honestly. Keep confirmation for input changes that can disconnect control.

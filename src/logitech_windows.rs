@@ -41,6 +41,12 @@ impl ReceiverFamily {
 fn standard_pairing(pid: u16) -> bool {
     matches!(pid, UNIFYING | 0xc539)
 }
+// C539 is a single-slot LIGHTSPEED receiver in public G903 reports.
+// Avoid timing out against five nonexistent records after the only slot.
+// https://github.com/pwr-Solaar/Solaar/issues/3205
+fn receiver_slots(pid: u16) -> std::ops::RangeInclusive<u8> {
+    1..=if pid == 0xc539 { 1 } else { 6 }
+}
 fn receiver_family(pid: u16) -> Option<ReceiverFamily> {
     match pid {
         UNIFYING => Some(ReceiverFamily::OriginalUnifying),
@@ -434,6 +440,7 @@ fn receiver_row(
         transport: Transport::Wireless,
         connection: ConnectionStatus::Connected,
         battery: reading.percent,
+        voltage_mv: reading.voltage_mv,
         source: if reading.estimated {
             BatterySource::LogitechVoltageEstimate
         } else {
@@ -450,6 +457,9 @@ enum LightspeedDiagnostic {
     Access,
     Pairing,
     Readout,
+    FeatureRead,
+    InvalidReply,
+    NoBatteryFeature,
     Revalidate,
     UnknownLevel,
 }
@@ -468,6 +478,15 @@ impl LightspeedDiagnostic {
             Self::Readout => {
                 "LIGHTSPEED C539 pairing verified; the device did not return a valid current battery report. Wake the device and refresh."
             }
+            Self::FeatureRead => {
+                "LIGHTSPEED C539 answered discovery, but a battery feature query failed or timed out. Wake the device and refresh."
+            }
+            Self::InvalidReply => {
+                "LIGHTSPEED C539 returned unsupported or invalid HID++ battery data; no level was assumed."
+            }
+            Self::NoBatteryFeature => {
+                "LIGHTSPEED C539 answered discovery, but exposed no supported battery feature."
+            }
             Self::Revalidate => {
                 "LIGHTSPEED C539 device answered, but pairing identity changed or could not be rechecked."
             }
@@ -485,7 +504,7 @@ impl LightspeedDiagnostic {
 #[cfg(windows)]
 mod native {
     use super::*;
-    use crate::logitech_protocol::{Target, probe};
+    use crate::logitech_protocol::{ProbeError, Target, probe, probe_with_ping_report};
     use std::{
         collections::BTreeMap,
         mem::{offset_of, size_of},
@@ -1024,7 +1043,12 @@ mod native {
             }
             None
         }
-        fn probe(&self, target: Target, direct_ble: bool) -> Option<BatteryReading> {
+        fn probe(
+            &self,
+            target: Target,
+            direct_ble: bool,
+            c539: bool,
+        ) -> Result<Option<BatteryReading>, LightspeedDiagnostic> {
             let nonce = loop {
                 let current = NONCE.load(Ordering::Relaxed);
                 if NONCE
@@ -1040,7 +1064,9 @@ mod native {
                 }
             };
             let mut observed = None;
-            probe(target, Report::Long, nonce, |r: &Request| {
+            let mut calls = 0;
+            let exchange = |r: &Request| {
+                calls += 1;
                 if direct_ble && target == Target::Direct {
                     let raw = self.exchange(r.bytes(), |bytes| {
                         direct_ble_reply(r, bytes, observed).is_some()
@@ -1053,9 +1079,21 @@ mod native {
                         !matches!(r.classify(bytes), ReplyMatch::Unmatched)
                     })
                 }
+            };
+            // C539's actual Windows G903 HERO capture uses a long HID++ ping.
+            // Do not retry after timeout, and retain the exact pairing checks.
+            let result = if c539 {
+                probe_with_ping_report(target, Report::Long, Report::Long, nonce, exchange)
+            } else {
+                probe(target, Report::Long, nonce, exchange)
+            };
+            result.map_err(|error| match error {
+                ProbeError::UnsupportedProtocol
+                | ProbeError::InvalidResponse
+                | ProbeError::Unmatched => LightspeedDiagnostic::InvalidReply,
+                _ if calls > 1 => LightspeedDiagnostic::FeatureRead,
+                _ => LightspeedDiagnostic::Readout,
             })
-            .ok()
-            .flatten()
         }
         fn receiver_info(&self, request: [u8; 7]) -> Option<Vec<u8>> {
             let result = self.exchange(&request, |b| {
@@ -1081,6 +1119,10 @@ mod native {
         let mut c539_valid_level = false;
         let mut rows = Vec::new();
         let mut attempted = false;
+        // The user's validated C539 candidate must get its query budget
+        // before unrelated devices consume the global bounded deadline.
+        let mut candidates: Vec<_> = candidates.into_iter().collect();
+        candidates.sort_by_key(|(_, endpoints)| !endpoints.iter().any(|e| e.pid == 0xc539));
         for (container, endpoints) in candidates {
             if !active() {
                 return Err("Peripheral scan canceled".into());
@@ -1122,9 +1164,10 @@ mod native {
                 if long.pid == 0xc539 {
                     c539_stage = c539_stage.max(LightspeedDiagnostic::Pairing);
                 }
-                // Six receiver-local pairing records only. No unknown receiver
-                // or unoccupied slot receives any device-targeted command.
-                for slot in 1..=6 {
+                // Exact single slot for C539; other supported models retain
+                // at most six receiver-local record reads. No unknown slot
+                // receives a device-targeted command.
+                for slot in receiver_slots(long.pid) {
                     if !active() {
                         return Err("Peripheral scan canceled".into());
                     }
@@ -1139,17 +1182,38 @@ mod native {
                     if long.pid == 0xc539 {
                         c539_stage = c539_stage.max(LightspeedDiagnostic::Readout);
                     }
-                    let name = match identity.layout {
-                        PairingLayout::Standard => receiver_read(slot, 0x40)
-                            .and_then(|request| io.receiver_info(request))
-                            .and_then(|reply| paired_name(slot, &reply)),
-                        PairingLayout::Compatible => compatible_read(family, slot, true)
-                            .and_then(|request| io.receiver_info(request))
-                            .and_then(|reply| bolt_name(slot, &reply)),
-                    };
-                    let Some(reading) = io.probe(Target::ReceiverSlot(slot), false) else {
-                        continue;
-                    };
+                    // Known G903 products have independently verified model
+                    // names. Skip optional name round-trips before critical
+                    // battery/identity verification.
+                    let name =
+                        if long.pid == 0xc539 && matches!(identity.paired.wpid, 0x4067 | 0x4087) {
+                            None
+                        } else {
+                            match identity.layout {
+                                PairingLayout::Standard => receiver_read(slot, 0x40)
+                                    .and_then(|request| io.receiver_info(request))
+                                    .and_then(|reply| paired_name(slot, &reply)),
+                                PairingLayout::Compatible => compatible_read(family, slot, true)
+                                    .and_then(|request| io.receiver_info(request))
+                                    .and_then(|reply| bolt_name(slot, &reply)),
+                            }
+                        };
+                    let reading =
+                        match io.probe(Target::ReceiverSlot(slot), false, long.pid == 0xc539) {
+                            Ok(Some(reading)) => reading,
+                            Ok(None) => {
+                                if long.pid == 0xc539 {
+                                    c539_stage = c539_stage.max(LightspeedDiagnostic::UnknownLevel);
+                                }
+                                continue;
+                            }
+                            Err(stage) => {
+                                if long.pid == 0xc539 {
+                                    c539_stage = c539_stage.max(stage);
+                                }
+                                continue;
+                            }
+                        };
                     if long.pid == 0xc539 {
                         c539_stage = c539_stage.max(LightspeedDiagnostic::Revalidate);
                     }
@@ -1189,9 +1253,10 @@ mod native {
                 let Some(io) = Io::new(short, long, deadline, active) else {
                     continue;
                 };
-                if let Some(reading) = io.probe(Target::Direct, is_ble) {
+                if let Ok(Some(reading)) = io.probe(Target::Direct, is_ble, false) {
                     let mut row = existing.clone();
                     row.battery = reading.percent;
+                    row.voltage_mv = reading.voltage_mv;
                     row.charging = reading.charging;
                     row.source = if reading.estimated {
                         BatterySource::LogitechVoltageEstimate
@@ -1290,6 +1355,7 @@ mod tests {
             transport: Transport::Usb,
             connection: ConnectionStatus::Connected,
             battery: None,
+            voltage_mv: None,
             source: BatterySource::Unknown,
             charging: None,
         };
@@ -1313,6 +1379,7 @@ mod tests {
                 percent: Some(41),
                 charging: None,
                 estimated: false,
+                voltage_mv: None,
             },
         );
         let b = receiver_row(
@@ -1326,6 +1393,7 @@ mod tests {
                 percent: Some(41),
                 charging: None,
                 estimated: false,
+                voltage_mv: None,
             },
         );
         assert_ne!(a.id, b.id);
@@ -1357,6 +1425,7 @@ mod tests {
                     percent: Some(50),
                     charging: Some(false),
                     estimated: true,
+                    voltage_mv: Some(3805),
                 },
             );
             assert!(row.name.starts_with("G903 LIGHTSPEED"));
@@ -1466,6 +1535,27 @@ mod tests {
     }
 
     #[test]
+    fn c539_scans_only_its_reported_single_pairing_slot() {
+        assert_eq!(receiver_slots(0xc539).collect::<Vec<_>>(), vec![1]);
+        assert_eq!(
+            receiver_slots(0xc52b).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4, 5, 6]
+        );
+        assert!(
+            LightspeedDiagnostic::FeatureRead
+                .note(true, false)
+                .unwrap()
+                .contains("answered discovery")
+        );
+        assert!(
+            LightspeedDiagnostic::InvalidReply
+                .note(true, false)
+                .unwrap()
+                .contains("no level was assumed")
+        );
+    }
+
+    #[test]
     fn receiver_pid_allowlist_is_exact() {
         for pid in [
             0xc52b, 0xc532, 0xc548, 0xc534, 0xc537, 0xc53e, 0xc539, 0xc53a, 0xc53f, 0xc541, 0xc547,
@@ -1542,6 +1632,7 @@ mod tests {
             transport: Transport::Bluetooth,
             connection: ConnectionStatus::Connected,
             battery: None,
+            voltage_mv: None,
             source: BatterySource::Unknown,
             charging: None,
         };
@@ -1566,7 +1657,7 @@ mod tests {
     }
     #[test]
     fn ble_response_alias_matches_only_nonce_and_locks_observed_index() {
-        use crate::logitech_protocol::{Target, probe};
+        use crate::logitech_protocol::{ProbeError, Target, probe, probe_with_ping_report};
         let mut calls = 0;
         let result = probe(Target::Direct, Report::Long, 9, |request| {
             calls += 1;
@@ -1590,7 +1681,7 @@ mod tests {
     }
     #[test]
     fn ble_alias_requires_ping_before_feature_and_rejects_index_changes() {
-        use crate::logitech_protocol::{Target, probe};
+        use crate::logitech_protocol::{ProbeError, Target, probe, probe_with_ping_report};
         let mut count = 0;
         let _ = probe(Target::Direct, Report::Long, 19, |request| {
             count += 1;

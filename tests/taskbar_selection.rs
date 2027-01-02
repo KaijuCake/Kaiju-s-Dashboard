@@ -28,6 +28,7 @@ fn d(
             ConnectionStatus::Disconnected
         },
         battery: p,
+        voltage_mv: None,
         source: BatterySource::WindowsDeviceProperty,
         charging: None,
     }
@@ -62,6 +63,27 @@ fn auto_prioritizes_known_current_then_connected_unknown() {
     assert_eq!(sel.entries(&stale, true)[0].percent, None);
     assert!(!sel.includes(&stale, &b));
 }
+#[test]
+fn expired_ready_provider_never_implicitly_seeds_stale_auto_pick() {
+    use std::time::{Duration, Instant};
+    let a = d("a", "Mouse", DeviceCategory::Mouse, true, Some(10));
+    let b = d("b", "Keyboard", DeviceCategory::Keyboard, true, Some(90));
+    let expired = PeripheralSnapshot::ready(vec![a.clone(), b.clone()])
+        .with_source_deadline(Instant::now() - Duration::from_secs(1));
+    assert_eq!(expired.state, ScanState::Ready);
+    assert!(!Selection::Auto.includes(&expired, &a));
+    assert_eq!(Selection::Auto.entries(&expired, true)[0].percent, None);
+    // The user's explicit choice is honored. No additional disconnected or
+    // expired Auto row may silently become a durable custom selection.
+    let chosen = Selection::Auto.toggled(&expired, &b).unwrap();
+    assert!(chosen.includes(&expired, &b));
+    assert!(!chosen.includes(&expired, &a));
+    assert_eq!(chosen.entries(&expired, true).len(), 1);
+    assert_eq!(chosen.entries(&expired, true)[0].percent, None);
+    let fresh = PeripheralSnapshot::ready(vec![a, b]);
+    assert_eq!(chosen.entries(&fresh, true)[0].percent, Some(90));
+}
+
 #[test]
 fn toggling_auto_seeds_exact_current_row_and_preserves_custom_order() {
     let a = d("a", "Same", DeviceCategory::Mouse, true, Some(70));
@@ -330,4 +352,47 @@ fn unchanged_auto_setting_is_nonwriting_and_checks_disk() {
         SelectionStore::load(path).unwrap().current(),
         &Selection::Custom(vec![])
     );
+}
+
+#[test]
+fn explicit_ghub_model_query_replaces_only_linked_native_pick_and_never_auto_migrates() {
+    let mut native = d(
+        "logitech-lightspeed:deadbeef-abcd-0000-0000-123456789abc:1:4087:000123ab",
+        "G903",
+        DeviceCategory::Mouse,
+        true,
+        Some(45),
+    );
+    native.source = BatterySource::LogitechVoltageEstimate;
+    native.voltage_mv = Some(3790);
+    native.transport = Transport::Wireless;
+    let mut ghub = d(
+        &format!("g903-model:{}", native.id),
+        "G903 G HUB",
+        DeviceCategory::Mouse,
+        true,
+        Some(61),
+    );
+    ghub.source = BatterySource::LogitechGHubQuery;
+    let keyboard = d(
+        "keyboard",
+        "Keyboard",
+        DeviceCategory::Keyboard,
+        true,
+        Some(90),
+    );
+    let snapshot = PeripheralSnapshot::ready(vec![native.clone(), ghub.clone(), keyboard.clone()]);
+    let auto = Selection::Auto;
+    assert_eq!(auto.entries(&snapshot, true)[0].percent, Some(45));
+    let chosen = auto.toggled(&snapshot, &ghub).unwrap();
+    assert_eq!(chosen.entries(&snapshot, true)[0].percent, Some(61));
+    assert_eq!(chosen.entries(&snapshot, true).len(), 1);
+    let chosen = chosen.toggled(&snapshot, &keyboard).unwrap();
+    assert_eq!(chosen.entries(&snapshot, true).len(), 2);
+    let gone = PeripheralSnapshot::ready(vec![native.clone(), keyboard]);
+    assert_eq!(chosen.entries(&gone, true)[0].percent, None);
+    let native_again = chosen.toggled(&snapshot, &native).unwrap();
+    assert_eq!(native_again.entries(&snapshot, true).len(), 2);
+    assert!(native_again.includes(&snapshot, &native));
+    assert!(!native_again.includes(&snapshot, &ghub));
 }

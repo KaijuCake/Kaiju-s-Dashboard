@@ -78,7 +78,7 @@ jobs:
           retention-days: 14
 
   publish-peripheral-beta:
-    name: Publish the reviewed v0.1.8 beta
+    name: Publish the reviewed v0.1.9 beta
     needs: [checks-linux, checks-windows]
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
@@ -86,11 +86,11 @@ jobs:
     permissions:
       contents: write
     concurrency:
-      group: dashboard-release-v0.1.8-beta.1
+      group: dashboard-release-v0.1.9-beta.1
       cancel-in-progress: false
     env:
       # Intentional one-shot release. Updating this tag is a separate release decision.
-      BETA_TAG: v0.1.8-beta.1
+      BETA_TAG: v0.1.9-beta.1
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -137,5 +137,5 @@ jobs:
 
           gh release create "$BETA_TAG" "$zip" "$zip.sha256" \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" "${verify[@]}" \
-            --title "Kaiju's Dashboard — Compact battery and smooth window refresh (Windows)" --prerelease --latest=false \
-            --notes "Portable v0.1.8 beta for 64-bit Windows 10/11. The taskbar battery strip is 29% narrower, with category icons and percentage text, and improves verified gap selection. When a safe adjacent gap cannot be established, a normal Windows battery notification icon provides selected-device readings on hover and opens Devices on click. Windows controls its visibility and position; if initially in overflow, move it into the visible notification area. The dashboard refreshes the current page once after a window move, resize, snap or restore settles, protecting staged edits and pending display changes. Preserves the v0.1.7 display topology and primary monitor controls, timed Keep/Revert, optional startup, monitor controls, and selected peripheral battery preferences. Quit the old tray instance, extract this ZIP and open kaijus-dashboard.exe. Unsigned beta with SHA-256 checksum. Automated native tests use mock hardware; actual taskbar placement, G903 reports and monitor-driver compatibility require live testing."
+            --title "Kaiju's Dashboard — Readable battery and reliable display pause (Windows)" --prerelease --latest=false \
+            --notes "Portable v0.1.9 beta for 64-bit Windows 10/11. Includes reliable battery notification registration, visible device-specific mouse/keyboard/headset/controller icons, a readable numeric strip and an optional Float setting when no verified taskbar gap exists. Windows owns notification-area placement: move the native icon out of Show hidden icons to pin it. For a supported unique G903, Devices can offer Use G HUB as an explicit read-only alternate source when the local service reports a valid level; otherwise the voltage estimate remains marked and raw voltage is shown. Fixes Pause confirmation visibility and recovery across topology changes while retaining timed Keep/Revert. Quit the previous tray instance, extract this ZIP, and run kaijus-dashboard.exe. Unsigned beta with SHA-256 checksum. Automated Windows tests use mocked hardware; actual G HUB availability, physical taskbar placement, and monitor-driver behavior require live PC verification."

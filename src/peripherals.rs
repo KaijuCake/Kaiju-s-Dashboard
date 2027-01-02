@@ -47,6 +47,7 @@ pub enum BatterySource {
     WindowsDeviceProperty,
     LogitechHidpp,
     LogitechVoltageEstimate,
+    LogitechGHubQuery,
     BatteryHubSnapshot,
     BatteryHubLastKnown,
     Unknown,
@@ -56,7 +57,13 @@ impl BatterySource {
         matches!(self, Self::BatteryHubSnapshot | Self::BatteryHubLastKnown)
     }
     pub const fn is_logitech(self) -> bool {
-        matches!(self, Self::LogitechHidpp | Self::LogitechVoltageEstimate)
+        matches!(
+            self,
+            Self::LogitechHidpp | Self::LogitechVoltageEstimate | Self::LogitechGHubQuery
+        )
+    }
+    pub const fn is_ghub_query(self) -> bool {
+        matches!(self, Self::LogitechGHubQuery)
     }
     pub const fn is_estimate(self) -> bool {
         matches!(self, Self::LogitechVoltageEstimate)
@@ -69,6 +76,7 @@ impl BatterySource {
             Self::WindowsDeviceProperty => "Windows device property",
             Self::LogitechHidpp => "Logitech HID++",
             Self::LogitechVoltageEstimate => "Logitech voltage estimate",
+            Self::LogitechGHubQuery => "G HUB reported · unique model",
             Self::BatteryHubSnapshot => "BatteryHub snapshot",
             Self::BatteryHubLastKnown => "BatteryHub last known",
             Self::Unknown => "Unknown source",
@@ -106,6 +114,8 @@ pub struct PeripheralDevice {
     pub connection: ConnectionStatus,
     /// A current reported percentage or source-marked live voltage estimate.
     pub battery: Option<u8>,
+    /// Raw verified millivolts when this reading is a voltage-derived estimate.
+    pub voltage_mv: Option<u16>,
     pub source: BatterySource,
     /// Confirmed charging state, if the provider actually exposes it.
     pub charging: Option<bool>,
@@ -120,6 +130,12 @@ impl PeripheralDevice {
     pub fn identity(&self) -> String {
         if self.source.is_batteryhub() {
             return format!("companion:batteryhub:{}", self.id);
+        }
+        // This is an explicit logical source, never a Windows device ID.
+        // Its stable key references the native receiver observation, not
+        // G HUB's volatile devNNNNNNNN session ID.
+        if self.source.is_ghub_query() {
+            return format!("query:ghub:{}", self.id);
         }
         valid_container(self.container_id.as_deref())
             .map(|id| format!("container:{id}"))
@@ -247,7 +263,9 @@ impl PeripheralSnapshot {
         }
         self.devices
             .iter()
-            .filter(|d| d.is_connected() && d.battery.is_some_and(|n| n <= 100))
+            .filter(|d| {
+                d.is_connected() && !d.source.is_ghub_query() && d.battery.is_some_and(|n| n <= 100)
+            })
             .min_by_key(|d| {
                 (
                     d.battery.unwrap_or(101),
@@ -430,6 +448,9 @@ fn normalize_devices(devices: Vec<PeripheralDevice>) -> Vec<PeripheralDevice> {
             d.battery = d
                 .battery
                 .filter(|n| d.is_connected() && *n <= 100 && d.source != BatterySource::Unknown);
+            d.voltage_mv = d.voltage_mv.filter(|mv| {
+                d.source.is_estimate() && d.battery.is_some() && (3300..=4300).contains(mv)
+            });
             if !d.is_connected() {
                 d.charging = None;
             }
@@ -460,7 +481,7 @@ fn normalize_devices(devices: Vec<PeripheralDevice>) -> Vec<PeripheralDevice> {
     // that exact instance has it. Resolve only unambiguous aliases.
     let mut aliases: BTreeMap<String, Option<String>> = BTreeMap::new();
     for d in &devices {
-        if d.source.is_batteryhub() {
+        if d.source.is_batteryhub() || d.source.is_ghub_query() {
             continue;
         }
         if let Some(c) = &d.container_id {
@@ -475,7 +496,7 @@ fn normalize_devices(devices: Vec<PeripheralDevice>) -> Vec<PeripheralDevice> {
         }
     }
     for d in &mut devices {
-        if !d.source.is_batteryhub() && d.container_id.is_none() {
+        if !d.source.is_batteryhub() && !d.source.is_ghub_query() && d.container_id.is_none() {
             d.container_id = aliases.get(&d.id).cloned().flatten();
         }
     }
@@ -528,9 +549,11 @@ fn normalize_devices(devices: Vec<PeripheralDevice>) -> Vec<PeripheralDevice> {
                 })
             {
                 d.battery = reading.battery;
+                d.voltage_mv = reading.voltage_mv;
                 d.source = reading.source;
             } else {
                 d.battery = None;
+                d.voltage_mv = None;
             }
             // Conflicting charge signals across interfaces are ambiguous.
             let native_charge = group
